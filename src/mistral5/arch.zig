@@ -397,6 +397,9 @@ pub const runtime_traits = traits.make(traits.RuntimeTraits, .{
     .owns_module_decode_state = ownsModuleDecodeState,
     .load_weights = load.weights,
     .load_resident_bytes = load.residentLoadBytes,
+    .load_drafter_chosen = load.drafterChosen,
+    .load_dflash = load.loadDflash,
+    .load_bind_dflash = load.bindDflash,
     .reconfig_seats = reconfigSeats,
     .apply_cache_bias = applyCacheBias,
 });

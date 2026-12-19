@@ -153,6 +153,8 @@ pub fn build(b: *std.Build) void {
     metallib_step.dependOn(&install_manifest.step);
 
     b.installArtifact(exe);
+    const exe_only_step = b.step("sushi-exe", "Build and install only zig-out/bin/sushi (reusing prebuilt metallibs)");
+    exe_only_step.dependOn(&b.addInstallArtifact(exe, .{}).step);
     b.installArtifact(addSushibar(b, target, optimize, strip, macos_sdk_frameworks));
 
     // mlx-serve's engine table (`src/engine_dylib.zig`): the serve path of `sushi`, linking no MLX.

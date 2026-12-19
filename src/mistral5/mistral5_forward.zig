@@ -249,6 +249,69 @@ pub fn forwardCapture(m: *model.Model, r: *model.Request, embeddings: Arr, sink:
     return run(m, r, null, embeddings, sink);
 }
 
+pub const TapMode = enum {
+    /// Final-style wide residual readout with target final RMSNorm.
+    readout_norm,
+    /// Unnormalized sigmoid(read_logit)-weighted mix of the 3 streams (BF16).
+    readout_unnorm,
+    /// Next block's attention readout (or final readout on the last layer).
+    next_attn_read,
+    /// Stream 0 cast to BF16.
+    stream0,
+};
+
+pub const DflashTap = struct {
+    ids: []const u32,
+    out: []Arr,
+    mode: TapMode = .readout_norm,
+};
+
+fn readoutUnnorm(streams: Arr, read_logit: Arr, dim: c_int) !Arr {
+    const sh = api.getShape(streams);
+    const n_rows = sh[0];
+    const logits = try api.hostResult(f32, read_logit, null);
+    var gates: [3]f32 = undefined;
+    for (0..3) |s| gates[s] = 1.0 / (1.0 + @exp(-logits[s]));
+    var acc = api.none;
+    errdefer api.free(acc);
+    for (0..3) |s| {
+        const col0: c_int = @intCast(s * @as(usize, @intCast(dim)));
+        const sl = try api.slice(streams, &.{ 0, col0 }, &.{ n_rows, col0 + dim }, &.{ 1, 1 });
+        defer api.free(sl);
+        const g = try api.newData(&gates[s], &.{ 1, 1 }, .float32);
+        defer api.free(g);
+        const scaled = try api.binary(.multiply, sl, g);
+        defer api.free(scaled);
+        if (acc.ctx == null) {
+            acc = try api.retain(scaled);
+        } else {
+            const next = try api.binary(.add, acc, scaled);
+            api.free(acc);
+            acc = next;
+        }
+    }
+    defer api.free(acc);
+    return api.astype(acc, .bfloat16);
+}
+
+fn captureTap(m: *model.Model, streams: Arr, layer_idx: usize, mode: TapMode) !Arr {
+    const d: c_int = @intCast(m.config.dim);
+    return switch (mode) {
+        .readout_norm => wide.wideResidualReadout(streams, .{ .logits = m.weights.read_logit, .weight = m.weights.norm, .eps = m.config.norm_eps }),
+        .readout_unnorm => readoutUnnorm(streams, m.weights.read_logit, d),
+        .next_attn_read => if (layer_idx + 1 < m.weights.blocks.len) blk: {
+            const next_w = &m.weights.blocks[layer_idx + 1];
+            break :blk wide.read(streams, .{ .logits = next_w.attention_connection.read_logit, .weight = next_w.attention_norm, .eps = m.config.norm_eps }, null);
+        } else wide.wideResidualReadout(streams, .{ .logits = m.weights.read_logit, .weight = m.weights.norm, .eps = m.config.norm_eps }),
+        .stream0 => blk: {
+            const n_rows = api.getShape(streams)[0];
+            const s0 = try api.slice(streams, &.{ 0, 0 }, &.{ n_rows, d }, &.{ 1, 1 });
+            defer api.free(s0);
+            break :blk api.astype(s0, .bfloat16);
+        },
+    };
+}
+
 fn run(m: *model.Model, r: *model.Request, groups: ?[]const Group, embeddings: Arr, sink: anytype) !Arr {
     if (m.stream) |st| st.beginForward();
     defer if (m.stream) |st| st.finishForward();
@@ -258,14 +321,31 @@ fn run(m: *model.Model, r: *model.Request, groups: ?[]const Group, embeddings: A
     defer api.free(streams);
     var gdp_idx: usize = 0;
     var dsa_idx: usize = 0;
-    for (m.config.layerSlice(), m.weights.blocks) |spec, *weights| {
+    const tap: ?*DflashTap = if (groups == null) r.dflash_tap else null;
+    var tap_idx: usize = 0;
+    var final_reuse: Arr = api.none;
+    errdefer api.free(final_reuse);
+    const last_layer = m.weights.blocks.len - 1;
+    for (m.config.layerSlice(), m.weights.blocks, 0..) |spec, *weights, layer_i| {
         var o: Ops = .{ .s = m.s };
         defer o.deinit();
         const cursor = if (spec.mixer == .gdp) &gdp_idx else &dsa_idx;
         var b: Block = .{ .o = &o, .r = r, .batch = groups, .c = &m.config, .stream = m.stream, .streams = streams, .w = weights, .slot = cursor.* };
         try block(&b, spec.ffn, sink);
         cursor.* += 1;
+        if (tap) |t| {
+            if (tap_idx < t.ids.len and layer_i == t.ids[tap_idx]) {
+                const captured = try captureTap(m, streams, layer_i, t.mode);
+                api.free(t.out[tap_idx]);
+                t.out[tap_idx] = captured;
+                if (layer_i == last_layer and (t.mode == .readout_norm or t.mode == .next_attn_read)) {
+                    final_reuse = try api.retain(captured);
+                }
+                tap_idx += 1;
+            }
+        }
     }
+    if (final_reuse.ctx != null) return final_reuse;
     return wide.wideResidualReadout(streams, .{ .logits = m.weights.read_logit, .weight = m.weights.norm, .eps = m.config.norm_eps });
 }
 

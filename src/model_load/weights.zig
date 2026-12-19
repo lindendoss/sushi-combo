@@ -372,7 +372,9 @@ pub fn loadAndBindDflash(
         log.err("Drafter at {s} is not a DFlash assistant (its config lacks block_size, mask_token_id and target_layer_ids)\n", .{drafter_dir});
         return error.UnsupportedDrafter;
     }
-    if (!drafter_mod.supportsDflash(xfm)) {
+    const is_m5_combo = comptime @hasField(@TypeOf(xfm.arch_state), "mistral5");
+    const m5_native_dflash = if (is_m5_combo) xfm.arch_state.mistral5.model != null else false;
+    if (!m5_native_dflash and !drafter_mod.supportsDflash(xfm)) {
         log.err("DFlash assistant at {s} refused: {s} models have no DFlash2 drafter\n", .{ drafter_dir, config.model_type });
         return error.DrafterUnsupported;
     }
@@ -393,6 +395,11 @@ pub fn loadAndBindDflash(
     if (!bound) {
         log.err("--drafter: a DFlash2 assistant serves {s} only\n", .{arch_packs.dflash_targets_and});
         return error.DflashTargetMismatch;
+    }
+    if (m5_native_dflash) {
+        // Mistral-5 Model owns `d` and serves it through `mistral5_drafter.zig` (`drafter_round.zig`).
+        drafter_block_size.* = d.config.block_size;
+        return null;
     }
     const wide_lane = dflash_mod.wideVerifyLaneAvailable();
     const block_cap = dflash_mod.blockCapForMachine(chip_mod.chipBrand());

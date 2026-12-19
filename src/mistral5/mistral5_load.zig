@@ -197,6 +197,49 @@ pub fn streamedSplit(io: std.Io, allocator: Allocator, model_dir: []const u8, co
     return catalogResidentSplit(allocator, &cat, config, true, true, mtp, true);
 }
 
+const dflash_mod = @import("../dflash.zig");
+const trunk_mod = @import("../trunk.zig");
+const tokenizer_mod = @import("../text/tokenizer.zig");
+const log = @import("../log.zig");
+const runtime = @import("mistral5_model.zig");
+
+/// When an external DFlash2 drafter is supplied (`--drafter`), skip loading the built-in 1.8 GB MTP head
+/// so DFlash2 costs zero extra memory over stock MTP.
+pub fn drafterChosen(_: std.Io, _: Allocator, config: *ModelConfig, drafter_dir: []const u8, no_drafter: bool, _: bool) !void {
+    if (!no_drafter and drafter_dir.len > 0) {
+        config.stream_mtp_head = false;
+    }
+}
+
+pub fn loadDflash(io: std.Io, allocator: Allocator, xfm: *trunk_mod.Trunk, dir: []const u8) !dflash_mod.DflashModel {
+    const m = try runtime.of(xfm);
+    const scope = api.enter(m.s);
+    defer scope.end();
+    const prev_own = api.engine.own_weights;
+    api.engine.own_weights = true;
+    defer api.engine.own_weights = prev_own;
+    return dflash_mod.loadDflashQuant(io, allocator, m.s, dir, 0);
+}
+
+pub fn bindDflash(_: Allocator, xfm: *trunk_mod.Trunk, d: *dflash_mod.DflashModel, _: trunk_mod.KVQuantConfig, _: *tokenizer_mod.Tokenizer) !bool {
+    const m = try runtime.of(xfm);
+    try d.bind(xfm);
+    if (d.config.target_layer_ids.len == 0 or d.config.target_layer_ids.len > @import("mistral5_dflash.zig").max_taps) {
+        return error.DflashTargetMismatch;
+    }
+    d.sliding_serving = false;
+    m.dflash = d;
+    m.mtp_enabled = false;
+    m.own.mtp_enabled = false;
+    log.info("[m5-dflash] Combo Engine active: 5L DFlash2 (block={d}, selector_top_k={d}, no_rope_mask=0x{x}, tap={s}) + Jaynes k* + Cooler exact verify\n", .{
+        d.config.block_size,
+        d.config.selector_top_k,
+        d.config.no_rope_layers_mask,
+        @tagName(@import("mistral5_dflash.zig").tapModeFromEnv()),
+    });
+    return true;
+}
+
 const ManifestCollector = struct {
     arena: Allocator,
     keys: std.StringHashMapUnmanaged(void) = .empty,

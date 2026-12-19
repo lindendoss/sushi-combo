@@ -535,8 +535,9 @@ pub fn warmWide(self: *Trunk, m: *dsv41_model.Model, stq: ?*dsv41_stream.StqStre
     try plan_list.appendSlice(m.gpa, base_plans);
     const moe_cut = sushi_exl3.policy.moeI8CutoverWarmRowsFor(eff_width, m.cfg.experts, @intCast(m.cfg.top_k), sushi_exl3.device.current().class);
     for (moe_cut) |cw| if (cw > 0) try plan_list.append(m.gpa, .{ cw, 0 });
-    if (expert_exl3_kernels.gemmNaxOn()) {
-        const moe_bm32 = dsv41_plan.moeI8Bm32WarmEdges(eff_width, m.cfg.experts, @intCast(m.cfg.top_k), sushi_exl3.device.current().class);
+    const any_gemm_nax_wide = if (tp.on()) (try tp.minUsize(@intFromBool(!expert_exl3_kernels.gemmNaxOn()))) == 0 else expert_exl3_kernels.gemmNaxOn();
+    if (any_gemm_nax_wide) {
+        const moe_bm32 = dsv41_plan.moeI8Bm32WarmEdges(eff_width, m.cfg.experts, @intCast(m.cfg.top_k), if (tp.on()) .c else sushi_exl3.device.current().class);
         for (moe_bm32) |bw| {
             if (bw == 0) continue;
             var dup = false;
@@ -1353,6 +1354,7 @@ pub fn warmJoinedEngramEarly(
     const pool = m.engram_pool orelse return null;
     if (m.engrams.len == 0 or !m.decode_engram_ahead or m.tap != null or m.profile != null) return null;
     if (reqs.len == 0 or reqs.len != token_slices.len) return null;
+    if (tp.on() and tp.engramOwnerRank() != null) return null;
     const hs = &(m.hash orelse return null);
     const e0 = &m.engrams[0];
     const cache = e0.table.cache orelse return null;

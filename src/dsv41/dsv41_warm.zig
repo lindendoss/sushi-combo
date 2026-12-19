@@ -475,12 +475,13 @@ fn warmOwnRowsOffPlan(m: *Model, t1: u32, dry: bool) !void {
     if (most > req_cap and v_max >= 2) {
         var v_ids_full: [cfg_mod.ring_slack]u32 = @splat(t1);
         var accepteds: [store_mod.max_joined_slots]usize = @splat(0);
+        const any_gemm_nax_r2 = if (tp.on()) (try tp.minUsize(@intFromBool(!exl3.kernels.gemmNaxOn()))) == 0 else exl3.kernels.gemmNaxOn();
         var total_rows: usize = req_cap + 1;
         while (total_rows <= most) : (total_rows = dsv41_plan.GroupTicks.nextCoveringTotal(total_rows, most)) {
             const k: usize = @max(2, (total_rows + v_max - 1) / v_max);
             if (k > req_cap) continue;
             for ([_]bool{ false, true }) |nax| {
-                if (nax and (!m.dspark_exact or !exl3.kernels.gemmNaxOn())) continue;
+                if (nax and (!m.dspark_exact or !any_gemm_nax_r2)) continue;
                 var rem = total_rows;
                 var opened: usize = 0;
                 errdefer for (0..opened) |oi| dsv41_forward.dropVerifyReq(&reqs[oi]);
@@ -580,7 +581,9 @@ fn warmOwnFills(m: *Model, t1: u32) !void {
     if (limit <= 1) return;
     const was = dsv41_model.ownBegin(m);
     defer dsv41_model.ownEnd(m, was);
-    if (mla.dsparkNaxFits(&m.cfg, m.act, m.attn_nax, m.fused)) {
+    const nax_local: usize = @intFromBool(mla.dsparkNaxFits(&m.cfg, m.act, m.attn_nax, m.fused));
+    const all_nax = if (tp.on()) (try tp.minUsize(nax_local)) != 0 else nax_local != 0;
+    if (all_nax) {
         const fills = [_]usize{ 1, @min(@as(usize, 8), limit - 1) };
         for (fills, 0..) |fill, fi| {
             if (fi > 0 and fill == fills[0]) continue;

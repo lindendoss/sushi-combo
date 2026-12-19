@@ -961,7 +961,18 @@ pub fn moe(sc: *Scope, ctx: MoeCtx, li: usize, h: A, sh: *Shared, r: kernels.Rou
         const early = !ctx.sync_layers and rows <= exl3.kernels.DECODE_ROWS_MAX;
         const resident = residentLayer(ctx, li);
         const resident_engine = mlx.engine.isStream(ctx.s) and resident;
-        if (early and !resident_engine) try w_mod.submitWith(r.idx, ride);
+        const tp_pf_target: ?usize = if (early and !resident_engine and tpPrefetchOn()) prefetchTarget(ctx, sh, li, rows) else null;
+        const tp_pf_pred: A = if (tp_pf_target) |j| try predictLogits(sc, ctx, h, j) else none;
+        if (early and !resident_engine) {
+            if (tp_pf_pred.ctx != null) {
+                var rode_tp: [w_mod.max_ride]A = undefined;
+                @memcpy(rode_tp[0..ride.len], ride);
+                rode_tp[ride.len] = tp_pf_pred;
+                try w_mod.submitWith(r.idx, rode_tp[0 .. ride.len + 1]);
+            } else {
+                try w_mod.submitWith(r.idx, ride);
+            }
+        }
         // A wide chunk's shared expert rides the routed launches when the trellis chain takes it there, and so does a
         // resident layer's at decode widths: no host read of its picks waits for a chain of its own to hide behind.
         // Joined 17..64-row resident passes keep the `moeDecodeClampedWith` entry (sorted INT8/BF16 NAX MoE on
@@ -985,6 +996,11 @@ pub fn moe(sc: *Scope, ctx: MoeCtx, li: usize, h: A, sh: *Shared, r: kernels.Rou
         }
         const host0 = if (pf != null and hk.host_ns != null) hk.host_ns.?(hk.ctx) else 0;
         const out = try sc.astype(try hk.apply(hk.ctx, sc, li, h, r.idx, r.wts, r.logits, r.local, sy), ctx.act);
+        if (tp_pf_pred.ctx != null) {
+            const tight = if (hk.tight_residency) |tr| tr(hk.ctx) else false;
+            const pred_visit = sh.visit + (prefetchLeadOverrideFor(rows, true, tight) orelse ctx.prefetch_lead_rows);
+            issuePrefetchDirect(ctx, tp_pf_pred, tp_pf_target.?, pred_visit, sh.bos.kind) catch {};
+        }
         if (pf) |p| {
             try p.mark(.routed, &.{out});
             if (hk.host_ns) |f| p.hostShare(f(hk.ctx) - host0);
@@ -1440,28 +1456,37 @@ fn rankPicks(logits: []const f32, bias: []const f32, penalty: ?[]const f32, out:
     prefetch_mod.rankPicks(.sqrt_softplus, logits, bias, penalty, out, best);
 }
 
-/// Hands the stream the experts the prefetch layer's router is expected to pick, ranked from `u.pred`.
-fn issuePrefetch(ctx: MoeCtx, u: *const Unresolved) !void {
+pub fn tpPrefetchOn() bool {
+    return envBoolDefault("SUSHI_DSV41_TP_PREFETCH", false);
+}
+
+/// Hands the stream the experts the prefetch layer's router is expected to pick, ranked from `pred`.
+fn issuePrefetchDirect(ctx: MoeCtx, pred: A, pred_layer: usize, pred_visit: usize, pred_bos: BosKind) !void {
     if (plan_api.session.mode == .dry) return;
     const hk = ctx.experts.hook;
     const prefetch = hk.prefetch orelse return;
-    const logits = try sc_mod.hostResultF32Async(u.pred);
-    const bias = try sc_mod.hostResultF32Async(pickBias(&ctx.layers[u.pred_layer], u.pred_bos, false));
-    const rows = dim(u.pred, 0);
+    const logits = try sc_mod.hostResultF32Async(pred);
+    const bias = try sc_mod.hostResultF32Async(pickBias(&ctx.layers[pred_layer], pred_bos, false));
+    const rows = dim(pred, 0);
     const E = bias.len;
     var pen_stack: [512]f32 = undefined;
     const pen_buf = if (E <= pen_stack.len) pen_stack[0..E] else try ctx.gpa.alloc(f32, E);
     defer if (E > pen_stack.len) ctx.gpa.free(pen_buf);
-    const pen: ?[]const f32 = if (hk.prefetch_penalty) |pf_pen| (if (pf_pen(hk.ctx, u.pred_layer, pen_buf)) pen_buf else null) else null;
+    const pen: ?[]const f32 = if (hk.prefetch_penalty) |pf_pen| (if (pf_pen(hk.ctx, pred_layer, pen_buf)) pen_buf else null) else null;
     const n: usize = @min(if (pen != null) @min(ctx.prefetch_n, ctx.cfg.top_k) else ctx.prefetch_n, prefetch_cand_max, E);
     var cand: [16 * prefetch_cand_max]u16 = undefined;
     var score: [16 * prefetch_cand_max]f32 = undefined;
     for (0..rows) |r| rankPicks(logits[r * E ..][0..E], bias, pen, cand[r * n ..][0..n], score[r * n ..][0..n]);
     if (ctx.loop_depth > 1) if (hk.prefetch_visit) |pf_visit| {
-        pf_visit(hk.ctx, u.pred_visit, cand[0 .. rows * n], score[0 .. rows * n], rows, n, ctx.prefetch_m);
+        pf_visit(hk.ctx, pred_visit, cand[0 .. rows * n], score[0 .. rows * n], rows, n, ctx.prefetch_m);
         return;
     };
-    prefetch(hk.ctx, u.pred_layer, cand[0 .. rows * n], score[0 .. rows * n], rows, n, ctx.prefetch_m);
+    prefetch(hk.ctx, pred_layer, cand[0 .. rows * n], score[0 .. rows * n], rows, n, ctx.prefetch_m);
+}
+
+/// Hands the stream the experts the prefetch layer's router is expected to pick, ranked from `u.pred`.
+fn issuePrefetch(ctx: MoeCtx, u: *const Unresolved) !void {
+    return issuePrefetchDirect(ctx, u.pred, u.pred_layer, u.pred_visit, u.pred_bos);
 }
 
 /// The host's check of an unresolved layer: null when its queued chain stands, else the layer's exact output stream.

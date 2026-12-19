@@ -903,7 +903,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     const mtp = settings.mtpChoiceFor(params.mtp, params.config);
     const mtp_streaming_off = settings.mtpDefaultOffUnderStreaming(mtp, params.config.expert_streaming, params.config.stream_mtp_head);
     const mtp_off = mtp_streaming_off or head_missing;
-    const mtp_enabled = mtp.on and !mtp_off and !arch_config.fact(params.config, "no_mtp_head");
+    var mtp_enabled = mtp.on and !mtp_off and !arch_config.fact(params.config, "no_mtp_head");
     if (!arch_config.fact(params.config, "no_mtp_head")) {
         var mtp_line: [192]u8 = undefined;
         log.info("{s}\n", .{settings.mtpLoadLine(
@@ -938,6 +938,11 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     weights_mod.restoreRoundCostTable(sch.allocator, sch.io, params.config, params.model_dir, xfm_ptr);
     sch.drafter_block_size = 0;
     txn.dflash_ptr = try weights_mod.loadAndBindDflash(sch.io, sch.allocator, params.config, xfm_ptr, drafter_dir, kv_quant_config, params.tok, &sch.drafter_block_size);
+    if (comptime @hasField(@TypeOf(xfm_ptr.arch_state), "mistral5")) {
+        if (xfm_ptr.arch_state.mistral5.model) |m5| if (m5.dflash != null) {
+            mtp_enabled = true;
+        };
+    }
 
     const mtp_cost_surface: spec_kind.MtpCostSurface = .generic;
     txn.aux_head = arch_load.loadHead(sch.io, sch.allocator, params.model_dir, params.config, xfm_ptr, mtp_enabled);

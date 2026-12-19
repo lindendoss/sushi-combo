@@ -226,12 +226,20 @@ pub const SlicePlan = struct {
         return plan;
     }
 
+    pub fn replicateAttn() bool {
+        if (envStr("SUSHI_TP_REPLICATE_ATTN")) |v| {
+            return !(std.mem.eql(u8, v, "0") or std.ascii.eqlIgnoreCase(v, "false"));
+        }
+        return false;
+    }
+
     pub fn attnRange(self: SlicePlan) !GrainRange {
-        return grainRange(self.attn_grains, self.rank, self.size);
+        if (replicateAttn()) return .{ .lo = 0, .hi = self.attn_grains };
+        return weightedGrainRange("SUSHI_TP_ATTN_SPLITS", self.attn_grains, self.rank, self.size);
     }
 
     pub fn moeRange(self: SlicePlan) !GrainRange {
-        return grainRange(self.moe_grains, self.rank, self.size);
+        return weightedGrainRange("SUSHI_TP_MOE_SPLITS", self.moe_grains, self.rank, self.size);
     }
 
     pub fn headRange(self: SlicePlan) !GrainRange {
@@ -246,15 +254,46 @@ pub const SlicePlan = struct {
     pub fn sliceFor(self: SlicePlan, name: []const u8) !?Slice {
         if (self.replicate_drafter_rank0 and self.rank == 0 and std.mem.startsWith(u8, name, "mtp.")) return null;
         const rule = (try ruleFor(name)) orelse return null;
+        if (rule.family == .attn and replicateAttn()) return null;
         const grains = switch (rule.family) {
             .attn => self.attn_grains,
             .moe => self.moe_grains,
             .head => if (self.head_grains == 0) return null else self.head_grains,
         };
-        const gr = try grainRange(grains, self.rank, self.size);
+        const gr = switch (rule.family) {
+            .attn => try self.attnRange(),
+            .moe => try self.moeRange(),
+            .head => try self.headRange(),
+        };
         return .{ .axis = rule.axis, .lo = gr.lo, .hi = gr.hi, .grains = grains };
     }
 };
+
+/// Optional asymmetric grain splits via env (e.g. `SUSHI_TP_MOE_SPLITS=12,6` or `9,5,4`),
+/// matching heterogeneous Apple Silicon GPU bandwidth ratios (M5 Max : M5 Pro : M4 Pro).
+/// Falls back to uniform `grainRange` when unset.
+pub fn weightedGrainRange(env_name: [*:0]const u8, grains: u32, r: u32, sz: u32) !GrainRange {
+    if (sz == 0 or r >= sz) return error.SushiTpGeometry;
+    const raw = envStr(env_name) orelse return grainRange(grains, r, sz);
+    var vals: [max_peers]u32 = @splat(0);
+    var n: usize = 0;
+    var sum: u32 = 0;
+    var it = std.mem.splitScalar(u8, raw, ',');
+    while (it.next()) |tok| {
+        const trimmed = std.mem.trim(u8, tok, " \t\r\n");
+        if (trimmed.len == 0) continue;
+        if (n >= max_peers) return error.SushiTpGeometry;
+        const v = std.fmt.parseInt(u32, trimmed, 10) catch return error.SushiTpGeometry;
+        if (v == 0) return error.SushiTpTooFewGrains;
+        vals[n] = v;
+        sum += v;
+        n += 1;
+    }
+    if (n != sz or sum != grains) return error.SushiTpGeometry;
+    var lo: u32 = 0;
+    for (0..r) |i| lo += vals[i];
+    return .{ .lo = lo, .hi = lo + vals[r] };
+}
 
 /// `base, extra = divmod(grains, size)`, first `extra` ranks get `base + 1`, the rest `base`.
 pub fn grainRange(grains: u32, r: u32, sz: u32) !GrainRange {

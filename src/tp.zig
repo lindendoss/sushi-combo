@@ -1340,6 +1340,28 @@ fn allGatherBytesDisposition(err: anyerror, failed_or_cancelled: bool, voted_abo
 
 /// Variable-length byte `allGather` across all ranks (`[0 .. size - 1]`), rejecting any rank payload above
 /// `max_peer_bytes` before allocating. When `!tp.on()` (or TP1), returns an owned copy of `local` at rank 0.
+pub fn replicateAttn() bool {
+    return slice_plan.SlicePlan.replicateAttn();
+}
+
+pub fn engramOwnerRank() ?u32 {
+    const raw = std.c.getenv("SUSHI_TP_ENGRAM_OWNER") orelse return null;
+    return std.fmt.parseInt(u32, std.mem.trim(u8, std.mem.span(raw), " \t\r\n"), 10) catch null;
+}
+
+pub fn skipLocalEngramFiles() bool {
+    const owner = engramOwnerRank() orelse return false;
+    const my_rk: u32 = if (on()) rank else (if (std.c.getenv("MLX_RANK")) |r| (std.fmt.parseInt(u32, std.mem.span(r), 10) catch 0) else 0);
+    return my_rk != owner;
+}
+
+pub fn broadcastBytes(buf: []u8, root: u32) !void {
+    if (buf.len == 0) return;
+    try waitWorkerIdle();
+    var g = &(grp orelse return error.TpNotInitialized);
+    try g.broadcast(buf.ptr, buf.len, root);
+}
+
 pub fn allGatherBytes(gpa: std.mem.Allocator, local: []const u8, max_peer_bytes: usize) !GatheredBytes {
     if (isLost()) return error.TpLost;
     if (!configured() or !on()) {

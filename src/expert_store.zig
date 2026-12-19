@@ -1850,7 +1850,8 @@ fn populateExl3GroupedLayer(
         var lo_off: u64 = 0;
         var out_per_expert: u64 = full_per_expert;
         var strided: ?pack.Strided = null;
-        if (geometry.tp_moe_slice) |sl| {
+        const presliced_tp = if (std.c.getenv("SUSHI_TP_PRESLICED_EXPERTS")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
+        if (if (presliced_tp) null else geometry.tp_moe_slice) |sl| {
             const slice_ax: ?usize = switch (name.part) {
                 0 => if (name.projection == 2) (if (name.pair_major) @as(usize, 2) else @as(usize, 1)) else (if (name.pair_major) @as(usize, 1) else @as(usize, 2)),
                 1 => if (name.projection == 2) @as(usize, 1) else null,
@@ -1888,7 +1889,8 @@ fn populateExl3GroupedLayer(
     try plan.finish(geometry.experts, 1, false, geometry.experts);
     // A pair-major pack starts every trellis on a page of its shard, so its pools start on pages and a fill can skip the bounce.
     // On-the-fly TP slicing offsets into an unsplit shard, so skip page-aligned bounce bypass.
-    const on_pages = store.tile_order == .pair_major and geometry.tp_moe_slice == null;
+    const presliced_tp_pages = if (std.c.getenv("SUSHI_TP_PRESLICED_EXPERTS")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
+    const on_pages = store.tile_order == .pair_major and (geometry.tp_moe_slice == null or presliced_tp_pages);
     const layer_spans = store.spans[@as(usize, layer) * geometry.experts * component_count ..][0 .. @as(usize, geometry.experts) * component_count];
     const cut = try pack.groupedLayerSpans(
         &plan,

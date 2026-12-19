@@ -22,8 +22,9 @@ pub const depth: usize = 7;
 pub const max_rows: usize = depth + 1;
 
 pub fn headOf(xfm: *Trunk, enabled: bool, _: ?*anyopaque) ?Head {
-    if (!enabled) return null;
     const model = xfm.arch_state.mistral5.model orelse return null;
+    if (model.dflash != null) return xfm;
+    if (!enabled) return null;
     return if (model.mtp_enabled) xfm else null;
 }
 
@@ -34,6 +35,11 @@ pub fn drafterDiag() @import("../drafter_rows.zig").Diag {
 }
 
 pub fn soloCostPriors(xfm: *const Trunk) ?@import("../drafter_rows.zig").CostPriors {
+    if (xfm.arch_state.mistral5.model) |m| {
+        if (m.dflash != null) {
+            return .{ .plain_ms = 19.2, .step_ms = 3.0, .draft_ms = 3.8 };
+        }
+    }
     if (!xfm.config.expert_resident) return null;
     return if (xfm.config.hidden_size <= 4096)
         .{ .plain_ms = 7.8, .step_ms = 0.7, .draft_ms = 0.8 }

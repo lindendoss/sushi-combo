@@ -42,7 +42,23 @@ pub fn stageBlock(xfm: *const Trunk) u32 {
 /// Resident DeepSeek-V4.1 STQ marginal verify cost scales down with TP world size on M5 Ultra
 /// (TP1: ~2.5 ms/row; TP2: ~1.2 ms/row; TP4: ~0.65 ms/row vs 9 ms streamed prior);
 /// keep `drafter_rows.Cost`'s default priors when experts stream from SSD.
+fn parseSoloPriorsEnv() ?drafter_rows.CostPriors {
+    const raw_ptr = std.c.getenv("SUSHI_DSV41_SOLO_PRIORS") orelse return null;
+    const raw = std.mem.trim(u8, std.mem.span(raw_ptr), " \t\r\n");
+    if (raw.len == 0 or std.mem.eql(u8, raw, "0") or std.ascii.eqlIgnoreCase(raw, "off")) return null;
+    var it = std.mem.splitScalar(u8, raw, ',');
+    const s0 = it.next() orelse return null;
+    const s1 = it.next() orelse return null;
+    const s2 = it.next() orelse return null;
+    const plain_ms = std.fmt.parseFloat(f32, std.mem.trim(u8, s0, " ")) catch return null;
+    const step_ms = std.fmt.parseFloat(f32, std.mem.trim(u8, s1, " ")) catch return null;
+    const draft_ms = std.fmt.parseFloat(f32, std.mem.trim(u8, s2, " ")) catch return null;
+    if (!(plain_ms > 0 and step_ms > 0 and draft_ms > 0)) return null;
+    return .{ .plain_ms = plain_ms, .step_ms = step_ms, .draft_ms = draft_ms };
+}
+
 pub fn soloCostPriors(xfm: *const Trunk) ?drafter_rows.CostPriors {
+    if (parseSoloPriorsEnv()) |pr| return pr;
     if (!xfm.config.expert_resident) return null;
     const model = dsv41_state.modelOf(xfm);
     const world: u32 = if (model) |m| (if (m.head_plan) |pl| pl.size else 1) else 1;

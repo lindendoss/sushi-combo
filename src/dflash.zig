@@ -79,9 +79,18 @@ pub const DflashConfig = struct {
     /// scale is load-bearing there. 0 cap / 1.0 multiplier = no transform.
     logit_softcap: f32 = 0,
     output_multiplier: f32 = 1.0,
+    /// Bitmask of assistant layer indices that omit RoPE (NoPE, e.g. Mistral-5 DFlash2 `no_rope_layers: [4]`).
+    no_rope_layers_mask: u64 = 0,
+    /// True when the assistant checkpoint uses causal intra-block attention (e.g. Qwen4-35B-A3B DFlash2).
+    is_causal: bool = false,
 
     pub fn isDflash2(self: *const DflashConfig) bool {
         return self.selector_rank > 0 or self.conv_kernel_size > 0;
+    }
+
+    pub fn usesRope(self: *const DflashConfig, layer_idx: usize) bool {
+        if (layer_idx >= 64) return true;
+        return ((self.no_rope_layers_mask >> @intCast(layer_idx)) & 1) == 0;
     }
 
     pub fn deinit(self: *DflashConfig, allocator: std.mem.Allocator) void {
@@ -200,11 +209,9 @@ pub fn parseConfigFromJson(allocator: std.mem.Allocator, content: []const u8) !D
     if (block_size < 2) return error.InvalidDflashBlockSize;
     const mask_token_id: u32 = try jsonU32(contract.get("mask_token_id").?);
 
-    // Our block forward is bidirectional-only (v1 parity-pinned); the z-lab
-    // reference defaults sliding layers CAUSAL inside the block. DFlash2
-    // ships an explicit false — a true must refuse, not silently mis-attend.
+    var is_causal = false;
     if (root.get("is_causal")) |ic| {
-        if (ic == .bool and ic.bool) return error.DflashCausalBlockUnsupported;
+        if (ic == .bool and ic.bool) is_causal = true;
     }
 
     const selector_rank: u32 = if (contract.get("selector_rank")) |v| try jsonU32(v) else 0;
@@ -265,6 +272,16 @@ pub fn parseConfigFromJson(allocator: std.mem.Allocator, content: []const u8) !D
         if (layer_types[i] == .sliding_attention and sliding == 0) return error.IncompleteDflashConfig;
     }
 
+    var no_rope_layers_mask: u64 = 0;
+    if (root.get("no_rope_layers") orelse contract.get("no_rope_layers")) |nr| {
+        if (nr == .array) {
+            for (nr.array.items) |elem| {
+                const idx = try jsonU32(elem);
+                if (idx < 64) no_rope_layers_mask |= (@as(u64, 1) << @intCast(idx));
+            }
+        }
+    }
+
     return DflashConfig{
         .hidden_size = hidden_size,
         .num_hidden_layers = num_layers,
@@ -285,6 +302,8 @@ pub fn parseConfigFromJson(allocator: std.mem.Allocator, content: []const u8) !D
         .conv_group_size = conv_group_size,
         .logit_softcap = logit_softcap,
         .output_multiplier = output_multiplier,
+        .no_rope_layers_mask = no_rope_layers_mask,
+        .is_causal = is_causal,
     };
 }
 
@@ -1161,13 +1180,14 @@ fn buildBlockMask(
     anchor_pos: usize,
     q_len: u32,
     window: u32,
+    is_causal: bool,
     s: mlx.mlx_stream,
 ) !?mlx.mlx_array {
-    if (layer_type == .full_attention) return null;
-    std.debug.assert(q_len <= window);
-    // No context row falls outside the LAST query's back-window → nothing masked.
+    if (layer_type == .full_attention and !is_causal) return null;
+    if (layer_type == .sliding_attention) std.debug.assert(q_len <= window);
+    // No context row falls outside the LAST query's back-window and not causal → nothing masked.
     const max_dist = anchor_pos + q_len - 1 - base_pos;
-    if (max_dist < window) return null;
+    if (!is_causal and max_dist < window) return null;
 
     // Absolute key positions: [ctx…, block…].
     const kv_len = ctx_len + q_len;
@@ -1194,18 +1214,36 @@ fn buildBlockMask(
     const q_shape = [_]c_int{ @intCast(q_len), 1 };
     try mlx.check(mlx.mlx_reshape(&q_col, q_abs, &q_shape, 2, s));
 
-    // diff = q - k; allowed iff |diff| < window.
+    // diff = q - k; bidirectional sliding: |diff| < window; causal: 0 <= diff (< window if sliding).
     var diff = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(diff);
     try mlx.check(mlx.mlx_subtract(&diff, q_col, k_abs, s));
-    var abs_diff = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(abs_diff);
-    try mlx.check(mlx.mlx_abs(&abs_diff, diff, s));
-    const win_arr = try mlx.newFloat(@floatFromInt(window));
-    defer _ = mlx.mlx_array_free(win_arr);
     var allowed = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(allowed);
-    try mlx.check(mlx.mlx_less(&allowed, abs_diff, win_arr, s));
+    if (is_causal) {
+        const zero_c = try mlx.newFloat(0.0);
+        defer _ = mlx.mlx_array_free(zero_c);
+        var ge_zero = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(ge_zero);
+        try mlx.check(mlx.mlx_greater_equal(&ge_zero, diff, zero_c, s));
+        if (layer_type == .sliding_attention) {
+            const win_arr = try mlx.newFloat(@floatFromInt(window));
+            defer _ = mlx.mlx_array_free(win_arr);
+            var lt_win = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(lt_win);
+            try mlx.check(mlx.mlx_less(&lt_win, diff, win_arr, s));
+            try mlx.check(mlx.mlx_logical_and(&allowed, ge_zero, lt_win, s));
+        } else {
+            try mlx.check(mlx.mlx_array_set(&allowed, ge_zero));
+        }
+    } else {
+        var abs_diff = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(abs_diff);
+        try mlx.check(mlx.mlx_abs(&abs_diff, diff, s));
+        const win_arr = try mlx.newFloat(@floatFromInt(window));
+        defer _ = mlx.mlx_array_free(win_arr);
+        try mlx.check(mlx.mlx_less(&allowed, abs_diff, win_arr, s));
+    }
 
     const zero = try mlx.newFloat(0.0);
     defer _ = mlx.mlx_array_free(zero);
@@ -1266,6 +1304,8 @@ pub fn groupedDynConvReference(
 
     var tap: usize = 0;
     while (tap < ksize) : (tap += 1) {
+        // When tap >= len, right-shifting by `tap` fills the entire block with zeros.
+        if (tap >= @as(usize, @intCast(len))) break;
         // values = hidden shifted right by `tap`, zero-padded at the front.
         var values = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(values);
@@ -1500,11 +1540,17 @@ pub fn selectPath(
         const stop = [_]c_int{ 1, @intCast(m), vocab };
         const strides = [_]c_int{ 1, 1, 1 };
         try mlx.check(mlx.mlx_slice(&cands_raw, part, &start, 3, &stop, 3, &strides, 3, s));
-        try mlx.check(mlx.mlx_astype(&cands_i32, cands_raw, .int32, s));
+        var cands_cast = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(cands_cast);
+        try mlx.check(mlx.mlx_astype(&cands_cast, cands_raw, .int32, s));
+        try mlx.check(mlx.mlx_contiguous(&cands_i32, cands_cast, false, s));
         var unary = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(unary);
         try mlx.check(mlx.mlx_take_along_axis(&unary, draft_logits, cands_i32, 2, s));
-        try mlx.check(mlx.mlx_astype(&unary_f32, unary, .float32, s));
+        var unary_cast = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(unary_cast);
+        try mlx.check(mlx.mlx_astype(&unary_cast, unary, .float32, s));
+        try mlx.check(mlx.mlx_contiguous(&unary_f32, unary_cast, false, s));
     }
 
     // ── Hidden projection over the draft rows ──
@@ -1750,7 +1796,7 @@ pub fn appendContext(
     defer _ = mlx.mlx_array_free(enc);
 
     for (model.layers, 0..) |*lw, li| {
-        const k = try projectHeads(enc, &lw.k, lw.k_norm, cfg.num_key_value_heads, cfg.head_dim, cfg.rms_norm_eps, cfg.rope_theta, first_pos, true, s);
+        const k = try projectHeads(enc, &lw.k, lw.k_norm, cfg.num_key_value_heads, cfg.head_dim, cfg.rms_norm_eps, cfg.rope_theta, first_pos, cfg.usesRope(li), s);
         defer _ = mlx.mlx_array_free(k);
         const v = try projectHeadsNoNorm(enc, &lw.v, cfg.num_key_value_heads, cfg.head_dim, s);
         defer _ = mlx.mlx_array_free(v);
@@ -1858,14 +1904,14 @@ var tail_mask_shape: [4]usize = .{ 0, 0, 0, 0 };
 /// The sliding mask depends only on positions relative to the first context key (`relative` is
 /// the anchor's), so one evaluated copy serves every draft of that geometry; the caller owns the
 /// returned reference.
-fn tailMask(q_len: u32, ctx_len: usize, relative: usize, window: u32, s: mlx.mlx_stream) !?mlx.mlx_array {
-    if (relative + q_len - 1 < window) return null;
-    if (mlx.engine.isStream(s) and mlx.engine.planActive()) {
-        return buildBlockMask(.sliding_attention, 0, ctx_len, relative, q_len, window, s);
+fn tailMask(q_len: u32, ctx_len: usize, relative: usize, window: u32, is_causal: bool, s: mlx.mlx_stream) !?mlx.mlx_array {
+    if (!is_causal and relative + q_len - 1 < window) return null;
+    if (is_causal or (mlx.engine.isStream(s) and mlx.engine.planActive())) {
+        return buildBlockMask(.sliding_attention, 0, ctx_len, relative, q_len, window, is_causal, s);
     }
     const shape = [4]usize{ q_len, ctx_len, relative, window };
     if (tail_mask == null or !std.mem.eql(usize, &shape, &tail_mask_shape)) {
-        const built = (try buildBlockMask(.sliding_attention, 0, ctx_len, relative, q_len, window, s)) orelse return null;
+        const built = (try buildBlockMask(.sliding_attention, 0, ctx_len, relative, q_len, window, false, s)) orelse return null;
         errdefer _ = mlx.mlx_array_free(built);
         try mlx.check(mlx.mlx_array_eval(built));
         if (tail_mask) |old| _ = mlx.mlx_array_free(old);
@@ -1901,11 +1947,21 @@ fn forwardBlockMode(model: *const DflashModel, ctx: *DflashCtx, noise_embeds: ml
     };
     for (model.layers) |layer| if (layer.layer_type == .sliding_attention) {
         sliding_mask = if (model.sliding_serving)
-            try tailMask(q_len, tail_len, anchor_pos - (ctx.base_pos + dropped), cfg.sliding_window, s)
+            try tailMask(q_len, tail_len, anchor_pos - (ctx.base_pos + dropped), cfg.sliding_window, cfg.is_causal, s)
         else
-            try buildBlockMask(.sliding_attention, ctx.base_pos + dropped, tail_len, anchor_pos, q_len, cfg.sliding_window, s);
+            try buildBlockMask(.sliding_attention, ctx.base_pos + dropped, tail_len, anchor_pos, q_len, cfg.sliding_window, cfg.is_causal, s);
         break;
     };
+    var full_causal_mask: ?mlx.mlx_array = null;
+    defer if (full_causal_mask) |mask| {
+        _ = mlx.mlx_array_free(mask);
+    };
+    if (cfg.is_causal) {
+        for (model.layers) |layer| if (layer.layer_type == .full_attention) {
+            full_causal_mask = try buildBlockMask(.full_attention, ctx.base_pos + dropped, tail_len, anchor_pos, q_len, cfg.sliding_window, true, s);
+            break;
+        };
+    }
     const attn_scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(cfg.head_dim)));
     const perm_back = [_]c_int{ 0, 2, 1, 3 };
     const none_mask = mlx.mlx_array_new();
@@ -1937,9 +1993,10 @@ fn forwardBlockMode(model: *const DflashModel, ctx: *DflashCtx, noise_embeds: ml
         const attn_in = if (attn_prep) |*cp| cp.hidden else normed;
 
         const query_in = if (rows < q_len_c) try tail_ops.slice(attn_in, 1, 0, rows) else attn_in;
-        const q = try projectHeads(query_in, &lw.q, lw.q_norm, cfg.num_attention_heads, cfg.head_dim, cfg.rms_norm_eps, cfg.rope_theta, anchor_pos, true, s);
+        const use_rope = cfg.usesRope(li);
+        const q = try projectHeads(query_in, &lw.q, lw.q_norm, cfg.num_attention_heads, cfg.head_dim, cfg.rms_norm_eps, cfg.rope_theta, anchor_pos, use_rope, s);
         defer _ = mlx.mlx_array_free(q);
-        const bk = try projectHeads(attn_in, &lw.k, lw.k_norm, cfg.num_key_value_heads, cfg.head_dim, cfg.rms_norm_eps, cfg.rope_theta, anchor_pos, true, s);
+        const bk = try projectHeads(attn_in, &lw.k, lw.k_norm, cfg.num_key_value_heads, cfg.head_dim, cfg.rms_norm_eps, cfg.rope_theta, anchor_pos, use_rope, s);
         defer _ = mlx.mlx_array_free(bk);
         const bv = try projectHeadsNoNorm(attn_in, &lw.v, cfg.num_key_value_heads, cfg.head_dim, s);
         defer _ = mlx.mlx_array_free(bv);
@@ -1951,7 +2008,7 @@ fn forwardBlockMode(model: *const DflashModel, ctx: *DflashCtx, noise_embeds: ml
             break :blk trunk.DenseKVView{ .k = try tail_ops.concat(&.{ k, bk }, 2), .v = try tail_ops.concat(&.{ v, bv }, 2), .owned = false };
         } else try ctx.cache.update(@intCast(li), bk, bv, s, 0);
 
-        const full_mask = if (lw.layer_type == .sliding_attention) sliding_mask else null;
+        const full_mask = if (lw.layer_type == .sliding_attention) sliding_mask else full_causal_mask;
         const mask = if (full_mask) |m| (if (rows < q_len_c) try tail_ops.slice(m, 2, 0, rows) else m) else null;
 
         var attn_out = mlx.mlx_array_new();

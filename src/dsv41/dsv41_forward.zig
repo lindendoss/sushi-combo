@@ -300,6 +300,7 @@ pub const JoinedRows = struct {
 fn prefetchJoinedEngram(m: *Model, ps: []const Pass, rows: *JoinedRows, total_rows: usize) void {
     if (rows.engram_pf != null) return; // `prefetchJoinedEngramEarly` already started it.
     if (plan_api.session.mode == .dry) return;
+    if (tp.on() and tp.engramOwnerRank() != null) return;
     const hs = &(m.hash orelse return);
     if (m.engrams.len == 0 or !m.decode_engram_ahead or ps.len <= 1 or split_every_layer or
         m.tap != null or m.profile != null or total_rows == 0 or total_rows > JOINED_NARROW_ROWS) return;
@@ -336,6 +337,7 @@ fn prefetchJoinedEngram(m: *Model, ps: []const Pass, rows: *JoinedRows, total_ro
 /// `prefetchJoinedEngram`; `expect_rows` must match what `beginPassWith` will store.
 fn prefetchJoinedEngramEarly(m: *Model, segs: []const Seg, rows: *JoinedRows, total_rows: usize) void {
     if (plan_api.session.mode == .dry) return;
+    if (tp.on() and tp.engramOwnerRank() != null) return;
     const hs = &(m.hash orelse return);
     if (m.engrams.len == 0 or !m.decode_engram_ahead or segs.len <= 1 or split_every_layer or
         m.tap != null or m.profile != null or total_rows == 0 or total_rows > JOINED_NARROW_ROWS) return;
@@ -390,6 +392,25 @@ fn joinedEngram(sc: *Scope, m: *Model, ps: []const Pass, rows: *JoinedRows, li: 
         const rt = w_mod.readStart();
         defer w_mod.readDone(.engram, rt);
         const raw_eng = if (plan_api.session.mode == .dry)
+            try e.table.dequantDryAs(sc.a, total_tokens * cols, m.act, m.s)
+        else if (tp.on() and tp.engramOwnerRank() != null) blk_bcast: {
+            const owner = tp.engramOwnerRank().?;
+            const n_rows = total_tokens * cols;
+            if (tp.rank == owner) {
+                const ids = try sc.a.alloc(u32, n_rows);
+                defer sc.a.free(ids);
+                const n_layers = m.hash.?.n_layers;
+                var dst: usize = 0;
+                for (ps) |p| {
+                    for (0..p.ids.len) |t| {
+                        @memcpy(ids[dst * cols ..][0..cols], p.rows[(t * n_layers + ei) * cols ..][0..cols]);
+                        dst += 1;
+                    }
+                }
+                break :blk_bcast try dsv41_model.loadOwnerEngramBroadcast(sc.a, &e.table, ids, n_rows, m.act, m.s);
+            }
+            break :blk_bcast try dsv41_model.loadOwnerEngramBroadcast(sc.a, &e.table, null, n_rows, m.act, m.s);
+        } else if (e.table.fd < 0)
             try e.table.dequantDryAs(sc.a, total_tokens * cols, m.act, m.s)
         else if (rows.engram_pf) |pf| blk: {
             // Hand off the open GPU pass only when `pf.take` would actually block on Engram SSD reads, so already-ready

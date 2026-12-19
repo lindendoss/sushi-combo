@@ -93,7 +93,7 @@ pub const State = struct {
     }
 
     pub fn specRollsBack(self: *const State) bool {
-        return if (self.model) |m| m.mtp_enabled else false;
+        return if (self.model) |m| (m.mtp_enabled or m.dflash != null) else false;
     }
 };
 

@@ -2,6 +2,7 @@
 //! solo verify-width policy (`SoloPolicy`), and grouped width allocator / scheduler state
 //! (`GroupSchedState`, `allocateGroupWidths*`, `pickPlannedTemplate`, `TemplateList`).
 const std = @import("std");
+const builtin = @import("builtin");
 const cost_model = @import("cost_model.zig");
 const mtp_lookup = @import("../mtp_lookup.zig");
 const spec_types = @import("types.zig");
@@ -224,7 +225,28 @@ pub const SoloPolicy = struct {
     group_prior_hits: f32 = group_prior_init,
     group_prior_trials: f32 = 1.0,
     group_accept_prior: f32 = group_prior_init,
+    /// E.T. Jaynes Ch. 2 & Ch. 6 discounted Beta-Binomial posterior (`gamma = 0.88`, prior `Beta(2.8, 1.2)`).
+    jaynes_alpha: f32 = 2.8,
+    jaynes_beta: f32 = 1.2,
     range: Range = .{ .max_rows = spec_types.default_block + 1 },
+
+    fn jaynesSpecEnabled() bool {
+        if (builtin.is_test) return false;
+        const Cache = struct {
+            var state: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off, 2=on
+        };
+        const cur = Cache.state.load(.monotonic);
+        if (cur != 0) return cur == 2;
+        const on: bool = blk: {
+            const raw = std.c.getenv("SUSHI_DSV41_JAYNES") orelse std.c.getenv("SUSHI_JAYNES_SPEC") orelse break :blk true;
+            const s = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+            if (s.len == 0) break :blk true;
+            if (std.mem.eql(u8, s, "0") or std.ascii.eqlIgnoreCase(s, "false") or std.ascii.eqlIgnoreCase(s, "off")) break :blk false;
+            break :blk true;
+        };
+        Cache.state.store(if (on) 2 else 1, .monotonic);
+        return on;
+    }
 
     const group_prior_init: f32 = 0.75;
     const group_prior_min: f32 = 0.05;
@@ -235,11 +257,20 @@ pub const SoloPolicy = struct {
         return initWithPriors(bounds, block_drafts, null);
     }
 
+    fn fastBackoffDisabled() bool {
+        if (builtin.is_test) return false;
+        const raw = std.c.getenv("SUSHI_DSV41_FAST_BACKOFF") orelse return false;
+        const s = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+        return std.mem.eql(u8, s, "0") or std.ascii.eqlIgnoreCase(s, "false") or std.ascii.eqlIgnoreCase(s, "off");
+    }
+
     pub fn initWithPriors(bounds: spec_types.Bounds, block_drafts: u32, priors: ?cost_model.SoloCostPriors) SoloPolicy {
         var p: SoloPolicy = .{ .range = Range.of(bounds, block_drafts) };
         if (priors) |pr| {
             p.cost = cost_model.SoloCost.fromPriors(pr);
-            if (!p.isStreamedCost()) p.gate = cost_model.EpisodeGate.init(resident_gate_cfg);
+            if (!p.isStreamedCost() or fastBackoffDisabled()) p.gate = cost_model.EpisodeGate.init(resident_gate_cfg);
+        } else if (fastBackoffDisabled()) {
+            p.gate = cost_model.EpisodeGate.init(resident_gate_cfg);
         }
         return p;
     }
@@ -316,9 +347,12 @@ pub const SoloPolicy = struct {
         var p: [MAX_DRAFTS]f32 = undefined;
         const n = @min(conf.len, p.len);
         const split_tail = !self.isStreamedCost();
+        const use_jaynes = jaynesSpecEnabled();
+        const theta_hat: f32 = self.jaynes_alpha / (self.jaynes_alpha + self.jaynes_beta);
         for (conf[0..n], p[0..n], 0..) |c, *o, k| {
             const cal = if (k == 0 or !split_tail) &self.calib else &self.calib_tail;
-            o.* = cal.probability(sigmoidF32(c));
+            const p_bin = cal.probability(sigmoidF32(c));
+            o.* = if (use_jaynes) std.math.clamp(0.85 * p_bin + 0.15 * theta_hat, 0.0, 1.0) else p_bin;
         }
         const m = @min(n, self.range.max_rows - 1);
         const costs = self.cost.costs();
@@ -372,7 +406,16 @@ pub const SoloPolicy = struct {
         const pld_extended_full = n > 0 and verified > 1 + n and accepted >= n;
         const stage_accepted: u32 = @min(accepted, @as(u32, @intCast(n)));
         self.updateDraftLadder(stage_accepted, !pld_extended_full);
-        if (verified > 1) self.observeCalib(p[0..n], verified - 1, accepted);
+        if (verified > 1) {
+            self.observeCalib(p[0..n], verified - 1, accepted);
+            const drafted: u32 = @min(verified - 1, @as(u32, @intCast(n)));
+            if (drafted > 0) {
+                const acc_clamped: u32 = @min(accepted, drafted);
+                const g: f32 = 0.88;
+                self.jaynes_alpha = g * self.jaynes_alpha + (1.0 - g) * 2.8 + @as(f32, @floatFromInt(acc_clamped));
+                self.jaynes_beta = g * self.jaynes_beta + (1.0 - g) * 1.2 + @as(f32, @floatFromInt(@intFromBool(acc_clamped < drafted)));
+            }
+        }
     }
 
     pub fn observeGroupPrior(self: *SoloPolicy, hits: f32, trials: f32) void {

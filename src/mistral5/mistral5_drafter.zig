@@ -5,6 +5,7 @@ const trunk = @import("../trunk.zig");
 const sampler = @import("../sampler.zig");
 const dr = @import("../drafter_round.zig");
 const mtp = @import("mistral5_mtp.zig");
+const m5_dflash = @import("mistral5_dflash.zig");
 const model = @import("mistral5_model.zig");
 const Trunk = trunk.Trunk;
 const Ctx = trunk.ForwardCtx;
@@ -36,7 +37,10 @@ pub const Hooks = struct {
         return .{ .exact_rows = max_verify_rows, .block = mtp.depth };
     }
     pub fn drafterWindow(xfm: *Trunk) usize {
-        return if (model.of(xfm)) |m| m.config.max_pos else |_| dr.default_drafter_window;
+        if (model.of(xfm)) |m| {
+            if (m.dflash) |df| if (df.config.sliding_window > 0) return df.config.sliding_window;
+            return m.config.max_pos;
+        } else |_| return dr.default_drafter_window;
     }
     pub fn vocab(xfm: *Trunk) usize {
         return xfm.config.vocab_size;
@@ -47,7 +51,9 @@ pub const Hooks = struct {
 
     pub fn hasHandover(xfm: *Trunk, ctx: *Ctx) bool {
         const m = model.of(xfm) catch return false;
-        return m.request(ctx).hidden.ctx != null;
+        const r = m.request(ctx);
+        if (m.dflash != null) return r.dflash.isReady(r.cache.pos);
+        return r.hidden.ctx != null;
     }
 
     pub fn draft(xfm: *Trunk, ctx: *Ctx, t1: u32) !Draft {
@@ -64,7 +70,10 @@ pub const Hooks = struct {
         defer scope.end();
         const prev_pp = @import("../mlx.zig").engine.setPassPhase(.{ .kind = .mtp_draft, .active_slots = 1, .total_rows = 1 });
         defer _ = @import("../mlx.zig").engine.setPassPhase(prev_pp);
-        const block = try mtp.draft(m, r, t1, limit orelse mtp.depth);
+        const block = if (m.dflash != null)
+            try m5_dflash.draft(m, r, t1, limit orelse mtp.depth)
+        else
+            try mtp.draft(m, r, t1, limit orelse mtp.depth);
         if (meter) |timer| timer.mark(.stage);
         return block;
     }
@@ -86,7 +95,10 @@ pub const Hooks = struct {
         defer scope.end();
         const prev_pp = @import("../mlx.zig").engine.setPassPhase(.{ .kind = .mtp_draft, .active_slots = 1, .total_rows = 1 });
         defer _ = @import("../mlx.zig").engine.setPassPhase(prev_pp);
-        const block = try mtp.draftSampled(m, r, t1, limit orelse mtp.depth, sampling, round_root, draw_base);
+        const block = if (m.dflash != null)
+            try m5_dflash.draftSampled(m, r, t1, limit orelse mtp.depth, sampling, round_root, draw_base)
+        else
+            try mtp.draftSampled(m, r, t1, limit orelse mtp.depth, sampling, round_root, draw_base);
         if (meter) |timer| timer.mark(.stage);
         return block;
     }

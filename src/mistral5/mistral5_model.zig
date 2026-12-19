@@ -12,6 +12,8 @@ const vision_mod = @import("mistral5_vision.zig");
 const load_mod = @import("mistral5_load.zig");
 const stream_mod = @import("mistral5_stream.zig");
 const offload = @import("mistral5_offload.zig");
+const dflash_mod = @import("../dflash.zig");
+const m5_dflash = @import("mistral5_dflash.zig");
 const expectError = @import("../test_expect.zig").expectError;
 const Arr = api.Arr;
 const Allocator = std.mem.Allocator;
@@ -93,6 +95,8 @@ pub const Request = struct {
     offload_rt: ?*offload.Runtime = null,
     offload_slot: ?u8 = null,
     last_kvp_restored_entry: u64 = 0,
+    dflash: m5_dflash.ReqState = .{},
+    dflash_tap: ?*fwd.DflashTap = null,
 
     pub fn init(_: Allocator, _: usize) !Request {
         return .{};
@@ -174,6 +178,8 @@ pub const Request = struct {
 
     pub fn reset(self: *Request) void {
         self.dropVerify();
+        self.dflash_tap = null;
+        self.dflash.reset();
         api.free(self.hidden);
         self.hidden = api.none;
         self.cache.reset();
@@ -216,6 +222,9 @@ pub const Request = struct {
         api.free(self.hidden);
         self.hidden = v.hidden;
         v.hidden = api.none;
+        self.dflash_tap = null;
+        self.dflash.clearTapOut();
+        self.dflash.clearVerifyTaps();
         self.dropVerify();
         if (self.offload_rt) |rt| {
             if (self.offload_slot) |slot| rt.truncateSlot(slot, mark_pos, mark_pos -| 1) catch {};
@@ -358,6 +367,7 @@ pub const Model = struct {
     weights: schema.ModelWeights,
     stream: ?*stream_mod.StreamEngine = null,
     kv_offload: ?*offload.Runtime = null,
+    dflash: ?*dflash_mod.DflashModel = null,
     s: api.Stream,
     mtp_enabled: bool,
     plain_keep_hidden: bool = true,
@@ -476,6 +486,10 @@ pub const Model = struct {
 
     pub fn deinit(self: *Model) void {
         self.own.deinit();
+        if (self.dflash) |df| {
+            df.deinit();
+            self.allocator.destroy(df);
+        }
         if (self.kv_offload) |rt| rt.destroy();
         if (self.stream) |st| st.deinit();
         self.weights.deinit(self.allocator);
@@ -684,9 +698,9 @@ pub const Model = struct {
 
     fn greedyEnabled(self: *const Model) bool {
         const mode = self.weights.output.mode;
-        // MTP can enter the lazy plain pipeline between verify rounds. Keep
-        // its handover on the full-logit path, including the embedding read.
-        return !self.mtp_enabled and self.greedy_head and self.config.vocab_size == 262144 and (mode == .fast6_g1 or mode == .fast8);
+        // MTP/DFlash can enter the lazy plain pipeline between verify rounds. Keep
+        // their handover on the full-logit path, including the embedding read.
+        return !self.mtp_enabled and self.dflash == null and self.greedy_head and self.config.vocab_size == 262144 and (mode == .fast6_g1 or mode == .fast8);
     }
 
     fn reserveForward(self: *Model, r: *Request, n: usize) !void {
@@ -709,8 +723,12 @@ pub const Model = struct {
         if (r.verify) |*v| {
             if (v.recorded or n != v.n) return error.SpecDecodeUnsupported;
         }
+        const base_pos = r.cache.pos;
+        m5_dflash.prepareForward(self, r);
+        defer r.dflash_tap = null;
         const h = try fwd.forward(self, r, emb);
         defer api.free(h);
+        try m5_dflash.afterForward(self, r, n, base_pos, r.verify != null);
         try self.updateHistory(r, emb, h, n, rest, mtp.prime);
         try r.cache.advance(n);
         if (n > 1 and rest == 0 and r.verify == null) {
@@ -748,6 +766,7 @@ pub const Model = struct {
     fn finishRecorded(self: *Model, r: *Request, accepted: usize, comptime predict: anytype) !void {
         const v = &r.verify.?;
         const pos = try v.commitPos(accepted);
+        try m5_dflash.finishVerify(self, r, accepted, v.mark_pos);
         try self.primeAt(r, v.mark_pos, v.emb_seq, v.hidden_seq, accepted + 1, 0, predict);
         // Once a prefix has been replayed in place, abort cannot undo it.
         errdefer r.reset();

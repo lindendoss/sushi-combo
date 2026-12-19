@@ -26,26 +26,75 @@ pub const SOURCE_ADD = BODY ++ "y[i]=bfloat(float(residual[row*residual_strides[
 var kernels: [2]?mlx.mlx_fast_metal_kernel = @splat(null);
 const Key = struct { len: c_int, hidden: c_int, group: c_int };
 const Config = struct { key: Key, value: mlx.mlx_fast_metal_kernel_config };
-var configs: [16]?Config = @splat(null);
+var configs: [32]?Config = @splat(null);
 
 pub fn apply(s: mlx.mlx_stream, hidden: Arr, dynamic: Arr, base: Arr, group_size: u32) !?Arr {
-    return run(s, hidden, dynamic, base, group_size, null);
+    return runDispatch(s, hidden, dynamic, base, group_size, null);
 }
 
-/// `residual + conv(hidden)` in one dispatch, bit for bit the convolution then MLX's add.
+/// `residual + conv(hidden)` in one dispatch (2-tap) or two fused two-tap dispatches (4-tap).
 pub fn applyAdd(s: mlx.mlx_stream, hidden: Arr, dynamic: Arr, base: Arr, group_size: u32, residual: Arr) !?Arr {
     if (residual.ctx == null or mlx.mlx_array_dtype(residual) != .bfloat16 or !std.mem.eql(c_int, mlx.getShape(residual), mlx.getShape(hidden))) return null;
-    return run(s, hidden, dynamic, base, group_size, residual);
+    return runDispatch(s, hidden, dynamic, base, group_size, residual);
 }
 
-fn run(s: mlx.mlx_stream, hidden: Arr, dynamic: Arr, base: Arr, group_size: u32, residual: ?Arr) !?Arr {
+fn runDispatch(s: mlx.mlx_stream, hidden: Arr, dynamic: Arr, base: Arr, group_size: u32, residual: ?Arr) !?Arr {
     if (!mlx.streamIsGpu(s) or group_size == 0) return null;
     for ([_]Arr{ hidden, dynamic, base }) |a| if (a.ctx == null or mlx.mlx_array_dtype(a) != .bfloat16) return null;
     const shape = mlx.getShape(hidden);
-    if (shape.len != 3 or shape[0] != 1 or shape[1] < 1 or shape[1] > 8 or shape[2] < 1 or shape[2] > 4096 or group_size > @as(u32, @intCast(shape[2]))) return null;
+    if (shape.len != 3 or shape[0] != 1 or shape[1] < 1 or shape[1] > 32 or shape[2] < 1 or shape[2] > 4096 or group_size > @as(u32, @intCast(shape[2]))) return null;
     const group: c_int = @intCast(group_size);
-    if (@mod(shape[2], group) != 0 or !std.mem.eql(c_int, mlx.getShape(dynamic), &.{ 1, shape[1], 2, @divExact(shape[2], group) }) or
-        !std.mem.eql(c_int, mlx.getShape(base), &.{ 2, shape[2] })) return null;
+    const bsh = mlx.getShape(base);
+    if (bsh.len != 2 or bsh[1] != shape[2] or @mod(shape[2], group) != 0) return null;
+    const ksize = bsh[0];
+    const n_groups = @divExact(shape[2], group);
+    if (!std.mem.eql(c_int, mlx.getShape(dynamic), &.{ 1, shape[1], ksize, n_groups })) return null;
+
+    if (ksize == 2) {
+        return runTwoTap(s, hidden, dynamic, base, group, residual);
+    }
+    if (ksize == 4) {
+        // Compose exact 4-tap conv from two precompiled `sushi_dflash_two_tap_bf16[_add]` dispatches:
+        // pass 1: taps (0, 1) (+ residual if any)
+        var dyn01 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(dyn01);
+        try mlx.check(mlx.mlx_slice(&dyn01, dynamic, &.{ 0, 0, 0, 0 }, 4, &.{ 1, shape[1], 2, n_groups }, 4, &.{ 1, 1, 1, 1 }, 4, s));
+        var base01 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(base01);
+        try mlx.check(mlx.mlx_slice(&base01, base, &.{ 0, 0 }, 2, &.{ 2, shape[2] }, 2, &.{ 1, 1 }, 2, s));
+        const y01 = (try runTwoTap(s, hidden, dyn01, base01, group, residual)) orelse return null;
+        if (shape[1] <= 2) return y01;
+        defer _ = mlx.mlx_array_free(y01);
+
+        // pass 2: taps (2, 3) on right-shifted hidden [0, 0, hidden[0..len-2]] fused with `+ y01`
+        var pad = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(pad);
+        try mlx.check(mlx.mlx_zeros(&pad, &.{ 1, 2, shape[2] }, 3, .bfloat16, s));
+        var head = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(head);
+        try mlx.check(mlx.mlx_slice(&head, hidden, &.{ 0, 0, 0 }, 3, &.{ 1, shape[1] - 2, shape[2] }, 3, &.{ 1, 1, 1 }, 3, s));
+        var shifted = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(shifted);
+        {
+            const vec = mlx.mlx_vector_array_new();
+            defer _ = mlx.mlx_vector_array_free(vec);
+            _ = mlx.mlx_vector_array_append_value(vec, pad);
+            _ = mlx.mlx_vector_array_append_value(vec, head);
+            try mlx.check(mlx.mlx_concatenate_axis(&shifted, vec, 1, s));
+        }
+        var dyn23 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(dyn23);
+        try mlx.check(mlx.mlx_slice(&dyn23, dynamic, &.{ 0, 0, 2, 0 }, 4, &.{ 1, shape[1], 4, n_groups }, 4, &.{ 1, 1, 1, 1 }, 4, s));
+        var base23 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(base23);
+        try mlx.check(mlx.mlx_slice(&base23, base, &.{ 2, 0 }, 2, &.{ 4, shape[2] }, 2, &.{ 1, 1 }, 2, s));
+        return runTwoTap(s, shifted, dyn23, base23, group, y01);
+    }
+    return null;
+}
+
+fn runTwoTap(s: mlx.mlx_stream, hidden: Arr, dynamic: Arr, base: Arr, group: c_int, residual: ?Arr) !?Arr {
+    const shape = mlx.getShape(hidden);
     const variant: usize = if (residual == null) 0 else 1;
     if (kernels[variant] == null) {
         const ins = if (residual == null) mlx.mlx_vector_string_new_data(&.{ "hidden", "dynamic", "base" }, 3) else mlx.mlx_vector_string_new_data(&.{ "hidden", "dynamic", "base", "residual" }, 4);

@@ -2699,7 +2699,16 @@ pub fn initEngramWithPreload(lc: *LoadCtx, w: *model_weights.Weights, dir_path: 
         var made = mlx.mlx_array_new();
         const prod = try lc.res(mlx.mlx_multiply(&made, qw, kw, lc.s), &made);
         try lc.stageEval(prod);
-        var table: engram.Table = if (preload_opt) |ep| blk: {
+        const skip_engram_disk = @import("../tp.zig").skipLocalEngramFiles();
+        var table: engram.Table = if (skip_engram_disk) .{
+            .fd = -1,
+            .rows = e.rows[i],
+            .head_dim = e.head_dim,
+            .w_off = 0,
+            .s_off = 0,
+            .sdim = e.head_dim / 32,
+            .w_row = e.head_dim,
+        } else if (preload_opt) |ep| blk: {
             const t = ep.tables[i].?;
             ep.tables[i] = null;
             break :blk t;
@@ -2712,7 +2721,7 @@ pub fn initEngramWithPreload(lc: *LoadCtx, w: *model_weights.Weights, dir_path: 
             table.close();
         }
         const fallback = if (preload_opt) |ep| ep.fallback[i] else false;
-        if (!fallback and plan.resident_scales and !table.hasResidentScales()) {
+        if (!skip_engram_disk and !fallback and plan.resident_scales and !table.hasResidentScales()) {
             table.loadResidentScales(lc.gpa) catch |err| switch (err) {
                 error.OutOfMemory => if (policy.options.pins.resident_scales == true) return err,
                 else => return err,
@@ -2724,8 +2733,8 @@ pub fn initEngramWithPreload(lc: *LoadCtx, w: *model_weights.Weights, dir_path: 
         }
         // Omit RowCache.s allocation when e8m0 scales are RAM-resident to avoid duplicating scales.
         const cache_sdim: u32 = if (table.hasResidentScales()) 0 else e.head_dim / 32;
-        var rows = @min(plan.cache_rows_per_table, e.rows[i]);
-        if (plan.resident_scales and !table.hasResidentScales()) {
+        var rows: u64 = if (skip_engram_disk) 0 else @min(plan.cache_rows_per_table, e.rows[i]);
+        if (!skip_engram_disk and plan.resident_scales and !table.hasResidentScales()) {
             log.warn("[engram] layer {d}: resident scale budget unavailable, keeping disk-backed scales\n", .{l});
             // Inline scales on a small table can cost more than the entire released sidecar.
             const budget = engram.RowCache.bytesFor(rows, e.head_dim, 0) +| engram_store.ScaleBuf.maxBilledBytes(e.rows[i], cache_sdim);

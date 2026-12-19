@@ -195,6 +195,7 @@ fn begin(m: *model.Model, sg: forward.Seg, i: usize) !model.Pass {
 }
 
 fn prefetch(m: *model.Model, ps: []const model.Pass, total: usize) !?*engram.Prefetch {
+    if (@import("../tp.zig").on() and @import("../tp.zig").engramOwnerRank() != null) return null;
     const hs = &(m.hash orelse return null);
     if (m.engrams.len == 0) return null;
     var tables: [@import("dsv41_config.zig").max_engram]*const engram.Table = undefined;

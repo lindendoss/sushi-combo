@@ -63,7 +63,9 @@ pub fn batches(config: *const Config) bool {
 }
 
 pub fn modelBatches(xfm: *const Trunk) bool {
-    return batches(&xfm.config) and (model.of(xfm) catch null) != null;
+    const m = model.of(xfm) catch return false;
+    if (m.dflash != null) return false;
+    return batches(&xfm.config);
 }
 
 pub fn rowCap(config: *const Config) ?usize {
@@ -91,6 +93,9 @@ pub fn packedMaxTokens(xfm: *const Trunk) usize {
 
 pub fn packedPrefillEligible(slot: *const Slot) bool {
     const xfm = @import("../arch/handle.zig").trunk(slot.model.handle orelse return false);
+    if (model.of(xfm)) |m| {
+        if (m.dflash != null) return false;
+    } else |_| {}
     if (slot.full_prompt.len == 0 or slot.full_prompt.len > packedMaxTokens(xfm)) return false;
     if (slot.cancelled.load(.acquire) or slot.cached_tokens != 0 or slot.cache.step != 0) return false;
     if (slot.vision_embeddings != null or slot.deferred_media != null or slot.media_start != null or

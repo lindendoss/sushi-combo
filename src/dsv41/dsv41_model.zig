@@ -1135,7 +1135,7 @@ pub fn init(gpa: std.mem.Allocator, cfg: Config, weights: *model_weights.Weights
     // Overlap Engram RAM-resident e8m0 scale `pread`s on a background thread while the main thread
     // builds all layers, expert banks, and DSpark; joined cleanly in `initEngramWithPreload` or
     // cancelled/cleaned up on any error teardown.
-    const engram_preload: ?*w_mod.EngramPreload = if (c.engram.n > 0)
+    const engram_preload: ?*w_mod.EngramPreload = if (c.engram.n > 0 and !tp.skipLocalEngramFiles())
         try w_mod.EngramPreload.start(gpa, c.engram, dir_path, lc.engramPolicy())
     else
         null;
@@ -1334,7 +1334,7 @@ pub fn blockWith(sc: *Scope, m: *const Model, st: *State, li: usize, x: A, in_ex
             try mla.attentionRows(&asc, actx, li, h, segs, ride)
         else
             try mla.attention(&asc, actx, st, li, h, p0, sh, span, ride);
-        const o_sum = try tp.sum(&asc, o);
+        const o_sum = if (tp.replicateAttn()) o else try tp.sum(&asc, o);
         if (rode) |r| pa.mix.sp = .{ .pre = try sc.keep(asc.out(r.pre)), .post = try sc.keep(asc.out(r.post)), .comb = try sc.keep(asc.out(r.comb)) };
         break :blk try sc.keep(asc.out(if (project) try projection.write(&asc, o_sum, active) else o_sum));
     };
@@ -3616,6 +3616,49 @@ pub fn takeEngram(m: *Model, p: *Pass, pf: *engram.Prefetch, ei: usize, n: usize
     return m.engrams[ei].table.dequantAs(raw, n, m.act, m.s);
 }
 
+/// Reads Engram rows on the designated owner rank (`SUSHI_TP_ENGRAM_OWNER`) and broadcasts
+/// exact raw weights + scales over RDMA to all ranks so non-owner ranks need zero local Engram files
+/// while keeping 100% bit-exact Engram activations on every prefill, decode, verify, and joined step.
+pub fn loadOwnerEngramBroadcast(
+    gpa: std.mem.Allocator,
+    table: *const engram.Table,
+    mine_opt: ?[]const u32,
+    n_rows: usize,
+    act: mlx.mlx_dtype,
+    s: mlx.mlx_stream,
+) !A {
+    if (mlx.engine.isStream(s)) try mlx.engine.submit();
+    const owner = tp.engramOwnerRank().?;
+    const w_bytes = n_rows * @as(usize, table.w_row);
+    const s_bytes = n_rows * @as(usize, table.sdim);
+    const w_pad = (w_bytes + 3) & ~@as(usize, 3);
+    const total_bytes = w_pad + s_bytes;
+    var stack_pkt: [131072]u8 align(4) = undefined;
+    var heap_u32: ?[]u32 = null;
+    defer if (heap_u32) |h| gpa.free(h);
+    const pkt: []align(4) u8 = if (total_bytes <= stack_pkt.len)
+        stack_pkt[0..total_bytes]
+    else blk_alloc: {
+        const h = try gpa.alloc(u32, (total_bytes + 3) / 4);
+        heap_u32 = h;
+        break :blk_alloc std.mem.sliceAsBytes(h)[0..total_bytes];
+    };
+    const w_al: []align(4) u8 = pkt[0..w_bytes];
+    const s_al: []align(4) u8 = @alignCast(pkt[w_pad..][0..s_bytes]);
+    if (tp.rank == owner) {
+        const mine = mine_opt.?;
+        const raw = (try table.tryReadCached(gpa, mine)) orelse try table.read(gpa, mine);
+        defer raw.deinit(gpa);
+        @memcpy(w_al, raw.w);
+        @memcpy(s_al, raw.s);
+        try tp.broadcastBytes(pkt, owner);
+        return try table.dequantAs(raw, n_rows, act, s);
+    } else {
+        try tp.broadcastBytes(pkt, owner);
+        return try table.dequantAs(.{ .w = w_al, .s = s_al }, n_rows, act, s);
+    }
+}
+
 fn loadMicrobatchEngram(m: *Model, p: *Pass, ei: usize) !A {
     const gpa = m.gpa;
     const L = p.ids.len;
@@ -3634,7 +3677,17 @@ fn loadMicrobatchEngram(m: *Model, p: *Pass, ei: usize) !A {
         defer w_mod.readDone(.engram, rt);
         const raw_eng = if (plan_api.session.mode == .dry)
             try e.table.dequantDryAs(gpa, engramRows(p, L, nc), m.act, m.s)
-        else if (p.engram_pf) |pf|
+        else if (tp.on() and tp.engramOwnerRank() != null) blk_bcast: {
+            const owner = tp.engramOwnerRank().?;
+            const n_rows = L * nc;
+            if (tp.rank == owner) {
+                const mine = try gpa.alloc(u32, n_rows);
+                defer gpa.free(mine);
+                for (0..L) |t| @memcpy(mine[t * nc ..][0..nc], p.rows[(t * hs.n_layers + ei) * nc ..][0..nc]);
+                break :blk_bcast try loadOwnerEngramBroadcast(gpa, &e.table, mine, n_rows, m.act, m.s);
+            }
+            break :blk_bcast try loadOwnerEngramBroadcast(gpa, &e.table, null, n_rows, m.act, m.s);
+        } else if (p.engram_pf) |pf|
             try takeEngram(m, p, pf, ei, engramRows(p, L, nc))
         else blk: {
             const mine = try gpa.alloc(u32, L * nc);
@@ -3661,6 +3714,7 @@ fn spIndexRows() ?mla.SpRows {
 }
 
 fn engramShard() ?moe_mod.EngramShard {
+    if (tp.engramOwnerRank() != null) return null;
     if (comptime builtin.is_test) if (tp_sp_sim_for_test) |n| return .{ .rank = 0, .size = n, .sim = true };
     if (!tp.on()) return null;
     const size = tp.effSize();
@@ -3709,6 +3763,7 @@ fn replaceHandle(dst: *A, v: A) void {
 const Flight = struct {
     sc: Scope,
     h: tp.AsyncSum = .{},
+    local_x: A = none,
     live: bool = false,
     open: bool = true,
 
@@ -3722,9 +3777,17 @@ const Flight = struct {
         return f;
     }
 
+    /// Holds an already-replicated local tensor `x` without issuing a TP collective.
+    fn startLocal(m: *const Model, x: A) !Flight {
+        var f: Flight = .{ .sc = m.scope() };
+        errdefer f.sc.deinit();
+        f.local_x = try f.sc.keep(x);
+        return f;
+    }
+
     /// The landed rows, moved into `dst`; the input's scope closes.
     fn land(self: *Flight, dst: *Scope) !A {
-        const raw = try tp.sumAwait(&self.sc, &self.h);
+        const raw = if (self.live) try tp.sumAwait(&self.sc, &self.h) else self.local_x;
         self.live = false;
         const kept = try dst.keep(self.sc.out(raw));
         self.sc.deinit();
@@ -3804,7 +3867,7 @@ fn microAttn(m: *Model, p: *Pass, mb: *Micro, li: usize, eng: ?MicroEngram, tgt:
     replaceHandle(&mb.post, asc.out(sa.post));
     replaceHandle(&mb.comb, asc.out(sa.comb));
     const o = try mla.attention(&asc, actx, p.st, li, pa.h, p.p0 + mb.off, &mb.sh, p.span, null);
-    return Flight.start(m, asc.out(o));
+    return if (tp.replicateAttn()) Flight.startLocal(m, asc.out(o)) else Flight.start(m, asc.out(o));
 }
 
 /// Lands the previous layer's deferred MoE collective `pend`, fuses `hcExpand + hcPre` for layer `li`'s attention
@@ -3830,7 +3893,7 @@ fn microAttnWithPend(m: *Model, p: *Pass, mb: *Micro, li: usize, pend: *?Flight,
     w_mod.freeHandle(&mb.x);
     w_mod.freeHandle(&mb.cpre);
     const o = try mla.attention(&asc, actx, p.st, li, pa.h, p.p0 + mb.off, &mb.sh, p.span, null);
-    return Flight.start(m, asc.out(o));
+    return if (tp.replicateAttn()) Flight.startLocal(m, asc.out(o)) else Flight.start(m, asc.out(o));
 }
 
 /// Lands `mb`'s attention collective, runs the FFN stage's hcPre, router, and routed experts, and starts the MoE collective.
@@ -4422,6 +4485,18 @@ pub fn layerInput(m: *Model, p: *Pass, li: usize, sc: *Scope, ev: *std.ArrayList
             defer w_mod.readDone(.engram, rt);
             const raw_eng = if (plan_api.session.mode == .dry)
                 try e.table.dequantDryAs(gpa, engramRows(p, L, nc), m.act, m.s)
+            else if (tp.on() and tp.engramOwnerRank() != null) blk_bcast: {
+                const owner = tp.engramOwnerRank().?;
+                const n_rows = L * nc;
+                if (tp.rank == owner) {
+                    const mine = try gpa.alloc(u32, n_rows);
+                    defer gpa.free(mine);
+                    for (0..L) |t| @memcpy(mine[t * nc ..][0..nc], p.rows[(t * hs.n_layers + ei) * nc ..][0..nc]);
+                    break :blk_bcast try loadOwnerEngramBroadcast(gpa, &e.table, mine, n_rows, m.act, m.s);
+                }
+                break :blk_bcast try loadOwnerEngramBroadcast(gpa, &e.table, null, n_rows, m.act, m.s);
+            } else if (e.table.fd < 0)
+                try e.table.dequantDryAs(gpa, engramRows(p, L, nc), m.act, m.s)
             else if (p.engram_pf) |pf|
                 try takeEngram(m, p, pf, ei, engramRows(p, L, nc))
             else blk: {
@@ -4856,6 +4931,7 @@ pub fn prefetchEngram(m: *Model, p: *Pass) !void {
     var adopted = false;
     defer if (carried) |pf| if (!adopted) pf.finish();
     const hs = &(m.hash orelse return);
+    if (tp.on() and tp.engramOwnerRank() != null) return;
     if (m.engrams.len == 0 or (!m.decode_engram_ahead and p.ids.len <= NARROW_ROWS)) return;
     const sharded_ex = if (slices != null) null else engram.tpShardExchange(p.ids.len);
     const want_rows = if (slices) |sl| try engram.Prefetch.sliceIds(m.gpa, p.rows, hs.n_layers * hs.cols(), sl) else p.rows;
@@ -4913,6 +4989,7 @@ pub fn prefetchEngram(m: *Model, p: *Pass) !void {
 pub fn warmDraftEngram(m: *Model, st: *const State, t1: u32) void {
     m.dropDraftEngramWarm();
     if (plan_api.session.mode == .dry) return;
+    if (tp.on() and tp.skipLocalEngramFiles()) return;
     const pool = m.engram_pool orelse return;
     if (m.engrams.len == 0 or !m.decode_engram_ahead or m.tap != null or m.profile != null) return;
     const hs = &(m.hash orelse return);
@@ -4938,6 +5015,7 @@ pub fn warmDraftEngram(m: *Model, st: *const State, t1: u32) void {
 /// 24 row ids of 2 tables a token. A failure leaves the next pass to read its own.
 fn aheadEngram(m: *Model, p: *Pass) !void {
     if (plan_api.session.mode == .dry) return;
+    if (tp.on() and tp.engramOwnerRank() != null) return;
     if (p.ahead_started or p.ahead.len == 0) return;
     p.ahead_started = true;
     const hs = &(m.hash orelse return);

@@ -13,6 +13,7 @@ const wide = @import("jaccl/wide.zig");
 const mesh_fixed = @import("jaccl/mesh_fixed.zig");
 const mesh = @import("jaccl/mesh.zig");
 const ring = @import("jaccl/ring.zig");
+const tcp_group = @import("jaccl/tcp_group.zig");
 
 pub const c = common.c;
 
@@ -140,6 +141,7 @@ pub const sumFourFixed = mesh_fixed.sumFourFixed;
 
 pub const MeshGroup = mesh.MeshGroup;
 pub const RingGroup = ring.RingGroup;
+pub const TcpGroup = tcp_group.TcpGroup;
 
 // ── Unified JacclGroup Public API ──────────────────────────────────────────
 
@@ -150,6 +152,7 @@ pub const JacclGroup = struct {
     backend: union(enum) {
         mesh: MeshGroup,
         ring: RingGroup,
+        tcp: TcpGroup,
     },
 
     /// Launch-time formation: waits `DEFAULT_COORD_DEADLINE_MS` for ranks that are still loading.
@@ -176,6 +179,15 @@ pub const JacclGroup = struct {
         ordered_rs: bool,
         opts: FormOptions,
     ) !JacclGroup {
+        if (std.c.getenv("SUSHI_TP_TCP")) |v| if (std.mem.eql(u8, std.mem.span(v), "1")) {
+            const t = try TcpGroup.init(allocator, rank, world_size, opts);
+            return .{
+                .allocator = allocator,
+                .rank = rank,
+                .world_size = t.size,
+                .backend = .{ .tcp = t },
+            };
+        };
         var matrix = try loadDevicesJson(allocator, ibv_devices_json);
         defer matrix.deinit();
 
@@ -215,6 +227,7 @@ pub const JacclGroup = struct {
         switch (self.backend) {
             .mesh => |*m| m.deinit(),
             .ring => |*r| r.deinit(),
+            .tcp => |*t| t.deinit(),
         }
         self.* = undefined;
     }
@@ -223,6 +236,7 @@ pub const JacclGroup = struct {
         switch (self.backend) {
             .mesh => |*m| m.failure.cancel(),
             .ring => |*r| r.failure.cancel(),
+            .tcp => |*t| t.failure.cancel(),
         }
     }
 
@@ -230,6 +244,7 @@ pub const JacclGroup = struct {
         return switch (self.backend) {
             .mesh => |*m| m.failure.isFailed() or m.failure.isCancelled(),
             .ring => |*r| r.failure.isFailed() or r.failure.isCancelled(),
+            .tcp => |*t| t.failure.isFailed() or t.failure.isCancelled(),
         };
     }
 
@@ -250,6 +265,7 @@ pub const JacclGroup = struct {
                 for (r.left) |*cn| cn.timeout_ns = timeout_ns;
                 for (r.right) |*cn| cn.timeout_ns = timeout_ns;
             },
+            .tcp => {},
         }
     }
 
@@ -283,6 +299,7 @@ pub const JacclGroup = struct {
                     cn.peer_closed_ctx = closed_ctx;
                 }
             },
+            .tcp => |*t| t.allow_idle_wait = enable,
         }
     }
 
@@ -298,17 +315,24 @@ pub const JacclGroup = struct {
         return switch (self.backend) {
             .mesh => |*m| &m.side_channel,
             .ring => |*r| &r.side_channel,
+            .tcp => unreachable,
         };
     }
 
     /// Ends a formation begun with `commit_later`, after the caller's own exchanges. Refused when the formation
     /// was cancelled or ran past its deadline meanwhile: the caller then tears the group down.
     pub fn commit(self: *JacclGroup) !void {
-        try self.sideChannel().endFormation();
+        switch (self.backend) {
+            .tcp => return,
+            else => try self.sideChannel().endFormation(),
+        }
     }
 
     pub fn sideAllGather(self: *JacclGroup, src: []const u8, dst: []u8) !void {
-        try self.sideChannel().allGather(src, dst);
+        switch (self.backend) {
+            .tcp => |*t| try t.allGather(src.ptr, dst.ptr, src.len),
+            else => try self.sideChannel().allGather(src, dst),
+        }
     }
 
     pub fn allSum(self: *JacclGroup, dt: DType, in_ptr: [*]const u8, out_ptr: [*]u8, count: usize) !void {
@@ -325,6 +349,7 @@ pub const JacclGroup = struct {
                     try r.allSum(c_dt, in_ptr, out_ptr, count);
                     if (ready) |sig| sig.fire();
                 },
+                .tcp => |*t| try t.allSumWithSignal(c_dt, in_ptr, out_ptr, count, ready),
             },
         }
     }
@@ -335,6 +360,7 @@ pub const JacclGroup = struct {
         switch (self.backend) {
             .mesh => |*m| try m.allSum(.bf16, ip, op, count),
             .ring => |*r| try r.allSum(.bf16, ip, op, count),
+            .tcp => |*t| try t.allSumWithSignal(.bf16, ip, op, count, null),
         }
     }
 
@@ -344,6 +370,7 @@ pub const JacclGroup = struct {
         switch (self.backend) {
             .mesh => |*m| try m.allSum(.u32, ip, op, count),
             .ring => |*r| try r.allSum(.u32, ip, op, count),
+            .tcp => |*t| try t.allSumWithSignal(.u32, ip, op, count, null),
         }
     }
 
@@ -360,6 +387,7 @@ pub const JacclGroup = struct {
                 try r.allGather(in_ptr, out_ptr, elem_bytes);
                 if (ready) |sig| sig.fire();
             },
+            .tcp => |*t| try t.allGatherWithSignal(in_ptr, out_ptr, elem_bytes, ready),
         }
     }
 
@@ -458,6 +486,7 @@ pub const JacclGroup = struct {
                 if (m.wide_rdma_enabled and max_len >= WIDE_MIN_BYTES) try m.ensureWideBuffers();
             },
             .ring => {},
+            .tcp => {},
         }
     }
 
@@ -465,6 +494,7 @@ pub const JacclGroup = struct {
         switch (self.backend) {
             .mesh => |*m| try m.allGatherVar(local, data, offsets, lens),
             .ring => |*r| try r.allGatherVar(local, data, offsets, lens),
+            .tcp => |*t| try t.allGatherVar(local, data, offsets, lens),
         }
     }
 

@@ -491,7 +491,8 @@ pub fn validateTileOrderCatalog(catalog: *const CheckpointCatalog, order: @impor
             if (seen_major and seen_pack) return error.Exl3TileOrderMixed;
             if (parsed.tileOrder() != order) return error.Exl3TileOrderMismatch;
             if (entry.ndim > 5) return error.Exl3GroupGeometry;
-            _ = try exl3.group_layout.trellisRate(order, entry.shapeSlice(), if (parsed.projection == 2) inter else hidden, if (parsed.projection == 2) hidden else inter);
+            const presliced_tp = if (std.c.getenv("SUSHI_TP_PRESLICED_EXPERTS")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
+            if (!presliced_tp) _ = try exl3.group_layout.trellisRate(order, entry.shapeSlice(), if (parsed.projection == 2) inter else hidden, if (parsed.projection == 2) hidden else inter);
         }
         if (holds) try exl3.shardTileOrderAgrees(order, shard.metaValue("tile_order"));
     }
