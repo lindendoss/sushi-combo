@@ -1,0 +1,199 @@
+//! What the shared Sushi Cooler contract (`src/cooler_contract_test.zig`) asks of a Flash-Next load: its tiny fixture
+//! and the reads only this arch can make.
+const std = @import("std");
+const mlx = @import("../mlx.zig");
+const model_mod = @import("../model.zig");
+const model_weights = @import("../model_weights.zig");
+const Trunk = @import("../trunk.zig").Trunk;
+const mtp_round = @import("../mtp_round.zig");
+const contract_util = @import("../arch/contract_util.zig");
+
+/// One per format Sushi Cooler runs (`qwen4_cooler.formatOf`): the STQ toy, the served-geometry STQ cut a full-suite
+/// run names (`docs/testsuite.md`: only it reaches the served kernels' widths), and the BF16 tiny.
+pub const fixtures = [_][:0]const u8{ "QWEN4_STQ_TINY", "QWEN4_TEST_MODEL", "QWEN4_BF16_TINY" };
+
+/// MTP's verdict is exact and a trellis (STQ/EXL3) pack's verify rows are a serial step's bytes, so its speculative
+/// request says its greedy tokens. A dense BF16 product takes another plan at each row count, on MLX as on the engine.
+pub fn specIsGreedy(config: *const model_mod.ModelConfig) bool {
+    const fmt = @import("qwen4_cooler.zig").formatOf(config) orelse return false;
+    return fmt.isTrellis();
+}
+
+/// Every contract load (STQ/EXL3 and native BF16 alike) loads resident with the PLE table left on SSD.
+pub fn prepare(_: std.mem.Allocator, _: *model_mod.ModelConfig, _: []const u8) !void {}
+
+/// The experts a contract load of `config` drops a layer (`--drop-expert`), streamed as a drop must be; null where the
+/// format keeps every expert. A trellis (STQ/EXL3) pack keeps a quarter.
+pub fn dropExperts(a: std.mem.Allocator, config: *model_mod.ModelConfig, dir: []const u8) !?u16 {
+    const fmt = @import("qwen4_cooler.zig").formatOf(config) orelse return null;
+    if (!fmt.isTrellis()) return null;
+    // A cap: the kept set of every fixture fits, so a pack whose layers are all rate-grouped plans them resident.
+    try contract_util.prepareStreamed(a, config, dir, true, 4 << 30);
+    return @intCast(config.num_experts / 4 * 3);
+}
+
+/// The served tiny's chat and Responses replies run on for hundreds of tokens.
+pub const server_long_replies = true;
+
+/// What a server test serves (`src/server_test.zig`), linked into `dir`: the tiny's weights with the cut fixture's
+/// tokenizer and chat template, which the tiny lacks.
+pub fn serverDir(dir: std.Io.Dir) !void {
+    const tiny = std.mem.span(std.c.getenv("QWEN4_STQ_TINY") orelse return error.SkipZigTest);
+    const cut = std.mem.span(std.c.getenv("QWEN4_TEST_MODEL") orelse return error.SkipZigTest);
+    const words = [_][]const u8{ "tokenizer.json", "tokenizer_config.json", "chat_template.jinja", "generation_config.json", "vocab.json", "merges.txt" };
+    try @import("../test_support.zig").linkInto(dir, tiny, &words);
+    const io = std.Io.Threaded.global_single_threaded.io();
+    for (words) |name| {
+        var target: [1024]u8 = undefined;
+        try dir.symLink(io, try std.fmt.bufPrint(&target, "{s}/{s}", .{ cut, name }), name, .{});
+    }
+}
+
+/// The tiny pack ships no tokenizer: ids under the 128 its calibration drew from.
+pub fn prompt(a: std.mem.Allocator, dir: []const u8) ![]u32 {
+    _ = dir;
+    const ids = try a.alloc(u32, 48);
+    for (ids, 0..) |*t, i| t.* = @intCast((i * 37 + 11) % 128);
+    return ids;
+}
+
+/// The weights of a Cooler load held outside an owned region: zero when every weight is mapped or built in one.
+pub fn weightsOutsideRegions(xfm: *Trunk) !usize {
+    const all = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(all);
+    try @import("qwen4_cooler.zig").appendWeights(xfm, all);
+    var outside: usize = 0;
+    for (0..mlx.mlx_vector_array_size(all)) |i| {
+        var arr: mlx.mlx_array = .{};
+        defer _ = mlx.mlx_array_free(arr);
+        try mlx.check(mlx.mlx_vector_array_get(&arr, all, i));
+        try mlx.check(mlx.mlx_array_eval(arr));
+        if (!model_weights.ownsPointer(mlx.engine.storePointer(arr))) outside += 1;
+    }
+    return outside;
+}
+
+/// `n` greedy tokens over `ids` in MTP draft and verify rounds: the spec path a request takes.
+pub fn specTokens(a: std.mem.Allocator, xfm: *Trunk, ids: []const u32, n: u32) !std.ArrayList(u32) {
+    return specTokensWith(a, xfm, ids, n, .{ .temperature = 0.0 });
+}
+
+/// `specTokens` under `sampling`.
+pub fn specTokensWith(a: std.mem.Allocator, xfm: *Trunk, ids: []const u32, n: u32, sampling: @import("../sampler.zig").SamplingParams) !std.ArrayList(u32) {
+    return specTokensAt(a, xfm, ids, n, sampling, 0);
+}
+
+/// `specTokensWith` with the request's draft depth cap at `depth` (0: the load's).
+pub fn specTokensAt(a: std.mem.Allocator, xfm: *Trunk, ids: []const u32, n: u32, sampling: @import("../sampler.zig").SamplingParams, depth: u32) !std.ArrayList(u32) {
+    return contract_util.collectSpecTokens(a, xfm, ids, n, sampling, specOptions(xfm, depth), null, mtp_round.nextMtp);
+}
+
+/// A speculative request's generator options with its draft depth cap at `depth` (0: the load's).
+pub fn specOptions(xfm: *Trunk, depth: u32) Generator.InitOptions {
+    return .{
+        .mtp = generate.MtpHeadRef.of("qwen4", xfm),
+        .mtp_enabled = true,
+        .model_has_mtp = true,
+        .mtp_depth = depth,
+        // The load's acceptance rule and tail, as the scheduler hands a served request.
+    };
+}
+
+/// The rows of KV the MTP head holds for the request whose half of the head is installed.
+pub fn headCacheTokens(xfm: *Trunk) usize {
+    return xfm.arch_state.qwen4.mtp.?.cache.residentCapacityTokens();
+}
+
+/// The bytes a request holds past its trunk's KV: the trunk's recurrent and QSA history entries, and the KV and QSA
+/// entry of the MTP head whose half is installed.
+pub fn stateHeldBytes(xfm: *Trunk) u64 {
+    const ssmEntryBytes = @import("../trunk.zig").ssmEntryBytes;
+    var bytes: u64 = 0;
+    if (xfm.ssm_entries) |entries| for (entries) |*e| {
+        bytes += ssmEntryBytes(e);
+    };
+    if (xfm.arch_state.qwen4.mtp) |*m| bytes += m.cache.residentBytes() + ssmEntryBytes(&m.entry);
+    return bytes;
+}
+
+/// `n` greedy tokens for each of `prompts`, every prompt prefilled in a slot of its own and every tick one forward of
+/// all the rows: the joined decode a served Cooler load runs (`qwen4_forward.forwardQwen4DecodeRows`).
+pub fn greedyRows(a: std.mem.Allocator, xfm: *Trunk, prompts: []const []const u32, n: u32) ![]std.ArrayList(u32) {
+    const Slot = @import("qwen4_test_support.zig").Qwen4TestSlot;
+    const rows = prompts.len;
+    const slots = try a.alloc(*Slot, rows);
+    defer a.free(slots);
+    var made: usize = 0;
+    defer for (slots[0..made]) |sl| sl.deinit(a);
+    const got = try a.alloc(std.ArrayList(u32), rows);
+    for (got) |*g| g.* = .empty;
+    errdefer {
+        for (got) |*g| g.deinit(a);
+        a.free(got);
+    }
+    for (prompts, 0..) |p, i| {
+        slots[i] = try Slot.initWith(a, xfm.config.num_hidden_layers, xfm.cache.config);
+        made += 1;
+        const ids = try a.alloc(i32, p.len);
+        defer a.free(ids);
+        for (ids, p) |*d, t| d.* = @intCast(t);
+        // As a request prefills: all but the last token without a readout (no row of it is sampled), then the last
+        // alone, whose logits are a decode row's.
+        if (ids.len > 1) {
+            slots[i].ctx.skip_lm_head = true;
+            defer slots[i].ctx.skip_lm_head = false;
+            const hidden = try slots[i].forward(xfm, ids[0 .. ids.len - 1]);
+            defer _ = mlx.mlx_array_free(hidden);
+            try mlx.check(mlx.mlx_array_eval(hidden));
+        }
+        const logits = try slots[i].forward(xfm, ids[ids.len - 1 ..]);
+        defer _ = mlx.mlx_array_free(logits);
+        try got[i].append(a, try lastArgmax(xfm, logits));
+    }
+    const ctxs = try a.alloc(*@import("../trunk.zig").ForwardCtx, rows);
+    defer a.free(ctxs);
+    const toks = try a.alloc(u32, rows);
+    defer a.free(toks);
+    for (1..n) |_| {
+        for (0..rows) |i| {
+            ctxs[i] = &slots[i].ctx;
+            toks[i] = got[i].items[got[i].items.len - 1];
+        }
+        const out = try @import("qwen4_forward.zig").forwardQwen4DecodeRows(xfm, toks, ctxs, null);
+        defer {
+            for (out) |o| _ = mlx.mlx_array_free(o);
+            a.free(out);
+        }
+        for (out, 0..) |o, i| try got[i].append(a, try lastArgmax(xfm, o));
+    }
+    return got;
+}
+
+fn lastArgmax(xfm: *Trunk, logits: mlx.mlx_array) !u32 {
+    const s = xfm.s;
+    const shape = mlx.getShape(logits);
+    const qwen4_plan_exec = @import("qwen4_plan_exec.zig");
+    var ex = try qwen4_plan_exec.beginExec(xfm, false);
+    errdefer qwen4_plan_exec.abortExec(&ex);
+    const tok: u32 = blk: {
+        var flat = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(flat);
+        try mlx.check(mlx.mlx_reshape(&flat, logits, &[_]c_int{ -1, shape[shape.len - 1] }, 2, s));
+        var am = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(am);
+        try mlx.check(mlx.mlx_argmax_axis(&am, flat, 1, false, s));
+        try mlx.check(mlx.mlx_array_eval(am));
+        const ids = mlx.mlx_array_data_uint32(am) orelse return error.NoArgmax;
+        break :blk ids[mlx.mlx_array_size(am) - 1];
+    };
+    try qwen4_plan_exec.endExec(&ex);
+    return tok;
+}
+
+const generate = @import("../generate.zig");
+const Generator = generate.Generator;
+
+/// Whether the load holds the MTP head the fixture ships.
+pub fn headLoaded(xfm: *Trunk) bool {
+    return xfm.arch_state.qwen4.mtp != null;
+}

@@ -1,0 +1,640 @@
+//! Hybrid decode. A block owns one mixer and at most one FFN.
+const std = @import("std");
+const api = @import("../tensor/api.zig");
+const Ops = @import("../mlx_ops.zig").Ops;
+const Arr = api.Arr;
+const cfg = @import("mistral5_config.zig");
+const W = @import("mistral5_weights.zig");
+const wide = @import("mistral5_wide_res.zig");
+const mlp = @import("mistral5_mlp.zig");
+const model = @import("mistral5_model.zig");
+const stream_mod = @import("mistral5_stream.zig");
+const expectError = @import("../test_expect.zig").expectError;
+const core = api.core_mod;
+
+fn packedWords(w: Arr) !Arr {
+    const t = try core.take(w);
+    defer core.release(t);
+    return core.handle(try api.ops_mod.reinterpret(t, .uint32));
+}
+
+const fast6 = @import("../fast6_dense.zig");
+const fast8 = @import("../fast8_dense.zig");
+
+pub fn linear(o: *Ops, x: Arr, w: W.DenseLin) !Arr {
+    return o.own(switch (w.mode) {
+        .bf16 => try mlp.linear(x, w.weight),
+        .fast6_g1 => try fast6.linear(o.s, x, w.weight, w.scales),
+        .fast8 => try fast8.linear(o.s, x, w.weight, w.scales),
+        .mxfp8 => if (mlp.mxfp8RowsFit(x, w.weight, w.scales)) try mlp.mxfp8Rows(x, w.weight, w.scales) else blk: {
+            const words = try packedWords(w.weight);
+            defer api.free(words);
+            break :blk try api.quantizedMatmul(x, words, w.scales, api.none, true, 32, 8, .mxfp8);
+        },
+    });
+}
+
+fn canFuseRotate(x: Arr, w: W.DenseLin) bool {
+    if (w.mode != .fast6_g1) return false;
+    const dims = api.getShape(x);
+    return dims.len >= 2 and dims[0] <= 8 and @rem(dims[dims.len - 1], 128) == 0;
+}
+
+fn canFuseQuantDims(rows: c_int, d: c_int, w: W.DenseLin, nax: bool) bool {
+    return nax and w.mode == .fast6_g1 and rows > 8 and d > 0 and d <= 16896 and @rem(d, 128) == 0;
+}
+
+fn canFuseQuant(x: Arr, w: W.DenseLin) bool {
+    const dims = api.getShape(x);
+    return dims.len == 2 and canFuseQuantDims(dims[0], dims[1], w, @import("../nax_gate.zig").verifyQmmNaxAvailable());
+}
+
+fn canFuseQuantStreams(streams: Arr, w: W.DenseLin) bool {
+    const dims = api.getShape(streams);
+    return dims.len == 2 and @rem(dims[1], 3) == 0 and canFuseQuantDims(dims[0], @divExact(dims[1], 3), w, @import("../nax_gate.zig").verifyQmmNaxAvailable());
+}
+
+fn linearPreQuant(o: *Ops, qa: fast6.QuantizedActivation, w: W.DenseLin) !Arr {
+    return o.own(try fast6.linearPreQuant(o.s, qa, w.weight, w.scales, .bfloat16));
+}
+
+fn linearMaybeRotated(o: *Ops, x: Arr, w: W.DenseLin, rotated: bool) !Arr {
+    if (rotated and w.mode == .fast6_g1) return o.own(try fast6.linearRotated(o.s, x, w.weight, w.scales));
+    return linear(o, x, w);
+}
+
+fn projections(o: *Ops, x: Arr, comptime n: usize, layers: [n]W.DenseLin) ![n]Arr {
+    var weights: [n]Arr = undefined;
+    var scales: [n]Arr = undefined;
+    var out: [n]Arr = undefined;
+    const mode = layers[0].mode;
+    if (n == 6 and mode == .bf16) one: {
+        for (layers, &weights) |w, *dst| {
+            if (w.mode != .bf16 or !mlp.rowsFit(x, w.weight)) break :one;
+            dst.* = w.weight;
+        }
+        if (o.values.len - o.count < n) return error.GraphTooLarge;
+        out = try mlp.linearRows6(x, weights);
+        for (out) |arr| _ = try o.own(arr);
+        return out;
+    }
+    for (layers, 0..) |w, i| {
+        if (w.mode != mode or (mode != .fast6_g1 and mode != .fast8)) {
+            for (layers, 0..) |layer, j| out[j] = try linear(o, x, layer);
+            return out;
+        }
+        weights[i] = w.weight;
+        scales[i] = w.scales;
+    }
+    if (o.values.len - o.count < n) return error.GraphTooLarge;
+    if (mode == .fast6_g1) try fast6.linearShared(o.s, x, &weights, &scales, &out) else try fast8.linearShared(o.s, x, &weights, &scales, &out);
+    for (out) |arr| _ = try o.own(arr);
+    return out;
+}
+
+fn block(b: anytype, ffn: cfg.FfnType, sink: anytype) !void {
+    const shortcut = if (ffn == .moe) try b.readShortcut() else null;
+    try b.mix();
+    switch (ffn) {
+        .none => {},
+        .dense => try b.dense(),
+        .moe => try b.moe(shortcut.?, sink),
+    }
+}
+
+const Block = struct {
+    o: *Ops,
+    r: *model.Request,
+    batch: ?[]const Group = null,
+    c: *const cfg.Config,
+    stream: ?*stream_mod.StreamEngine = null,
+    streams: Arr,
+    w: *const W.BlockW,
+    slot: usize,
+    mixer: ?Arr = null,
+
+    fn reader(self: *Block, logits: Arr, weight: Arr) wide.Read {
+        return .{ .logits = logits, .weight = weight, .eps = self.c.norm_eps };
+    }
+
+    fn mixRotates(self: *const Block) bool {
+        return switch (self.w.attention) {
+            .gdp => |w| if (w.in_proj) |p| canFuseRotate(self.streams, p) else false,
+            .dsa => false,
+        };
+    }
+
+    fn input(self: *Block, shortcut: ?wide.Read, rot_first: bool) !Arr {
+        const first = self.reader(self.w.attention_connection.read_logit, self.w.attention_norm);
+        return self.o.own(try wide.readRotated(self.streams, first, shortcut, rot_first, false));
+    }
+
+    fn readShortcut(self: *Block) !Arr {
+        const w = self.w.ffn.moe;
+        const pair = try self.input(self.reader(w.shortcut_read_logit.?, w.shortcut_moe_pre_norm.?), self.mixRotates());
+        const shape = api.getShape(pair);
+        const flat = try self.o.reshape(pair, &.{ 2 * shape[1], shape[2] });
+        self.mixer = try self.o.slice(flat, 0, 0, shape[1]);
+        return self.o.slice(flat, 0, shape[1], 2 * shape[1]);
+    }
+
+    fn write(self: *Block, c: W.WideConnW, update: Arr, extra: ?Arr) !void {
+        try wide.writeWithForget(self.streams, update, extra, c.write_logit, c.retention_logit, self.c.wide_res.max_forget);
+    }
+
+    fn mix(self: *Block) !void {
+        if (self.mixer == null and self.w.attention == .gdp) {
+            const w = self.w.attention.gdp;
+            if (w.in_proj) |proj| if (canFuseQuantStreams(self.streams, proj)) {
+                const first = self.reader(self.w.attention_connection.read_logit, self.w.attention_norm);
+                const qa = try wide.readQuantized(self.streams, first);
+                defer qa.deinit();
+                const packed_in = try linearPreQuant(self.o, qa, proj);
+                const y = if (self.batch) |reqs|
+                    try gdpBatchProjected(self.o, reqs, self.slot, packed_in, undefined, w, self.c)
+                else
+                    try linear(self.o, try self.o.own(try applyGdp(self.r, self.slot, w, self.c, packed_in, undefined)), w.wo);
+                try self.write(self.w.attention_connection, y, null);
+                return;
+            };
+        }
+        const rot = self.mixRotates();
+        const x = self.mixer orelse try self.input(null, rot);
+        const y = if (self.batch) |reqs| switch (self.w.attention) {
+            .gdp => |w| try gdpBatch(self.o, reqs, self.slot, x, w, self.c, rot),
+            .dsa => |w| try attentionGroups(self.o, reqs, self.slot, x, w, self.c.dsa),
+        } else switch (self.w.attention) {
+            .gdp => |w| try gdpForward(self.o, self.r, self.slot, x, w, self.c, rot),
+            .dsa => |w| try attention(self.o, self.r, self.slot, self.r.cache.pos, x, w, self.c.dsa),
+        };
+        try self.write(self.w.attention_connection, y, null);
+    }
+
+    fn ffnInput(self: *Block, rot: bool) !Arr {
+        const read = self.reader(self.w.ffn_connection.?.read_logit, self.w.ffn_norm.?);
+        return self.o.own(try wide.readRotated(self.streams, read, null, rot, false));
+    }
+
+    fn ffnInputQuantized(self: *Block) !fast6.QuantizedActivation {
+        const read = self.reader(self.w.ffn_connection.?.read_logit, self.w.ffn_norm.?);
+        return wide.readQuantized(self.streams, read);
+    }
+
+    fn dense(self: *Block) !void {
+        const w = self.w.ffn.dense;
+        const up = if (canFuseQuantStreams(self.streams, w.w1)) blk: {
+            const qa = try self.ffnInputQuantized();
+            defer qa.deinit();
+            break :blk try linearPreQuant(self.o, qa, w.w1);
+        } else blk: {
+            const rot1 = canFuseRotate(self.streams, w.w1);
+            break :blk try linearMaybeRotated(self.o, try self.ffnInput(rot1), w.w1, rot1);
+        };
+        const out = if (canFuseQuant(up, w.w2)) blk: {
+            const qa = try mlp.activateScaledQuantized(up, self.c.clamp_scale);
+            defer qa.deinit();
+            break :blk try linearPreQuant(self.o, qa, w.w2);
+        } else blk: {
+            const rot2 = canFuseRotate(up, w.w2);
+            const act = try self.o.own(try mlp.activateScaledRotated(up, self.c.clamp_scale, rot2));
+            break :blk try linearMaybeRotated(self.o, act, w.w2, rot2);
+        };
+        try self.write(self.w.ffn_connection.?, out, null);
+    }
+
+    fn moe(self: *Block, shortcut: Arr, sink: anytype) !void {
+        const w = self.w.ffn.moe;
+        const shared_qa: ?fast6.QuantizedActivation = if (canFuseQuantStreams(self.streams, w.shared_experts.w1))
+            try self.ffnInputQuantized()
+        else
+            null;
+        defer if (shared_qa) |qa| qa.deinit();
+        const rot_shared = shared_qa == null and canFuseRotate(self.streams, w.shared_experts.w1);
+        const shared_in = if (shared_qa == null) try self.ffnInput(rot_shared) else api.none;
+        const y = try expertsImpl(sink, self.o, w, shared_in, shared_qa, shortcut, self.c, self.stream, rot_shared);
+        try self.write(self.w.ffn_connection.?, y.routed, y.shared);
+    }
+};
+
+pub fn forward(m: *model.Model, r: *model.Request, embeddings: Arr) !Arr {
+    return run(m, r, null, embeddings, null);
+}
+
+pub const Group = struct { req: *model.Request, rows: usize };
+
+fn singleRows(reqs: []const *model.Request, buf: *[model.max_batch]Group, x_shape: []const c_int) ![]const Group {
+    if (reqs.len == 0 or reqs.len > buf.len or x_shape.len != 2 or x_shape[0] != reqs.len) return error.InvalidMistral5Input;
+    for (reqs, 0..) |req, i| buf[i] = .{ .req = req, .rows = 1 };
+    return buf[0..reqs.len];
+}
+
+pub fn forwardBatch(m: *model.Model, reqs: []const *model.Request, embeddings: Arr) !Arr {
+    var buf: [model.max_batch]Group = undefined;
+    return forwardGroups(m, try singleRows(reqs, &buf, api.getShape(embeddings)), embeddings);
+}
+
+pub fn forwardGroups(m: *model.Model, groups: []const Group, embeddings: Arr) !Arr {
+    if (groups.len == 0 or groups.len > model.max_batch) return error.InvalidMistral5Input;
+    var total: usize = 0;
+    for (groups) |g| {
+        if (g.rows == 0 or g.rows > model.max_group_rows - total) return error.InvalidMistral5Input;
+        total += g.rows;
+    }
+    try mlp.check(embeddings, .bfloat16, &.{ @intCast(total), @intCast(m.config.dim) });
+    return run(m, groups[0].req, groups, embeddings, null);
+}
+
+/// A null sink specializes away the entire calibration path.
+pub fn forwardCapture(m: *model.Model, r: *model.Request, embeddings: Arr, sink: anytype) !Arr {
+    return run(m, r, null, embeddings, sink);
+}
+
+fn run(m: *model.Model, r: *model.Request, groups: ?[]const Group, embeddings: Arr, sink: anytype) !Arr {
+    if (m.stream) |st| st.beginForward();
+    defer if (m.stream) |st| st.finishForward();
+    const x = try api.astype(embeddings, .float32);
+    defer api.free(x);
+    const streams = try api.concat(&.{ x, x, x }, 1);
+    defer api.free(streams);
+    var gdp_idx: usize = 0;
+    var dsa_idx: usize = 0;
+    for (m.config.layerSlice(), m.weights.blocks) |spec, *weights| {
+        var o: Ops = .{ .s = m.s };
+        defer o.deinit();
+        const cursor = if (spec.mixer == .gdp) &gdp_idx else &dsa_idx;
+        var b: Block = .{ .o = &o, .r = r, .batch = groups, .c = &m.config, .stream = m.stream, .streams = streams, .w = weights, .slot = cursor.* };
+        try block(&b, spec.ffn, sink);
+        cursor.* += 1;
+    }
+    return wide.wideResidualReadout(streams, .{ .logits = m.weights.read_logit, .weight = m.weights.norm, .eps = m.config.norm_eps });
+}
+
+const gdp = @import("mistral5_gdp.zig");
+
+fn gdpParams(w: W.GdpW) gdp.Params {
+    return .{ .conv = w.conv, .a_log = w.A_log, .dt_bias = w.dt_bias, .o_norm = w.o_norm };
+}
+
+fn rowViews(o: *Ops, arrays: anytype, start: usize, end: usize) !@TypeOf(arrays) {
+    var views: @TypeOf(arrays) = undefined;
+    for (arrays, &views) |a, *v| v.* = try o.own(try model.rows(a, start, end));
+    return views;
+}
+
+fn gdpBatch(o: *Ops, groups: []const Group, slot: usize, x: Arr, w: W.GdpW, c: *const cfg.Config, rotated: bool) !Arr {
+    const packed_in = if (w.in_proj) |proj| try linearMaybeRotated(o, x, proj, rotated) else null;
+    const parts = if (packed_in == null) try projections(o, x, 6, .{ w.wq, w.wk, w.wv, w.wo_gate, w.w_decay, w.w_beta }) else undefined;
+    return gdpBatchProjected(o, groups, slot, packed_in, parts, w, c);
+}
+
+fn gdpBatchProjected(o: *Ops, groups: []const Group, slot: usize, packed_in: ?Arr, parts: [6]Arr, w: W.GdpW, c: *const cfg.Config) !Arr {
+    var ys: [model.max_batch]Arr = undefined;
+    var n_ys: usize = 0;
+    var off: usize = 0;
+    const params = gdpParams(w);
+    const opts: gdp.Options = .{ .eps = c.norm_eps, .lower_bound = c.gdp.lower_bound };
+    var i: usize = 0;
+    while (i < groups.len) {
+        if (groups[i].rows == 1 and groups[i].req.verify == null) {
+            var j = i + 1;
+            while (j < groups.len and groups[j].rows == 1 and groups[j].req.verify == null) : (j += 1) {}
+            const run_len = j - i;
+            if (run_len >= 2) {
+                var tmp: Ops = .{ .s = o.s };
+                defer tmp.deinit();
+                var caches: [model.max_batch]*gdp.Cache = undefined;
+                for (groups[i..j], 0..) |g, k| caches[k] = &g.req.cache.gdpSlice()[slot];
+                const end = off + run_len;
+                ys[n_ys] = if (packed_in) |p|
+                    try o.own(try gdp.applyPackedBatch(caches[0..run_len], try tmp.own(try model.rows(p, off, end)), params, opts))
+                else blk: {
+                    const v = try rowViews(&tmp, parts, off, end);
+                    break :blk try o.own(try gdp.applySeparateBatch(caches[0..run_len], v[0], v[1], v[2], v[3], v[4], v[5], params, opts));
+                };
+                n_ys += 1;
+                off = end;
+                i = j;
+                continue;
+            }
+        }
+        if (groups[i].req.verify != null) {
+            const slot_rows = groups[i].rows;
+            var j = i + 1;
+            while (j < groups.len and groups[j].req.verify != null and groups[j].rows == slot_rows) : (j += 1) {}
+            const run_len = j - i;
+            if (run_len >= 2) {
+                const trace = @import("mistral5_gdp_trace.zig");
+                var tmp: Ops = .{ .s = o.s };
+                defer tmp.deinit();
+                var caches: [model.max_batch]*gdp.Cache = undefined;
+                var holds: [model.max_batch]trace.Replay = @splat(.{});
+                var hist_seqs: [model.max_batch]Arr = @splat(api.none);
+                var transferred = false;
+                defer if (!transferred) {
+                    for (holds[0..run_len]) |*h| h.deinit();
+                    for (hist_seqs[0..run_len]) |hs| api.free(hs);
+                };
+                for (groups[i..j], 0..) |g, k| {
+                    const v = &g.req.verify.?;
+                    v.clearSlot(slot);
+                    v.gdp_count = @max(v.gdp_count, @as(u16, @intCast(slot + 1)));
+                    caches[k] = &g.req.cache.gdpSlice()[slot];
+                }
+                const end = off + run_len * slot_rows;
+                const rows_c: c_int = @intCast(slot_rows);
+                ys[n_ys] = if (packed_in) |p|
+                    try o.own(try trace.applyPackedTraceBatch(caches[0..run_len], try tmp.own(try model.rows(p, off, end)), rows_c, params, opts, holds[0..run_len], hist_seqs[0..run_len]))
+                else blk: {
+                    const views = try rowViews(&tmp, parts, off, end);
+                    break :blk try o.own(try trace.applySeparateTraceBatch(caches[0..run_len], rows_c, views[0], views[1], views[2], views[3], views[4], views[5], params, opts, holds[0..run_len], hist_seqs[0..run_len]));
+                };
+                for (groups[i..j], 0..) |g, k| {
+                    const v = &g.req.verify.?;
+                    v.gdp_state_seq[slot] = holds[k];
+                    v.gdp_hist_seq[slot] = hist_seqs[k];
+                }
+                transferred = true;
+                n_ys += 1;
+                off = end;
+                i = j;
+                continue;
+            }
+        }
+        const g = groups[i];
+        var tmp: Ops = .{ .s = o.s };
+        defer tmp.deinit();
+        const end = off + g.rows;
+        const joined = if (packed_in) |a| try tmp.own(try model.rows(a, off, end)) else null;
+        const views = if (joined == null) try rowViews(&tmp, parts, off, end) else undefined;
+        ys[n_ys] = try o.own(try applyGdp(g.req, slot, w, c, joined, views));
+        n_ys += 1;
+        off = end;
+        i += 1;
+    }
+    const y = if (n_ys == 1) ys[0] else try o.own(try api.concat(ys[0..n_ys], 0));
+    return linear(o, y, w.wo);
+}
+
+fn gdpForward(o: *Ops, req: *model.Request, slot: usize, x: Arr, w: W.GdpW, c: *const cfg.Config, rotated: bool) !Arr {
+    const packed_in = if (w.in_proj) |proj| try linearMaybeRotated(o, x, proj, rotated) else null;
+    const parts = if (packed_in == null) try projections(o, x, 6, .{ w.wq, w.wk, w.wv, w.wo_gate, w.w_decay, w.w_beta }) else undefined;
+    return linear(o, try o.own(try applyGdp(req, slot, w, c, packed_in, parts)), w.wo);
+}
+
+fn applyGdp(req: *model.Request, slot: usize, w: W.GdpW, c: *const cfg.Config, packed_in: ?Arr, a: [6]Arr) !Arr {
+    const cache = &req.cache.gdpSlice()[slot];
+    const params = gdpParams(w);
+    const opts: gdp.Options = .{ .eps = c.norm_eps, .lower_bound = c.gdp.lower_bound };
+    const trace = @import("mistral5_gdp_trace.zig");
+    if (req.verify) |*v| {
+        v.clearSlot(slot);
+        v.gdp_count = @max(v.gdp_count, @as(u16, @intCast(slot + 1)));
+        if (packed_in) |p| return trace.applyPackedTrace(cache, p, params, opts, &v.gdp_state_seq[slot], &v.gdp_hist_seq[slot]);
+        return trace.applySeparateTrace(cache, a[0], a[1], a[2], a[3], a[4], a[5], params, opts, &v.gdp_state_seq[slot], &v.gdp_hist_seq[slot]);
+    }
+    if (packed_in) |p| return gdp.applyPacked(cache, p, params, opts);
+    return gdp.applySeparate(cache, a[0], a[1], a[2], a[3], a[4], a[5], params, opts);
+}
+
+fn idxWeights(w: W.DsaW) @import("mistral5_index.zig").Weights {
+    const i = w.indexer;
+    return .{
+        .q_input_norm = .{ .w = i.q_input_norm, .bias = i.q_input_norm_bias },
+        .k_norm = .{ .w = i.k_norm, .bias = i.k_norm_bias },
+        .wk = i.wk.weight,
+        .weights_proj = i.weights_proj.weight,
+        .wq_b = i.wq_b,
+    };
+}
+
+fn indexPicks(o: *Ops, x: Arr, w: W.DsaW, index: Arr, p: c_int, dsa_cfg: cfg.DsaConfig) !?Arr {
+    return @import("mistral5_index.zig").forwardWithEps(o.s, x, idxWeights(w), index, p, dsa_cfg.norm_eps);
+}
+
+fn projectQkv(o: *Ops, x: Arr, w: W.DsaW) ![3]Arr {
+    return if (w.qkv_proj) |proj| blk: {
+        const joined = try fast6.linear(o.s, x, proj.weight, proj.scales);
+        defer api.free(joined);
+        if (o.values.len - o.count < 3) return error.GraphTooLarge;
+        const split = try mlp.splitQkv(joined);
+        for (split) |a| _ = try o.own(a);
+        break :blk split;
+    } else try projections(o, x, 3, .{ w.wq, w.wk, w.wv });
+}
+
+pub fn attentionBatch(o: *Ops, reqs: []const *model.Request, slot: usize, x: Arr, w: W.DsaW, dsa_cfg: cfg.DsaConfig) !Arr {
+    var buf: [model.max_batch]Group = undefined;
+    return attentionGroups(o, try singleRows(reqs, &buf, api.getShape(x)), slot, x, w, dsa_cfg);
+}
+
+fn attentionGroups(o: *Ops, groups: []const Group, slot: usize, x: Arr, w: W.DsaW, dsa_cfg: cfg.DsaConfig) !Arr {
+    const idx_mod = @import("mistral5_index.zig");
+    const attn_mod = @import("mistral5_attn.zig");
+    const offload = @import("mistral5_offload.zig");
+    var any_offload = false;
+    for (groups) |g| {
+        if (g.req.offload_rt != null) {
+            any_offload = true;
+            break;
+        }
+    }
+    var need_scores = false;
+    for (groups) |g| {
+        if (g.req.cache.pos + g.rows > idx_mod.topk) {
+            need_scores = true;
+            break;
+        }
+    }
+    if (any_offload) {
+        var proj = try idx_mod.projectBatch(o.s, x, idxWeights(w), dsa_cfg.norm_eps, need_scores);
+        defer proj.deinit();
+        var qkv_opt: ?[3]Arr = null;
+        var out: Arr = api.none;
+        var base_off: usize = 0;
+        var sub_start: usize = 0;
+        while (sub_start < groups.len) {
+            // Chunk to `W_INFLIGHT` so a batch > 32 groups never exhausts the ring window slots.
+            const sub_end = @min(sub_start + offload.W_INFLIGHT, groups.len);
+            const sub = groups[sub_start..sub_end];
+            const defer_unpin = sub.len > 1;
+            var picks_arr: [offload.W_INFLIGHT]?Arr = @splat(null);
+            defer for (picks_arr[0..sub.len]) |p| if (p) |ids| api.free(ids);
+            var preps: [offload.W_INFLIGHT]offload.PreparedAttn = @splat(.{});
+            defer for (preps[0..sub.len]) |*pr| pr.deinit();
+            var batch_rt: ?*offload.Runtime = null;
+            defer if (batch_rt) |rt| rt.releaseBatchWindows(preps[0..sub.len]);
+
+            var off: usize = base_off;
+            for (sub, 0..) |g, i| {
+                const r = g.req;
+                const cache = &r.cache.dsaSlice()[slot];
+                const p: c_int = @intCast(r.cache.pos);
+                picks_arr[i] = try idx_mod.selectFromBatch(o.s, &proj, @intCast(off), @intCast(g.rows), cache.index, p);
+                if (r.offload_rt) |rt| {
+                    if (batch_rt == null) batch_rt = rt;
+                    const req_slot = r.offload_slot orelse return error.InvalidSlot;
+                    const is_verify = r.verify != null;
+                    const is_prefill = g.rows > 1 and !is_verify;
+                    preps[i] = try rt.prepareAttentionDeferred(req_slot, @intCast(slot), r.cache.pos, g.rows, picks_arr[i], is_prefill, is_verify, defer_unpin);
+                }
+                off += g.rows;
+            }
+            if (qkv_opt == null) {
+                qkv_opt = try projectQkv(o, x, w);
+                out = try o.own(api.core_mod.handle(try api.core_mod.fresh(.bfloat16, api.getShape(qkv_opt.?[0]))));
+            }
+            const qkv = qkv_opt.?;
+            off = base_off;
+            for (sub, 0..) |g, i| {
+                const r = g.req;
+                const end = off + g.rows;
+                var tmp: Ops = .{ .s = o.s };
+                defer tmp.deinit();
+                const a = try rowViews(&tmp, qkv, off, end);
+                if (r.offload_rt) |rt| {
+                    const is_verify = r.verify != null;
+                    const is_prefill = g.rows > 1 and !is_verify;
+                    const dst = try tmp.own(try model.rows(out, off, end));
+                    api.free(try rt.finishAttention(&preps[i], a[0], a[1], a[2], picks_arr[i], dst, is_prefill, is_verify));
+                } else {
+                    const cache = &r.cache.dsaSlice()[slot];
+                    try attn_mod.attentionInto(a[0], a[1], a[2], cache.kv, @intCast(r.cache.pos), picks_arr[i], out, @intCast(off));
+                }
+                off = end;
+            }
+            base_off = off;
+            sub_start = sub_end;
+        }
+        return linear(o, out, w.wo);
+    }
+
+    const qkv = try projectQkv(o, x, w);
+    var proj = try idx_mod.projectBatch(o.s, x, idxWeights(w), dsa_cfg.norm_eps, need_scores);
+    defer proj.deinit();
+    const out = try o.own(api.core_mod.handle(try api.core_mod.fresh(.bfloat16, api.getShape(qkv[0]))));
+    var off: usize = 0;
+    for (groups) |g| {
+        const r = g.req;
+        const end = off + g.rows;
+        var tmp: Ops = .{ .s = o.s };
+        defer tmp.deinit();
+        const cache = &r.cache.dsaSlice()[slot];
+        const p: c_int = @intCast(r.cache.pos);
+        const picks = try idx_mod.selectFromBatch(o.s, &proj, @intCast(off), @intCast(g.rows), cache.index, p);
+        defer if (picks) |ids| api.free(ids);
+        const a = try rowViews(&tmp, qkv, off, end);
+        try attn_mod.attentionInto(a[0], a[1], a[2], cache.kv, p, picks, out, @intCast(off));
+        off = end;
+    }
+    return linear(o, out, w.wo);
+}
+
+pub fn attention(o: *Ops, req: *model.Request, slot: usize, pos: usize, x: Arr, w: W.DsaW, dsa_cfg: cfg.DsaConfig) !Arr {
+    const p: c_int = @intCast(pos);
+    const cache = &req.cache.dsaSlice()[slot];
+    const picks = try indexPicks(o, x, w, cache.index, p, dsa_cfg);
+    defer if (picks) |ids| api.free(ids);
+    if (req.offload_rt) |rt| {
+        const req_slot = req.offload_slot orelse return error.InvalidSlot;
+        const n_rows: usize = @intCast(api.getShape(x)[0]);
+        const is_verify = req.verify != null;
+        const is_prefill = n_rows > 1 and !is_verify;
+        var prep = try rt.prepareAttention(req_slot, @intCast(slot), pos, n_rows, picks, is_prefill, is_verify);
+        defer prep.deinit();
+        const qkv = try projectQkv(o, x, w);
+        const y = try o.own(try rt.finishAttention(&prep, qkv[0], qkv[1], qkv[2], picks, api.none, is_prefill, is_verify));
+        return linear(o, y, w.wo);
+    }
+    const qkv = try projectQkv(o, x, w);
+    const y = try o.own(try @import("mistral5_attn.zig").attention(qkv[0], qkv[1], qkv[2], cache.kv, p, picks));
+    return linear(o, y, w.wo);
+}
+
+const moe_mod = @import("mistral5_moe.zig");
+
+pub fn experts(o: *Ops, w: W.LatentMoeW, shared: Arr, shortcut: Arr, c: *const cfg.Config, stream: ?*stream_mod.StreamEngine) !moe_mod.Result {
+    return expertsRotated(o, w, shared, shortcut, c, stream, false);
+}
+
+pub fn expertsRotated(o: *Ops, w: W.LatentMoeW, shared: Arr, shortcut: Arr, c: *const cfg.Config, stream: ?*stream_mod.StreamEngine, shared_rotated: bool) !moe_mod.Result {
+    return expertsImpl(null, o, w, shared, null, shortcut, c, stream, shared_rotated);
+}
+
+fn expertsImpl(sink: anytype, o: *Ops, w: W.LatentMoeW, shared: Arr, shared_qa: ?fast6.QuantizedActivation, shortcut: Arr, c: *const cfg.Config, stream: ?*stream_mod.StreamEngine, shared_rotated: bool) !moe_mod.Result {
+    const logits = try o.own(try moe_mod.gateLogits(shortcut, w.gate.weight));
+    const latent = try linear(o, shortcut, w.routed_expert_down_proj);
+    const route_opts: moe_mod.RouteOpts = .{
+        .bias_on_score = c.moe.bias_on_score,
+        .routed_scale = c.moe.routed_scale,
+        .top_k = c.moe.top_k,
+        .clamp_scale = c.clamp_scale,
+    };
+    const rot_up = w.bank != .streamed and canFuseRotate(latent, w.routed_expert_up_proj);
+    const y = try o.own(if (@TypeOf(sink) != @TypeOf(null))
+        try sink.routed(latent, logits, w, c.norm_eps, route_opts, rot_up)
+    else switch (w.bank) {
+        .streamed => |moe_idx| try (stream orelse return error.MissingExpertStream).routedLatent(moe_idx, latent, logits, w.router_biases, w.routed_expert_norm, c.norm_eps, route_opts),
+        .dense, .ragged, .pair1 => try moe_mod.routedLatentRotated(latent, logits, w.router_biases, w.bank, w.routed_expert_norm, c.norm_eps, route_opts, rot_up),
+    });
+    const up = if (shared_qa) |qa|
+        try linearPreQuant(o, qa, w.shared_experts.w1)
+    else
+        try linearMaybeRotated(o, shared, w.shared_experts.w1, shared_rotated);
+    const shared_out = if (canFuseQuant(up, w.shared_experts.w2)) blk: {
+        const qa = try mlp.activateScaledQuantized(up, c.clamp_scale);
+        defer qa.deinit();
+        break :blk try linearPreQuant(o, qa, w.shared_experts.w2);
+    } else blk: {
+        const rot_w2 = canFuseRotate(up, w.shared_experts.w2);
+        const act = try self_act(o, up, c.clamp_scale, rot_w2);
+        break :blk try linearMaybeRotated(o, act, w.shared_experts.w2, rot_w2);
+    };
+    return .{
+        .routed = try linearMaybeRotated(o, y, w.routed_expert_up_proj, rot_up),
+        .shared = shared_out,
+    };
+}
+
+fn self_act(o: *Ops, up: Arr, clamp_scale: f32, rot: bool) !Arr {
+    return o.own(try mlp.activateScaledRotated(up, clamp_scale, rot));
+}
+
+test "mistral5 shortcut precedes mixer write and shared expert sees updated streams" {
+    const Probe = struct {
+        x: u32 = 3,
+        fn readShortcut(self: *@This()) !u32 {
+            return self.x;
+        }
+        fn mix(self: *@This()) !void {
+            self.x += 4;
+        }
+        fn moe(self: *@This(), shortcut: u32, _: @TypeOf(null)) !void {
+            self.x = 10 * shortcut + self.x;
+        }
+        fn dense(self: *@This()) !void {
+            self.x *= 2;
+        }
+    };
+    var p: Probe = .{};
+    try block(&p, .moe, null);
+    try std.testing.expectEqual(37, p.x);
+    try block(&p, .none, null);
+    try std.testing.expectEqual(41, p.x);
+    try block(&p, .dense, null);
+    try std.testing.expectEqual(90, p.x);
+}
+
+test "mistral5 single-row requests must cover the joined attention output" {
+    var buf: [model.max_batch]Group = undefined;
+    var req: model.Request = undefined;
+    try expectError(error.InvalidMistral5Input, singleRows(&.{&req}, &buf, &.{ 2, 128 }));
+    try std.testing.expectEqual(1, (try singleRows(&.{&req}, &buf, &.{ 1, 128 })).len);
+}
+
+test "mistral5 A8 fusion preserves the non-NAX dense path and Flash width fallback" {
+    const w: W.DenseLin = .{ .weight = api.none, .mode = .fast6_g1 };
+    try std.testing.expect(!canFuseQuantDims(9, 5632, w, false));
+    try std.testing.expect(!canFuseQuantDims(8, 5632, w, true));
+    try std.testing.expect(canFuseQuantDims(9, 16896, w, true));
+    try std.testing.expect(!canFuseQuantDims(9, 24576, w, true));
+}

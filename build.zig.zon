@@ -1,0 +1,12 @@
+.{
+    .name = .sushi,
+    .version = "1.11.1",
+    .fingerprint = 0xeb4cd3f692edeafd,
+    .minimum_zig_version = "0.17.1",
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+    },
+    .dependencies = .{},
+}

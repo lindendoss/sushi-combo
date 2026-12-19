@@ -1,0 +1,51 @@
+// Test root for the `server` domain (`test-server`).
+// Run with: zig build test -Dtest-step=test-server
+
+// src/exl3 reaches these through `mlx_host`.
+pub const mlx = @import("mlx.zig");
+pub const log = @import("log.zig");
+pub const io_util = @import("io_util.zig");
+
+comptime {
+    _ = @import("test_rest.zig");
+    _ = @import("test_note.zig");
+}
+
+test {
+    _ = @import("adaptive_serving.zig");
+    _ = @import("anthropic.zig");
+    _ = @import("bench.zig");
+    _ = @import("byte_budget.zig");
+    _ = @import("chat_completions.zig");
+    _ = @import("cli_test.zig");
+    _ = @import("cli_dispatch.zig");
+    _ = @import("cli_flags.zig");
+    _ = @import("cli_serve.zig");
+    _ = @import("engine_dylib.zig");
+    _ = @import("completions.zig");
+    _ = @import("downloads.zig");
+    _ = @import("gemini_api.zig");
+    _ = @import("generation_stream.zig");
+    _ = @import("http_conn_test.zig");
+    _ = @import("http_head.zig");
+    _ = @import("launch.zig");
+    _ = @import("loop_download.zig");
+    _ = @import("main.zig");
+    _ = @import("metrics.zig");
+    _ = @import("model_settings.zig");
+    _ = @import("models_api.zig");
+    _ = @import("repack.zig");
+    _ = @import("request_admission.zig");
+    _ = @import("request_ingress.zig");
+    _ = @import("request_media.zig");
+    _ = @import("request_policy.zig");
+    _ = @import("responses.zig");
+    _ = @import("responses_api.zig");
+    _ = @import("server.zig");
+    _ = @import("server_test.zig");
+    _ = @import("settings_api.zig");
+    _ = @import("sleep_inhibit.zig");
+    _ = @import("status.zig");
+    _ = @import("stream_pump.zig");
+    _ = @import("vision_queue.zig");
+}

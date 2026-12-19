@@ -1,0 +1,2019 @@
+//! Tensors of our own on our own Metal queue: the handles `mlx.zig` routes here in place of MLX arrays.
+//!
+//! Top-level Cooler engine orchestration wiring the acyclic `src/tensor/` leaves:
+//! - `storage.zig` (tensor/store types, box pool, mapped/slab storage, MLX import & lend queue)
+//! - `pass.zig` (Metal pass scheduling, dependency-level hazards, RDMA sync, profiling, late tracking)
+//! - `pool.zig` (size-class buffer pool, budget/trim/eviction, pool gate, peak tracking, fault/poison)
+//! - `arena.zig` (D97 wide/narrow arenas, first-fit region & host-ring replicas, tail lease, suspend/resume)
+//!
+//! Eager: an op encodes its dispatch into the open pass at once and returns a tensor over the output buffer. A view
+//! (reshape, slice, transpose) is arithmetic on the host and encodes nothing. `submit` hands the pass to the GPU,
+//! `sync` waits for everything submitted; a host read of a tensor's bytes syncs first.
+//!
+//! One thread drives the engine, the inference thread, as it does MLX.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const metal = @import("../metal.zig");
+const mlx = @import("../mlx.zig");
+const wired_pin = @import("../wired_pin.zig");
+const kv_offload_types = @import("../kv_offload/types.zig");
+const plan = @import("plan/plan_api.zig");
+const matmul = @import("matmul.zig");
+const storage = @import("storage.zig");
+const timeline = @import("../timeline_trace.zig");
+const pass_mod = @import("pass.zig");
+const pool_mod = @import("pool.zig");
+const arena_mod = @import("arena.zig");
+
+const gpa = storage.gpa;
+
+pub const enable_mlx = storage.enable_mlx;
+pub const max_dims = storage.max_dims;
+pub const Dtype = storage.Dtype;
+pub const Error = storage.Error;
+pub const Dims = storage.Dims;
+pub const Store = storage.Store;
+pub const MappedRelease = storage.MappedRelease;
+pub const MappedSlab = storage.MappedSlab;
+pub const Tensor = storage.Tensor;
+pub const Pending = storage.Pending;
+pub const Stats = storage.Stats;
+pub const counter_page_words = storage.counter_page_words;
+pub const counter_words = storage.counter_words;
+
+pub const RdmaSync = pass_mod.RdmaSync;
+pub const ExternalEventAbort = pass_mod.ExternalEventAbort;
+pub const SharedEvent = metal.SharedEvent;
+pub const SharedEventListener = metal.SharedEventListener;
+pub const WaitOutcome = metal.WaitOutcome;
+pub const KernelStat = pass_mod.KernelStat;
+pub const LateUnallowed = pass_mod.LateUnallowed;
+
+pub const Peak = pool_mod.Peak;
+pub const PoolGate = pool_mod.PoolGate;
+pub const Uncapped = pool_mod.Uncapped;
+pub const PeakAsk = pool_mod.PeakAsk;
+
+pub const NarrowArena = arena_mod.NarrowArena;
+pub const WideRefusal = arena_mod.WideRefusal;
+
+/// The restriction behind the last `TensorUnsupported` or `TensorDtype` an op returned through `refusing`; the route
+/// that reports the refusal names it once and clears it.
+pub var refused_why: ?[]const u8 = null;
+
+/// `e` for a call the port refuses, with the restriction it enforces: a string that outlives the call.
+pub fn refusing(why: []const u8, e: Error) Error {
+    refused_why = why;
+    return e;
+}
+
+/// The restriction behind the last refusal, read and cleared: a failure that reports it names it once, so a stale
+/// reason can never be read as the next, unrelated failure's.
+pub fn takeRefusal() ?[]const u8 {
+    const why = refused_why;
+    refused_why = null;
+    return why;
+}
+
+/// Records the restriction behind a refusal a caller outside `src/tensor/` is about to return, so the failure that
+/// reports it names the site and its reason.
+pub fn setRefusal(why: []const u8) void {
+    refused_why = why;
+}
+
+/// The session's mode for a log line: `"off"`, `"record"`, `"narrow"` or `"wide"`.
+pub fn sessionModeName() []const u8 {
+    return switch (plan.session.mode) {
+        .off => "off",
+        .real, .dry => "record",
+        .narrow => "narrow",
+        .wide => "wide",
+    };
+}
+
+/// A failed decode tick may have left an execution open (a narrow or wide region, a recording, or an armed `into`)
+/// when its error unwound past the end: abort it here, so the refusal cannot cascade onto the next tick. A suspended
+/// outer execution is never touched. Returns a short label for the log line, or null when nothing leaked.
+pub fn recoverTickState() ?[]const u8 {
+    if (arena_mgr.isSuspended()) return null;
+    var label: ?[]const u8 = null;
+    switch (plan.session.mode) {
+        .off => {},
+        .narrow, .wide => {
+            const wide = plan.session.mode == .wide;
+            label = if (wide) "leaked wide execution" else "leaked narrow execution";
+            if (state) |*s| _ = arena_mgr.abortRegion(wide, &s.sched, execEnv(s), &arena_check.inner, arena_check.byte, &arena_check.hits);
+            plan.session = .{};
+            into_next = null;
+            into_taken = null;
+        },
+        .real, .dry => {
+            label = "leaked recording";
+            endRecording() catch {};
+        },
+    }
+    if (into_next != null or into_taken != null) {
+        if (label == null) label = "leaked armed into";
+        into_next = null;
+        into_taken = null;
+    }
+    if (ext_event_abort) |hook| {
+        if (hook.reset_fn) |reset| {
+            if (state) |*s| s.sched.syncState(execEnv(s)) catch {};
+            metal.recoverStalledQueue();
+            if (!metal.isMetal4Stalled()) reset(hook.ctx);
+        }
+    }
+    return label;
+}
+
+fn refusal() storage.Refusal {
+    return .{ .why = &refused_why };
+}
+
+/// Resolves an axis index in `[-ndim, ndim)` to `[0, ndim)`, refusing out-of-range axes with `TensorShape`.
+pub fn resolveAxis(axis_in: c_int, ndim: u8) Error!usize {
+    const n: c_int = @intCast(ndim);
+    const ax = if (axis_in < 0) axis_in + n else axis_in;
+    if (ax < 0 or ax >= n) return error.TensorShape;
+    return @intCast(ax);
+}
+
+/// Resolves an insertion axis index in `[-(ndim + 1), ndim]` to `[0, ndim]`, refusing out-of-range axes with `TensorShape`.
+pub fn resolveInsertAxis(axis_in: c_int, ndim: u8) Error!usize {
+    const n: c_int = @intCast(ndim);
+    const ax = if (axis_in < 0) axis_in + n + 1 else axis_in;
+    if (ax < 0 or ax > n) return error.TensorShape;
+    return @intCast(ax);
+}
+
+pub fn itemSize(d: Dtype) usize {
+    return storage.itemSize(d);
+}
+
+pub fn nowNs() u64 {
+    return pass_mod.nowNs();
+}
+
+/// What the engine refused last for a fill in flight: the bytes a dispatch of the pass binds, the range the fill is
+/// writing, and how many dispatches the dropped pass held. For the refusal's message.
+pub var refused_fill: pass_mod.RefusedFill = .{};
+
+/// What the pool refused last for its budget: the buffer wanted, what Metal held for the pool, what the tensors in use
+/// asked for, and the limit on the first of those. For the refusal's message.
+pub var refused_budget: pool_mod.RefusedBudget = .{};
+/// Buffers the pool refused since the process began: a caller that handles a failure reads whether memory was its cause.
+pub var pool_refusals: u64 = 0;
+
+/// What the host is building, set by the model: a pause is charged to the phase of the pass that ends it.
+pub var phase: u8 = 0;
+/// Rich per-pass serving phase + batch shape metadata threaded into `SUSHI_TIMELINE_TRACE`.
+pub var pass_phase: timeline.PassPhase = .{};
+
+pub var rdma_cb_stride: u32 = 1;
+pub var use_input_coherent: bool = false;
+var rdma_sync: ?RdmaSync = null;
+var kv_offload_active: bool = false;
+var kv_offload_refs: std.atomic.Value(u32) = .init(0);
+var ext_event_abort: ?ExternalEventAbort = null;
+var external_slab_bytes: std.atomic.Value(u64) = .init(0);
+var failed_external_slabs: std.ArrayList(*ExternalSlab) = .empty;
+
+/// Tests set this; otherwise `SUSHI_ENGINE_KERNEL_PROF` decides, read once.
+pub var kernel_prof_hook: ?bool = null;
+/// Tests set this; otherwise `SUSHI_ENGINE_KERNEL_DOUBLE` decides, read when the engine starts.
+pub var kernel_double_hook: ?[]const u8 = null;
+/// Tests set this; otherwise `SUSHI_ENGINE_POOL_PEAK_TRACE` decides, read once.
+pub var peak_trace_hook: ?bool = null;
+
+/// An execution's passes on the arena: max dispatches per pass and max passes in flight. Tests set them.
+pub var execution_pass_bounds: pass_mod.PassBounds = .{};
+/// The most free bytes the pool keeps, MLX's cache limit beside it (`gpu_mem`); null keeps every free buffer.
+pub var free_cap: ?u64 = null;
+
+/// Releases of a tensor already released, since the process began: each was a defect in a caller's error path.
+pub var double_releases: u64 = 0;
+/// The first ask the open or last region execution was refused (`WideFull`): what it wanted and the room available.
+pub var refused_wide: ?WideRefusal = null;
+/// The return addresses of the last dry host read refused (`DryReadback`): the site a classification is owed.
+pub var refused_readback: [8]usize = @splat(0);
+
+/// Pipelines made since the process began, the time they took, and those made after `sealed`.
+pub var pipelines: u64 = 0;
+pub var pipeline_ns: u64 = 0;
+pub var pipelines_late: u64 = 0;
+/// Pipelines a launch took from those a manifest made ahead: no compile, so neither counted above nor late.
+pub var pipelines_preloaded: u64 = 0;
+pub var sealed: bool = false;
+/// Where the inference thread is, for the late line: a caller's own words for the step that may make a pipeline.
+pub var late_where: []const u8 = "outside a forward";
+
+// ── Engine singleton state ──
+
+const State = struct {
+    dev: *const metal.Device,
+    boxes: storage.BoxPool = .{},
+    mapped: storage.MappedStorage = .{},
+    sched: pass_mod.Scheduler = .{},
+    pool: pool_mod.Pool = .{},
+    stats: Stats = .{},
+};
+
+var state: ?State = null;
+var mapped_counters: storage.MappedCounters = .{};
+var lend_queue: storage.LendQueue = .{};
+var profiler: pass_mod.KernelProfiler = .{};
+var late_tracker: pass_mod.LateTracker = .{};
+var peaks: pool_mod.PeakTracker = .{};
+var arena_mgr: arena_mod.Manager = .{};
+
+fn st() Error!*State {
+    if (state == null) {
+        try profiler.initDoubleEnv();
+        state = .{ .dev = try metal.device(), .sched = .{ .rdma_active = rdma_sync != null } };
+        state.?.sched.setExternalEventAbort(ext_event_abort);
+    }
+    return &state.?;
+}
+
+fn execEnv(s: *State) pass_mod.ExecEnv {
+    return .{
+        .dev = s.dev,
+        .stats = &s.stats,
+        .narrow_mode = plan.session.mode == .narrow,
+        .pass_bounds = execution_pass_bounds,
+        .phase = phase,
+        .pass_phase = pass_phase,
+        .rdma_cfg = rdma_sync,
+        .use_input_coherent = use_input_coherent,
+        .rdma_cb_stride = rdma_cb_stride,
+        .refused_fill = &refused_fill,
+        .counters = s.boxes.counters,
+        .profiler = &profiler,
+        .retired = &s.mapped.retired,
+        .mapped_counters = &mapped_counters,
+        .take_back_fn = takeBack,
+        .release_tail_borrow_fn = releaseTailBorrow,
+        .kv_offload_active = kv_offload_active,
+        .ext_abort = ext_event_abort,
+    };
+}
+
+pub fn setRdmaSync(cfg: ?RdmaSync) void {
+    rdma_sync = cfg;
+    if (state) |*s| {
+        s.sched.rdma.reset();
+        s.sched.rdma_active = cfg != null;
+    }
+    storage.changeRdmaQueue();
+}
+
+/// Raises Cooler's flying-pass cap above `PassBounds.passes` (`16`) so Metal 4 Split-CB
+/// KV offload (`24-46` CBs/token) incurs zero host `waitFor` stalls.
+/// Refcounted global activation: `true` acquires, `false` releases; clears only at zero refs
+/// (and clears the abort hook) so one runtime's teardown never disarms a co-live runtime.
+pub fn setKvOffloadActive(active: bool) void {
+    if (active) {
+        _ = kv_offload_refs.fetchAdd(1, .acq_rel);
+        kv_offload_active = true;
+    } else {
+        var cur = kv_offload_refs.load(.acquire);
+        while (cur > 0) {
+            cur = kv_offload_refs.cmpxchgWeak(cur, cur - 1, .acq_rel, .monotonic) orelse break;
+        }
+        if (kv_offload_refs.load(.acquire) == 0) {
+            kv_offload_active = false;
+            ext_event_abort = null;
+            if (state) |*sx| sx.sched.setExternalEventAbort(null);
+        }
+    }
+}
+
+pub fn isKvOffloadActive() bool {
+    return kv_offload_active;
+}
+
+/// Test/leak-cleanup path (`route`): force-clears refs + hook regardless of refcount.
+pub fn resetKvOffloadForTest() void {
+    OffloadRegistration.head = null;
+    kv_offload_refs.store(0, .release);
+    kv_offload_active = false;
+    ext_event_abort = null;
+    if (state) |*sx| sx.sched.setExternalEventAbort(null);
+}
+
+/// Owned by a stable runtime on the inference thread. Multiple hosted models
+/// share one queue, so a failed pass must release all their outstanding waits.
+/// Unlink by identity before freeing the runtime, regardless of unload order.
+pub const OffloadRegistration = struct {
+    var head: ?*OffloadRegistration = null;
+    var mu: std.c.pthread_mutex_t = .{};
+
+    hook: ExternalEventAbort,
+    next: ?*OffloadRegistration,
+
+    pub fn register(self: *OffloadRegistration, hook: ExternalEventAbort) void {
+        _ = std.c.pthread_mutex_lock(&mu);
+        defer _ = std.c.pthread_mutex_unlock(&mu);
+        self.* = .{ .hook = hook, .next = head };
+        head = self;
+        setKvOffloadActive(true);
+        refresh();
+    }
+
+    pub fn unregister(self: *OffloadRegistration) void {
+        _ = std.c.pthread_mutex_lock(&mu);
+        defer _ = std.c.pthread_mutex_unlock(&mu);
+        var link = &head;
+        while (link.*) |node| : (link = &node.next) {
+            if (node != self) continue;
+            link.* = self.next;
+            setKvOffloadActive(false);
+            refresh();
+            return;
+        }
+        unreachable;
+    }
+
+    fn refresh() void {
+        const first = head orelse return setExternalEventAbort(null);
+        if (first.next == null) return setExternalEventAbort(first.hook);
+        setExternalEventAbort(.{ .ctx = first, .abort_fn = abortAll, .reset_fn = resetAll, .inflight_fn = anyInflight, .drain_fn = drainAll });
+    }
+
+    fn abortAll(_: *anyopaque, seq: u64) void {
+        var it = head;
+        while (it) |node| : (it = node.next) node.hook.abort_fn(node.hook.ctx, seq);
+    }
+
+    fn resetAll(_: ?*anyopaque) void {
+        // Runtime lifetime belongs to the inference thread. Snapshot before
+        // calling out so a reset can unlink its own registration.
+        var hooks: std.ArrayList(ExternalEventAbort) = .empty;
+        defer hooks.deinit(gpa);
+        {
+            _ = std.c.pthread_mutex_lock(&mu);
+            defer _ = std.c.pthread_mutex_unlock(&mu);
+            var it = head;
+            while (it) |node| : (it = node.next) {
+                if (node.hook.reset_fn != null) hooks.append(gpa, node.hook) catch return;
+            }
+        }
+        for (hooks.items) |hook| hook.reset_fn.?(hook.ctx);
+    }
+
+    fn anyInflight(_: *anyopaque) bool {
+        var it = head;
+        while (it) |node| : (it = node.next) {
+            if (node.hook.inflight_fn) |f| if (f(node.hook.ctx)) return true;
+        }
+        return false;
+    }
+
+    fn drainAll(_: *anyopaque) void {
+        var it = head;
+        while (it) |node| : (it = node.next) {
+            if (node.hook.drain_fn) |f| f(node.hook.ctx);
+        }
+    }
+};
+
+/// Registers (or clears) the external GPU<->CPU `MTLSharedEvent` abort/poison and
+/// suspension-drain hook (`ExternalEventAbort`).
+pub fn setExternalEventAbort(cfg: ?ExternalEventAbort) void {
+    ext_event_abort = cfg;
+    if (state) |*s| s.sched.setExternalEventAbort(cfg);
+}
+
+pub fn hasExternalEventAbort() bool {
+    return ext_event_abort != null;
+}
+
+pub fn newSharedEvent() Error!metal.SharedEvent {
+    const s = try st();
+    return s.dev.sharedEvent();
+}
+
+pub fn maxBufferLength() Error!usize {
+    const s = try st();
+    return s.dev.maxBufferLength();
+}
+
+/// Contiguous `MTLStorageModeShared` buffer allocated on Metal's `.arena` residency set
+/// (never `.pool`), checked against `Device.maxBufferLength()`, and wired-pinned via `wired_pin`.
+/// Never enters `fill_marks`.
+pub const ExternalSlab = struct {
+    buffer: metal.Buffer,
+    ptr: [*]u8,
+    len: usize,
+    allocated_bytes: usize,
+    pin_len: usize,
+    pin_state: wired_pin.PinState = .none,
+    mapped_slab: *MappedSlab,
+
+    pub fn bytes(self: *const ExternalSlab) []u8 {
+        return self.ptr[0..self.len];
+    }
+
+    pub fn alignedBytes(self: *const ExternalSlab) []align(4096) u8 {
+        return @as([*]align(4096) u8, @alignCast(self.ptr))[0..self.len];
+    }
+};
+
+fn noopExternalSlabRelease(_: ?*anyopaque) callconv(.c) void {}
+
+/// Allocates a single contiguous `MTLStorageModeShared` slab pool buffer on the `.arena`
+/// residency set (never `.pool`), verifies `len <= dev.maxBufferLength()`, pins it via
+/// `wired_pin.pin`, and tracks its allocated bytes in `kv_offload_types.slab_bytes`.
+pub fn allocExternalSlab(len: usize) Error!*ExternalSlab {
+    if (len == 0) return error.TensorShape;
+    const s = try st();
+    const max_len = s.dev.maxBufferLength();
+    if (max_len > 0 and len > max_len) {
+        return refusing("external slab exceeds Metal Device.maxBufferLength", error.MetalBuffer);
+    }
+    const buffer = try s.dev.allocArena(len);
+    errdefer {
+        buffer.release();
+        metal.commitResident();
+    }
+    const buf_bytes = buffer.bytes();
+    const alloc_sz = buffer.allocatedSize();
+    const billed_len: usize = if (alloc_sz > 0) alloc_sz else len;
+    const pin_len: usize = if (alloc_sz > 0) alloc_sz else buf_bytes.len;
+
+    const mapped_slab = gpa.create(MappedSlab) catch return error.OutOfMemory;
+    errdefer gpa.destroy(mapped_slab);
+    const ext = gpa.create(ExternalSlab) catch return error.OutOfMemory;
+    errdefer gpa.destroy(ext);
+
+    const pin_state = wired_pin.pin(buf_bytes.ptr, pin_len);
+    mapped_slab.* = .{
+        .buffer = buffer,
+        .ptr = buf_bytes.ptr,
+        .len = len,
+        .payload = null,
+        .release_fn = noopExternalSlabRelease,
+    };
+    ext.* = .{
+        .buffer = buffer,
+        .ptr = buf_bytes.ptr,
+        .len = len,
+        .allocated_bytes = billed_len,
+        .pin_len = pin_len,
+        .pin_state = pin_state,
+        .mapped_slab = mapped_slab,
+    };
+    if (pin_state == .failed) failed_external_slabs.append(gpa, ext) catch {};
+    s.stats.mapped_bytes += len;
+    mapped_counters.mapped_total.store(s.stats.mapped_bytes, .monotonic);
+    _ = external_slab_bytes.fetchAdd(billed_len, .monotonic);
+    _ = kv_offload_types.slab_bytes.fetchAdd(billed_len, .monotonic);
+    return ext;
+}
+
+/// Syncs any GPU passes binding `slab`, unpins wired memory, decrements `kv_offload_types.slab_bytes`,
+/// and releases the underlying Metal buffer from its `.arena` residency set.
+/// Batch-teardown variant: frees without a per-slab GPU sync; caller issues one `sync()` after
+/// the batch (e.g. `Runtime.deinit` frees ~9 slabs). Safe because callers already synchronized
+/// (`api.synchronize` in `deinit`) before the batch.
+pub fn freeExternalSlabNoSync(slab: *ExternalSlab) void {
+    freeExternalSlabInner(slab, false);
+}
+
+pub fn freeExternalSlab(slab: *ExternalSlab) void {
+    freeExternalSlabInner(slab, true);
+}
+
+fn freeExternalSlabInner(slab: *ExternalSlab, do_sync: bool) void {
+    if (do_sync) {
+        if (state) |*s| s.sched.syncState(execEnv(s)) catch {};
+    }
+    for (failed_external_slabs.items, 0..) |item, idx| {
+        if (item == slab) {
+            _ = failed_external_slabs.swapRemove(idx);
+            break;
+        }
+    }
+    wired_pin.unpin(slab.ptr, slab.pin_len, &slab.pin_state);
+    _ = external_slab_bytes.fetchSub(slab.allocated_bytes, .monotonic);
+    _ = kv_offload_types.slab_bytes.fetchSub(slab.allocated_bytes, .monotonic);
+    storage.MappedStorage.releaseMappedSlab(slab.mapped_slab, &mapped_counters, if (state) |*s| &s.stats else null);
+    metal.commitResident();
+    gpa.destroy(slab);
+}
+
+/// Wraps `[offset .. offset + nbytes]` inside `slab` as a Cooler `Tensor` (`Origin.mapped`,
+/// `.owned = true`, zero copy, zero `fill_marks` registration, and resident in `.arena` set).
+pub fn wrapExternalSlabTensor(slab: *ExternalSlab, offset: usize, dtype: Dtype, shape: []const c_int) Error!*Tensor {
+    const s = try st();
+    const t = try storage.MappedStorage.wrapMappedSlice(&s.boxes, slab.mapped_slab, offset, dtype, shape);
+    t.store.origin.mapped.owned = true;
+    return t;
+}
+
+/// Retries `mlock` on any live external slabs whose initial pin failed under load-time pressure.
+pub fn retryUnpinnedExternalSlabs() void {
+    var i: usize = 0;
+    while (i < failed_external_slabs.items.len) {
+        const slab = failed_external_slabs.items[i];
+        if (wired_pin.retryPin(slab.ptr, slab.pin_len, &slab.pin_state)) {
+            _ = failed_external_slabs.swapRemove(i);
+        } else {
+            i += 1;
+        }
+    }
+}
+
+/// Exact Metal-allocated bytes held across all live `ExternalSlab`s, readable off the inference thread.
+pub fn externalSlabTotal() u64 {
+    return external_slab_bytes.load(.monotonic);
+}
+
+pub fn stats() Stats {
+    return if (state) |s| s.stats else .{};
+}
+
+pub fn gpuTimeTaken() [2]u64 {
+    return if (state) |*s| s.sched.takeGpuTime(&s.stats) else .{ 0, 0 };
+}
+
+pub fn poolTotal() u64 {
+    return peaks.poolTotal();
+}
+
+pub fn poolFree() u64 {
+    return peaks.poolFree();
+}
+
+/// `Stats.mapped_bytes`, readable off the inference thread.
+pub fn mappedTotal() u64 {
+    return mapped_counters.mappedTotal();
+}
+
+/// `Stats.aliased_mapped_bytes`, readable off the inference thread.
+pub fn aliasedMappedTotal() u64 {
+    return mapped_counters.aliasedMappedTotal();
+}
+
+/// A pass on our queue when it keeps mappings resident (`metal.Device.touch`); nothing otherwise.
+pub fn touch() void {
+    const s = &(state orelse return);
+    storage.MappedStorage.touch(&s.stats, arena_mgr.hasTailBorrows());
+}
+
+/// Like `touch`, waiting for Metal to finish wiring the committed residency sets before returning.
+pub fn touchSync() void {
+    const s = &(state orelse return);
+    storage.MappedStorage.touchSync(&s.stats, arena_mgr.hasTailBorrows());
+}
+
+pub fn poolPeak(which: Peak) u64 {
+    return peaks.poolPeak(which);
+}
+
+/// The high-water of what the pool holds, its free buffers included: what Metal counts against the device.
+pub fn poolHeldPeak(which: Peak) u64 {
+    return peaks.poolHeldPeak(which);
+}
+
+/// Both high-waters start again from now: in use, and held.
+pub fn resetPoolPeak(which: Peak) void {
+    peaks.resetPoolPeak(which);
+}
+
+// ── Kernel profile ──
+
+pub fn kernelProfOn() bool {
+    return profiler.kernelProfOn(kernel_prof_hook);
+}
+
+/// The kernels dispatched since the last reset, longest total GPU time first. Valid until the next call; the
+/// caller has synced.
+pub fn kernelProfile() []const KernelStat {
+    if (state) |*s| s.sched.flushSpans(&s.stats, &profiler);
+    return profiler.sortedView();
+}
+
+pub fn resetKernelProfile() void {
+    if (state) |*s| s.sched.flushSpans(&s.stats, &profiler);
+    profiler.reset();
+}
+
+/// Debug lines for the profile, `per` forwards to the totals; nothing while the switch is off.
+pub fn logKernelProfile(per: f64) void {
+    if (!kernelProfOn()) return;
+    profiler.logProfile(kernel_prof_hook, kernelProfile(), per);
+}
+
+// ── Handles ──
+
+var stream_tag: u8 align(16) = 0;
+
+/// The stream that names the engine: an op given it, or given a tensor of ours, runs here.
+pub fn stream() mlx.mlx_stream {
+    return .{ .ctx = @ptrFromInt(@intFromPtr(&stream_tag) | 1) };
+}
+
+pub fn isStream(s: mlx.mlx_stream) bool {
+    return @intFromPtr(s.ctx) == @intFromPtr(&stream_tag) | 1;
+}
+
+/// MLX's handles are heap pointers, even; ours carry the low bit.
+pub fn isOurs(a: mlx.mlx_array) bool {
+    return @intFromPtr(a.ctx) & 1 != 0;
+}
+
+/// Where the memory `a`, a tensor of ours, lies in begins: its store's first byte, whatever view `a` is of it.
+pub fn storePointer(a: mlx.mlx_array) [*]const u8 {
+    return of(a).store.ptr;
+}
+
+/// The store under `a` as a key, one a buffer: `storePointer` is its bytes, which every dry store shares (`dry_ptr`).
+pub fn storeKey(a: mlx.mlx_array) usize {
+    return @intFromPtr(of(a).store);
+}
+
+/// Whether `a`, a tensor of ours, lies over a mapping the engine wrapped (`wrapMapped`).
+pub fn isMapped(a: mlx.mlx_array) bool {
+    return of(a).store.origin == .mapped;
+}
+
+pub fn handle(t: *Tensor) mlx.mlx_array {
+    return .{ .ctx = @ptrFromInt(@intFromPtr(t) | 1) };
+}
+
+pub fn of(a: mlx.mlx_array) *Tensor {
+    std.debug.assert(isOurs(a));
+    return @ptrFromInt(@intFromPtr(a.ctx) & ~@as(usize, 1));
+}
+
+// ── Pool orchestration & test fault/poison hooks ──
+
+/// TEST-ONLY, `mlx.fault` for the engine's allocations: `arm(k)` makes the pool refuse its k-th buffer from here with
+/// `PoolOverBudget`, so a test walks every error path of a forward without patching it. Compiled only under test.
+pub const fault = struct {
+    var inner: pool_mod.FaultInjector = .{};
+    /// Recording for a sweep by site (`mlx.sweepPoints`).
+    pub var sites: mlx.FaultSites = .{};
+
+    pub fn arm(k: u64) void {
+        inner.arm(&sites, k);
+    }
+
+    /// Refuses every ask until `disarm`, as a pool with nothing left does.
+    pub fn armEvery() void {
+        inner.armEvery(&sites);
+    }
+
+    pub fn disarm() void {
+        inner.disarm(&sites);
+    }
+
+    /// Refuses the buffer of the n-th ask at `p.site`, whatever order the asks come in.
+    pub fn armAt(p: mlx.FaultSites.SitePoint) void {
+        inner.armAt(&sites, p);
+    }
+
+    pub fn armed() bool {
+        return inner.armed(&sites);
+    }
+
+    /// Buffers the pool was asked for since the process began: the difference over a request is its sweep's length.
+    pub fn count() u64 {
+        return inner.count();
+    }
+
+    fn hit() bool {
+        return inner.hit(&sites);
+    }
+};
+
+/// TEST-ONLY: with `byte` set, the pool writes it over every buffer it hands out, and `free` writes it over the free ones.
+pub const poison = struct {
+    pub var byte: ?u8 = null;
+    /// Reused buffers handed out as they were: the open pass's predecessors still bound them.
+    pub var skipped: u64 = 0;
+
+    /// Writes `b` over every free buffer, every pass having run. The bytes written.
+    pub fn free(b: u8) usize {
+        const s = &(state orelse return 0);
+        return s.pool.poisonFree(b, &s.sched, execEnv(s));
+    }
+};
+
+/// The asks in use when the pool was fullest since the process peak's last reset.
+pub fn peakTrace() []const PeakAsk {
+    return peaks.peakTrace();
+}
+
+/// Debug lines for the trace: the asks in use at the pool's fullest, by call site, largest first.
+pub fn logPoolPeakTrace() void {
+    peaks.logPoolPeakTrace(peak_trace_hook);
+}
+
+pub fn closePool(gate: PoolGate) Error!void {
+    (try st()).pool.pool_gate = gate;
+}
+
+/// The gate in force; `.open` before the engine begins, when there is no pool to gate.
+pub fn poolGate() PoolGate {
+    return if (state) |s| s.pool.pool_gate else .open;
+}
+
+/// `closePool` from a model's turn (`route.turnToModel`): a closed gate begins the engine, so no ask made after passes
+/// it; an engine with no device has no pool to gate.
+pub fn gatePool(gate: PoolGate) void {
+    if (state == null and gate == .open) return;
+    const s = st() catch return;
+    s.pool.pool_gate = gate;
+}
+
+/// A phase that asks the pool past the seal by design (a prefill, an encode, a capture or restore until each is
+/// planned): its asks pass the gate until `end`. Before the engine begins there is no gate to pass.
+pub const Wide = struct {
+    counted: bool,
+
+    pub fn end(w: Wide) void {
+        if (w.counted) state.?.pool.wide -= 1;
+    }
+};
+
+pub fn widePhase() Wide {
+    const s = &(state orelse return .{ .counted = false });
+    s.pool.wide += 1;
+    return .{ .counted = true };
+}
+
+/// The pool's cap in force: the in-use bytes when the budget went in plus the budget; null with none.
+pub fn poolLimit() ?u64 {
+    return if (state) |s| s.pool.pool_limit else null;
+}
+
+/// Releases every free buffer no pass still binds; the budget stays as it was.
+pub fn trim() void {
+    const s = &(state orelse return);
+    s.pool.trim(&s.sched, rdma_sync, &s.stats, &peaks, takeBack);
+}
+
+/// Non-blocking: evicts already-finished idle pool buffers (largest classes first) until `pool_free <= cap`.
+pub fn trimFreeAbove(cap: u64) void {
+    const s = &(state orelse return);
+    s.pool.trimFreeAbove(cap, &s.sched, rdma_sync, &s.stats, &peaks, takeBack);
+}
+
+/// From here Metal holds at most `bytes` for the pool beyond the buffers of the tensors in use.
+pub fn budget(bytes: u64) Error!void {
+    const s = &(state orelse return);
+    return s.pool.budget(bytes, &s.sched, execEnv(s), &peaks);
+}
+
+/// The cap rises by the buffers that tensors of these `lens` bytes take from the pool.
+pub fn room(lens: []const usize) void {
+    const s = &(state orelse return);
+    s.pool.room(lens);
+}
+
+/// No cap from here until `capped`.
+pub fn uncapped() Uncapped {
+    const s = &(state orelse return .{});
+    return s.pool.uncapped(&s.stats, takeBack);
+}
+
+/// The cap `uncapped` lifted, raised by the buffers that came into use since; free buffers past it go.
+pub fn capped(was: Uncapped) void {
+    const s = &(state orelse return);
+    s.pool.capped(was, &s.sched, rdma_sync, &s.stats, &peaks, takeBack);
+}
+
+// ── Store lifecycle & MLX lending ──
+
+fn releaseTailBorrow(owner: *storage.ArenaHandle) void {
+    arena_mgr.releaseTailBorrow(owner);
+}
+
+fn freeAlias(s: *State, store: *Store) void {
+    const Remover = struct {
+        writers: *@TypeOf(s.sched.writers),
+        pub fn removeWriter(r: @This(), st_ptr: *Store) void {
+            _ = r.writers.remove(st_ptr);
+        }
+        pub fn releaseTailBorrow(_: @This(), owner: *storage.ArenaHandle) void {
+            arena_mgr.releaseTailBorrow(owner);
+        }
+    };
+    storage.MappedStorage.freeAlias(&mapped_counters, &s.stats, store, Remover{ .writers = &s.sched.writers });
+}
+
+fn dropStore(store: *Store) void {
+    store.refs -= 1;
+    if (store.refs > 0) return;
+    const s = &state.?;
+    if (recordingOn()) noteDeath(store);
+    switch (store.origin) {
+        .dry => |scratch| {
+            if (scratch) |b| storage.freeDryScratch(b);
+            gpa.destroy(store);
+        },
+        .pool => |class| s.pool.dropPoolStore(store, class, &s.sched, execEnv(s), &peaks, peak_trace_hook, free_cap),
+        .held => {},
+        .arena => |a| arena_mgr.dropArenaStore(store, a.owner, a.at, a.len, a.host, &s.sched, execEnv(s), &arena_check.inner),
+        // The buffer aliases pages someone else keeps: the last pass that binds it runs before they may go.
+        .mlx, .mapped => {
+            const pending = store.rdma.get().last();
+            if (store.seq > s.sched.done or pending > pass_mod.RdmaState.doneCached(rdma_sync)) {
+                s.mapped.retired.append(gpa, store) catch {
+                    s.sched.waitFor(store.seq, execEnv(s)) catch {};
+                    if (pending > 0) if (rdma_sync) |rs| {
+                        s.sched.commitOpenRdmaPass(execEnv(s)) catch {};
+                        rs.wait_fn(rs.ctx, pending) catch {};
+                    };
+                    freeAlias(s, store);
+                };
+            } else freeAlias(s, store);
+        },
+    }
+}
+
+fn twinGone(payload: ?*anyopaque) callconv(.c) void {
+    lend_queue.pushFromCallback(@ptrCast(@alignCast(payload.?)));
+}
+
+fn takeBack() void {
+    lend_queue.drain(dropStore);
+}
+
+/// `t` as an MLX array over the same bytes, for an op on MLX's queue: ours is waited on first.
+pub fn lend(t: *Tensor) Error!mlx.mlx_array {
+    if (comptime !enable_mlx) return error.MlxAtRest;
+    if (t.twin.ctx != null) return t.twin;
+    // A lent store dies on MLX's thread, at a time no recording can order.
+    if (plan.session.mode != .off) return refusing("a tensor lent to MLX inside a recording", error.TensorUnsupported);
+    if (t.store.escaped) return refusing("an arena store its execution left alive, lent to MLX", error.PlanEscape);
+    if (t.store.origin == .arena) return refusing("an arena store lent to MLX: its bytes are an execution's", error.TensorUnsupported);
+    if (mlx.engine.mlx_at_rest.on.load(.monotonic)) return error.MlxAtRest;
+    if (t.offset != 0 or !t.rowContiguous() or t.pending != null) return error.NotRowContiguous;
+    const s = try st();
+    if (t.store.seq > s.sched.done) try s.sched.waitFor(t.store.seq, execEnv(s));
+    return storage.lendTensor(t, &s.stats, twinGone);
+}
+
+// ── Tensor allocation & `into` ──
+
+/// A row-contiguous tensor over a pool buffer whose bytes are whatever the buffer last held.
+pub fn fresh(dtype: Dtype, shape: []const c_int) Error!*Tensor {
+    const t = try freshFor(dtype, shape, false);
+    t.store.known_zero = false;
+    return t;
+}
+
+/// `fresh` for a launch's output (`kernel.launchWith`), as against its scratch: the tensor `into` named when one is
+/// armed, else a new ask.
+pub fn freshOut(dtype: Dtype, shape: []const c_int) Error!*Tensor {
+    const dst = into_next orelse {
+        const t = try freshFor(dtype, shape, false);
+        t.store.known_zero = false;
+        return t;
+    };
+    into_next = null;
+    if (dst.dtype != dtype or !std.mem.eql(c_int, dst.dims(), shape) or !dst.rowContiguous() or dst.pending != null or dst.offset != 0)
+        return refusing("an op's output unlike the tensor `into` named for it", error.TensorShape);
+    const t = try share(dst);
+    errdefer release(t);
+    if (recordingOn()) if (plan.session.recorder) |rec| {
+        _ = rec.ask(@max(t.nbytes(), 1), false, true) catch return error.OutOfMemory;
+    };
+    into_taken = dst.store;
+    return t;
+}
+
+var into_next: ?*Tensor = null;
+var into_taken: ?*const Store = null;
+
+/// The tensor the next op's output is (`plan.into`): a state owner's, which the op writes and the forward holds nothing
+/// of after. `taken` with the op's result checks the op wrote there; `end` disarms it, on every path.
+pub fn into(dst: *Tensor) Error!Into {
+    if (into_next != null) return refusing("an `into` while another is armed", error.TensorUnsupported);
+    into_next = dst;
+    into_taken = null;
+    return .{};
+}
+
+/// The store an armed `into` names: a launch that reads it is refused (`kernel.launchWith`).
+pub fn intoArmed() ?*const Store {
+    return if (into_next) |t| t.store else null;
+}
+
+pub const Into = struct {
+    /// `result` must be the named tensor's bytes, its output asked through `freshOut`.
+    pub fn taken(_: Into, result: *const Tensor) Error!void {
+        if (into_next != null) return refusing("an `into` that no op's output took", error.TensorUnsupported);
+        if (into_taken != result.store) return refusing("an op's result that is not the tensor `into` named", error.TensorUnsupported);
+    }
+
+    pub fn end(_: Into) void {
+        into_next = null;
+        into_taken = null;
+    }
+};
+
+fn freshFor(dtype: Dtype, shape: []const c_int, for_host: bool) Error!*Tensor {
+    const s = try st();
+    const t = try s.boxes.box();
+    errdefer s.boxes.unbox(t);
+    try t.setShape(shape);
+    t.dtype = dtype;
+    t.offset = 0;
+    const nbytes = std.math.mul(usize, t.size(), itemSize(dtype)) catch return error.TensorShape;
+    const len = @max(nbytes, 1);
+    if (plan.arenaActive() and arena_mgr.active_arena != null) {
+        t.store = try arena_mgr.arenaStore(
+            len,
+            for_host,
+            plan.session.mode == .narrow,
+            &s.sched,
+            execEnv(s),
+            &arena_check.inner,
+            arena_check.byte,
+            &arena_check.hits,
+            &arena_check.skipped,
+            &refused_wide,
+            refusal(),
+        );
+    } else if (dryOn()) {
+        t.store = try storage.dryStore(len, for_host);
+    } else {
+        try s.pool.gateAsk(len, &s.stats);
+        t.store = try s.pool.poolStore(
+            len,
+            for_host,
+            &s.sched,
+            execEnv(s),
+            &peaks,
+            peak_trace_hook,
+            &refused_budget,
+            &pool_refusals,
+            &fault.inner,
+            &fault.sites,
+            poison.byte,
+            &poison.skipped,
+        );
+        s.stats.asks += 1;
+        s.stats.ask_bytes += len;
+    }
+    t.store.plan_gen = 0;
+    t.store.wrote_gen = 0;
+    t.store.dry_written = false;
+    if (recordingOn()) if (plan.session.recorder) |rec| {
+        errdefer dropStore(t.store);
+        t.store.plan_ref = rec.ask(len, for_host, false) catch return error.OutOfMemory;
+        t.store.plan_gen = recording.gen;
+    };
+    return t;
+}
+
+// ── Recording (docs/bill_redesign.md#recorder) ──
+
+const Recording = struct {
+    gen: u32 = 0,
+    /// Host reads of bytes the execution's dispatches wrote, and those of them a classified site made (`hostResult`).
+    readbacks: u32 = 0,
+    results: u32 = 0,
+    fill: Fill = .zeros,
+    /// The made-up bytes of a dry recording's classified readbacks, freed at its end.
+    made_up: std.ArrayList([]u8) = .empty,
+
+    fn deinit(r: *Recording) void {
+        for (r.made_up.items) |b| gpa.free(b);
+        r.made_up.deinit(gpa);
+    }
+};
+var recording: Recording = .{};
+var recording_gens: u32 = 0;
+
+fn recordingOn() bool {
+    return plan.session.mode == .real or plan.session.mode == .dry;
+}
+
+/// Dry mode (`plan.Mode.dry`): every host decision runs and no GPU work does.
+pub fn dryOn() bool {
+    return plan.session.mode == .dry;
+}
+
+/// True under any planned mode (`.real`, `.dry`, `.narrow`, or `.wide`): a process-global
+/// cache must not capture transient recorded or arena-backed allocations here.
+pub fn planActive() bool {
+    return plan.planned();
+}
+
+/// True while executing on `core`'s first-fit arena region (`.narrow` or `.wide`).
+pub fn arenaActive() bool {
+    return plan.arenaActive();
+}
+
+/// Whether `ops.concatenate` may zero-copy alias `store` as a contiguous view:
+/// strictly transient GPU scratch matching the active Cooler mode (1-to-1 dry/real/arena parity,
+/// never aliasing persistent state owners, host rings, filling slabs, `.mlx`/`.held`/`.mapped`, or
+/// sub-ranges of un-planned `.pool` buffers).
+pub fn canCoalesceStore(store: *const Store, full_span: bool) bool {
+    if (store.escaped or store.fillable) return false;
+    return switch (plan.session.mode) {
+        .narrow, .wide => store.origin == .arena and !store.origin.arena.host and
+            if (arena_mgr.active_arena) |ar| store.origin.arena.owner == ar.asHandle() else false,
+        .dry => recording.gen != 0 and store.origin == .dry and store.origin.dry == null and store.plan_gen == recording.gen,
+        .real => recording.gen != 0 and store.origin == .pool and !store.dry_written and store.plan_gen == recording.gen and
+            if (plan.session.recorder) |rec| store.plan_ref < rec.asks.items.len and !rec.asks.items[store.plan_ref].host else false,
+        .off => store.origin == .pool and !store.dry_written and full_span,
+    };
+}
+
+/// A dry pass that makes the pipelines its dispatches name, as a real launch would, and still drops every dispatch:
+/// a warm read off recorded plans, with no forward run.
+pub var dry_makes: bool = false;
+
+/// Whether a kernel's pipeline is neither looked up nor made here: a dry recording that is not making its own.
+pub fn dryNoPipeline() bool {
+    return dryOn() and !dry_makes;
+}
+
+/// A dry recording's pipeline: none is looked up or made; a group may hold Metal's most threads.
+pub const dry_pipeline: metal.Pipeline = .{ .raw = null, .max_threads = 1024 };
+/// A dry pass's dispatches go nowhere: each is dropped as it is made.
+var dry_rec: metal.Recorder = .{};
+
+/// Whether `t`'s bytes are a dry ask's, zeros until a host writes them (`dryStore`).
+pub fn dryFresh(t: *const Tensor) bool {
+    return t.store.origin == .dry;
+}
+
+/// Whether `t`, an ask nothing has written yet, is zeros already (a buffer new from the device).
+pub fn takeZero(t: *const Tensor) bool {
+    defer t.store.known_zero = false;
+    return t.store.known_zero;
+}
+
+/// `n` bytes a zero fill wrote (`Stats.zero_fill_bytes`).
+pub fn noteZeroFill(n: usize) void {
+    if (state) |*s| s.stats.zero_fill_bytes += n;
+}
+
+/// `t`'s bytes for a host read (`route.data`, `route.item`). In a recording, a read of bytes the execution's own
+/// dispatches wrote is a readback (D10): a real one reads them, a dry one has none and is refused by name.
+pub fn readBytes(t: *const Tensor) Error![]u8 {
+    if (!recordingOn()) return hostRead(t);
+    if (t.store.wrote_gen == recording.gen) {
+        recording.readbacks += 1;
+        if (!dryOn()) return hostRead(t);
+        refused_readback = @splat(0);
+        _ = std.debug.captureCurrentStackTrace(.{}, &refused_readback);
+        return refusing("a host read of bytes the dry execution's GPU work writes", error.DryReadback);
+    }
+    if (!dryOn()) return hostRead(t);
+    if (!t.rowContiguous()) return error.NotRowContiguous;
+    if (t.store.origin == .dry and t.store.origin.dry == null) return refusing("a host read of a dry tensor no host filled", error.DryReadback);
+    return (t.store.ptr + t.offset)[0..t.nbytes()];
+}
+
+/// Readbacks the running recording has made (D10), and those a classified site made.
+pub fn recordingReadbacks() struct { all: u32, results: u32 } {
+    return .{ .all = recording.readbacks, .results = recording.results };
+}
+
+/// A readback that steers no shape (`plan.hostResult`): `t`'s bytes, and in a dry recording made-up ones under its fill.
+pub fn hostResult(t: *const Tensor, below: ?u32) Error![]u8 {
+    if (!dryOn() or t.store.wrote_gen != recording.gen) {
+        if (recordingOn() and t.store.wrote_gen == recording.gen) recording.results += 1;
+        return readBytes(t);
+    }
+    if (!t.rowContiguous()) return error.NotRowContiguous;
+    recording.readbacks += 1;
+    recording.results += 1;
+    const b = gpa.alloc(u8, t.nbytes()) catch return error.OutOfMemory;
+    recording.made_up.append(gpa, b) catch {
+        gpa.free(b);
+        return error.OutOfMemory;
+    };
+    @memset(b, 0);
+    if (recording.fill == .ramp) for (std.mem.bytesAsSlice(u32, b[0 .. b.len / 4 * 4]), 0..) |*w, i| {
+        const v: u32 = @intCast((i + 1) & 0xffff_ffff);
+        w.* = if (below) |m| v % m else v;
+    };
+    return b;
+}
+
+/// The store's last reference went: notify the active recording if this ask belonged to it.
+fn noteDeath(store: *const Store) void {
+    if (store.plan_gen != 0 and store.plan_gen == recording.gen) {
+        if (plan.session.recorder) |rec| rec.free(store.plan_ref);
+    }
+}
+
+/// The made-up bytes a dry recording's classified readbacks read (`hostResult`): zeros, or a ramp of distinct words.
+pub const Fill = enum { zeros, ramp };
+
+/// How a recording runs: real, on the pool and the GPU (`plan.Mode.real`), or dry, no GPU work.
+pub const How = union(enum) {
+    real,
+    dry: struct { driver: *plan.Driver, fill: Fill = .zeros },
+};
+
+/// From here to `endRecording` every ask, death and dispatch is `recorder`'s.
+pub fn beginRecording(how: How, recorder: *plan.Recorder) Error!void {
+    if (arena_mgr.isSuspended()) return refusing("a recording while an execution is suspended", error.TensorUnsupported);
+    if (plan.session.mode != .off) return refusing("a recording inside an execution", error.TensorUnsupported);
+    if (into_next != null) return refusing("a recording begun with an `into` armed", error.TensorUnsupported);
+    const s = try st();
+    recording_gens += 1;
+    recording = .{ .gen = recording_gens };
+    switch (how) {
+        .real => plan.session = .{ .mode = .real, .recorder = recorder },
+        .dry => |d| {
+            // A dry recording starts with nothing of a real pass open or in flight.
+            try s.sched.syncState(execEnv(s));
+            recording.fill = d.fill;
+            plan.session = .{ .mode = .dry, .recorder = recorder, .driver = d.driver };
+        },
+    }
+}
+
+/// The recording's end.
+pub fn endRecording() Error!void {
+    if (dryOn()) {
+        if (state) |*s| s.sched.clearHazards();
+        dry_rec.clear();
+    }
+    plan.session = .{};
+    into_next = null;
+    into_taken = null;
+    recording.deinit();
+    recording = .{};
+}
+
+// ── Arena lifecycle & suspend/resume orchestration ──
+
+/// Exact Metal bytes held across the shared wide arena and all live per-model narrow arenas, readable off the
+/// inference thread.
+pub fn arenaTotal() u64 {
+    return arena_mgr.arenaTotal();
+}
+
+/// Exact Metal bytes held by the shared wide arena alone, readable off the inference thread.
+pub fn wideArenaTotal() u64 {
+    return arena_mgr.wideArenaTotal();
+}
+
+/// Exact Metal bytes summed across all live per-model narrow arenas, readable off the inference thread.
+pub fn narrowArenaTotal() u64 {
+    return arena_mgr.narrowArenaTotal();
+}
+
+/// The shared wide arena's layout; null before the first planned load.
+pub fn arenaLayout() ?plan.region.Layout {
+    return arena_mgr.arenaLayout();
+}
+
+/// Exact Metal bytes held by `na`.
+pub fn narrowArenaBytes(na: *const NarrowArena) u64 {
+    return arena_mod.Manager.narrowArenaBytes(na);
+}
+
+/// Allocates a dedicated per-model narrow arena (`[narrow_host_ring x ring_replicas | narrow_scratch]`).
+pub fn narrowArenaCreate(layout: plan.region.Layout) Error!*NarrowArena {
+    const s = try st();
+    return arena_mgr.narrowArenaCreate(layout, plan.session.mode != .off, s.dev, refusal());
+}
+
+/// Destroys a per-model narrow arena once none of its stores is alive, returning its exact bytes from `arenaTotal()`.
+pub fn narrowArenaDestroy(na: *NarrowArena) Error!void {
+    const s = try st();
+    return arena_mgr.narrowArenaDestroy(na, &s.sched, execEnv(s), &arena_check.inner, refusal());
+}
+
+/// Makes the arena `layout` asks for, at a planned load's end, or keeps/grows the shared wide arena.
+pub fn arenaFor(layout: plan.region.Layout) Error!void {
+    const s = try st();
+    takeBack();
+    return arena_mgr.arenaFor(layout, plan.session.mode != .off, plan.arenaActive(), &s.sched, execEnv(s), &arena_check.inner, refusal());
+}
+
+/// A planned load lets go of the arena: it goes with the last holder, when none of its stores is alive.
+pub fn arenaRelease() Error!void {
+    if (arena_mgr.isSuspended()) return refusing("the arena released while an execution is suspended", error.TensorUnsupported);
+    const s = &(state orelse return);
+    takeBack();
+    return arena_mgr.arenaRelease(plan.arenaActive(), &s.sched, execEnv(s), &arena_check.inner, refusal());
+}
+
+/// Retries `mlock` on any live static wide or narrow arenas whose initial pin failed under load-time pressure.
+pub fn retryUnpinnedArenas() void {
+    arena_mgr.retryUnpinned();
+}
+
+/// The page-aligned tail past `Layout.keep` in a mapped arena, ready to alias as `PageSlab`s; null without a kept tail.
+pub fn arenaTail() ?[]align(std.heap.page_size_max) u8 {
+    return arena_mgr.arenaTail();
+}
+
+/// Claims exclusive ownership of the mapped arena tail for aliasing (`expert_stream.installAliasedLayers`).
+pub fn arenaBindTail() Error![]align(std.heap.page_size_max) u8 {
+    takeBack();
+    return arena_mgr.arenaBindTail(refusal());
+}
+
+/// Releases the borrower's claim on the mapped arena tail after all aliased slabs have been destroyed.
+pub fn arenaUnbindTail() void {
+    arena_mgr.arenaUnbindTail();
+}
+
+/// True while the tail past `Layout.keep` is leased from its borrower for GPU use.
+pub fn arenaLeaseHeld() bool {
+    return arena_mgr.arenaLeaseHeld();
+}
+
+/// Leases the arena's tail past `Layout.keep` to the GPU after its borrower drains its aliased slabs.
+pub fn arenaTakeLease() Error!void {
+    return arena_mgr.arenaTakeLease(plan.arenaActive(), refusal());
+}
+
+/// Waits for any pass touching the arena's tail to complete and returns the tail lease to the borrower.
+pub fn arenaReturnLease() Error!void {
+    if (arena_mgr.isSuspended()) return refusing("a tail lease returned while an execution is suspended", error.TensorUnsupported);
+    const s = try st();
+    return arena_mgr.arenaReturnLease(plan.arenaActive(), &s.sched, execEnv(s), refusal());
+}
+
+/// TEST-ONLY, the arena's `poison`: with `byte` set, a place is handed out over `byte` once every pass before it has run,
+/// and its guard (`Layout.guard`) holds a canary. A canary found changed counts in `hits`.
+pub const arena_check = struct {
+    pub var byte: ?u8 = null;
+    pub var hits: u64 = 0;
+    /// Places handed out unpoisoned: a tenant before them is still in the open pass, which an op may be encoding.
+    pub var skipped: u64 = 0;
+    var inner: arena_mod.GuardCheck = .{};
+};
+
+/// Saved execution context held on the caller's stack while a hosted narrow execution runs on another `NarrowArena`.
+pub const SavedExecution = struct {
+    session: plan.Session,
+    arena: arena_mod.SavedArena,
+    into_next: ?*Tensor,
+    into_taken: ?*const Store,
+    refused_wide: ?WideRefusal,
+    refused_why: ?[]const u8,
+    phase: u8,
+    pass_phase: timeline.PassPhase,
+    wide_phase: u32,
+    exact_f32: bool,
+};
+
+/// True while a Metal compute pass is currently open on the engine queue.
+pub fn hasOpenPass() bool {
+    const s = &(state orelse return false);
+    return s.sched.hasOpenPass();
+}
+
+/// True while an outer execution context is suspended via `suspendExecution()`.
+pub fn isSuspended() bool {
+    return arena_mgr.isSuspended();
+}
+
+/// TEST-ONLY: resets leaked suspension state so a failing test does not poison subsequent tests.
+pub fn resetSuspendedForTest() void {
+    if (comptime !builtin.is_test) return;
+    if (!arena_mgr.isSuspended()) return;
+    arena_mgr.resetSuspendedForTest();
+    plan.session = .{};
+    into_next = null;
+    into_taken = null;
+    if (state) |*s| s.pool.wide = 0;
+    _ = matmul.swapExactF32(false);
+}
+
+/// True when `suspendExecution()` preconditions hold (active narrow/wide execution, no open pass, no armed `into`,
+/// no nested suspension).
+pub fn canSuspendExecution() bool {
+    if (arena_mgr.isSuspended()) return false;
+    if (plan.session.mode != .narrow and plan.session.mode != .wide) return false;
+    if (arena_mgr.active_arena == null) return false;
+    if (into_next != null or into_taken != null) return false;
+    const s = &(state orelse return false);
+    if (s.sched.pass != null or s.sched.next_in.count() != 0 or s.sched.next_out.count() != 0) return false;
+    if (s.sched.hasPendingExternalEvents(ext_event_abort)) return false;
+    return true;
+}
+
+/// Suspends the active narrow or wide execution on the inference thread so another model's narrow execution can run
+/// on its own `NarrowArena`.
+pub fn suspendExecution() Error!SavedExecution {
+    if (arena_mgr.isSuspended()) return refusing("nested execution suspension", error.TensorUnsupported);
+    if (plan.session.mode != .narrow and plan.session.mode != .wide)
+        return refusing("suspendExecution outside a narrow or wide execution", error.TensorUnsupported);
+    const ar = arena_mgr.active_arena orelse return refusing("suspendExecution without an active arena", error.TensorUnsupported);
+    if (into_next != null or into_taken != null)
+        return refusing("suspendExecution with an armed `into`", error.TensorUnsupported);
+    const s = try st();
+    if (s.sched.pass != null or s.sched.next_in.count() != 0 or s.sched.next_out.count() != 0)
+        return refusing("suspendExecution with an open Metal compute pass", error.TensorUnsupported);
+    if (s.sched.hasPendingExternalEvents(ext_event_abort)) {
+        try s.sched.syncState(execEnv(s));
+        if (ext_event_abort) |ea| {
+            if (ea.drain_fn) |drain| drain(ea.ctx);
+        }
+        if (s.sched.hasPendingExternalEvents(ext_event_abort)) {
+            return refusing("suspendExecution with active external offload waits or pins", error.TensorUnsupported);
+        }
+    }
+
+    const saved: SavedExecution = .{
+        .session = plan.session,
+        .arena = arena_mgr.suspendState(ar),
+        .into_next = into_next,
+        .into_taken = into_taken,
+        .refused_wide = refused_wide,
+        .refused_why = refused_why,
+        .phase = phase,
+        .pass_phase = pass_phase,
+        .wide_phase = s.pool.wide,
+        .exact_f32 = matmul.swapExactF32(false),
+    };
+    plan.session = .{};
+    into_next = null;
+    into_taken = null;
+    refused_wide = null;
+    refused_why = null;
+    s.pool.wide = 0;
+    return saved;
+}
+
+/// Resumes a suspended execution context once hosted work has finished and closed any Metal pass.
+pub fn resumeExecution(saved: SavedExecution) void {
+    const s = &state.?;
+    std.debug.assert(s.sched.pass == null);
+    std.debug.assert(s.sched.next_in.count() == 0 and s.sched.next_out.count() == 0);
+    std.debug.assert(plan.session.mode == .off);
+    std.debug.assert(into_next == null and into_taken == null);
+
+    arena_mgr.resumeState(saved.arena);
+    plan.session = saved.session;
+    into_next = saved.into_next;
+    into_taken = saved.into_taken;
+    refused_wide = saved.refused_wide;
+    refused_why = saved.refused_why;
+    phase = saved.phase;
+    pass_phase = saved.pass_phase;
+    s.pool.wide = saved.wide_phase;
+    _ = matmul.swapExactF32(saved.exact_f32);
+}
+
+/// Begins a planned narrow execution (decode, verify, draft, joined, sample) on the shared D97 arena region.
+pub fn beginNarrow() Error!void {
+    return beginRegion(.narrow, null, 0);
+}
+
+/// Begins a planned narrow execution on a dedicated per-model `NarrowArena`.
+pub fn beginNarrowOn(target: *NarrowArena) Error!void {
+    return beginRegion(.narrow, target, 0);
+}
+
+/// Ends a planned narrow execution; refuses with `PlanEscape` if any store of it remains alive.
+pub fn endNarrow() Error!void {
+    return endRegion();
+}
+
+/// Aborts a planned narrow execution; any live stores become escaped.
+pub fn abortNarrow() void {
+    abortRegion();
+}
+
+/// Begins a planned wide execution (prefill chunk, vision encode) on the shared D97 arena region.
+pub fn beginWide() Error!void {
+    return beginWideBand(0);
+}
+
+/// Begins a planned wide execution whose scratch asks of at most `band_limit` bytes take the band down from the
+/// region's top (`plan.region.Split`); its region is sized by `plan.region.needSplit` with the same limit.
+pub fn beginWideBand(band_limit: u64) Error!void {
+    return beginRegion(.wide, null, band_limit);
+}
+
+/// Ends a planned wide execution; refuses with `PlanEscape` if any store of it remains alive.
+pub fn endWide() Error!void {
+    return endRegion();
+}
+
+/// Aborts a planned wide execution; any live stores become escaped.
+pub fn abortWide() void {
+    abortRegion();
+}
+
+fn beginRegion(mode: plan.Mode, target: ?*NarrowArena, band_limit: u64) Error!void {
+    std.debug.assert(mode == .narrow or mode == .wide);
+    if (plan.session.mode != .off) return refusing("an execution begun inside a recording or another execution", error.TensorUnsupported);
+    if (into_next != null) return refusing("an execution begun with an `into` armed", error.TensorUnsupported);
+    const kind: arena_mod.ExecutionKind = if (mode == .narrow) .narrow else .wide;
+    const s = try st();
+    try arena_mgr.beginRegion(kind, target, band_limit, false, false, &s.sched, rdma_sync, &s.stats, &refused_wide, refusal());
+    plan.session = .{ .mode = mode };
+}
+
+fn endRegion() Error!void {
+    const s = &state.?;
+    const was_wide = plan.session.mode == .wide;
+    defer {
+        plan.session = .{};
+        into_next = null;
+        into_taken = null;
+    }
+    try arena_mgr.endRegion(was_wide, &s.sched, execEnv(s), &arena_check.inner, arena_check.byte, &arena_check.hits, refusal());
+}
+
+fn abortRegion() void {
+    const s = &(state orelse return);
+    const was_wide = plan.session.mode == .wide;
+    if (!arena_mgr.abortRegion(was_wide, &s.sched, execEnv(s), &arena_check.inner, arena_check.byte, &arena_check.hits)) return;
+    plan.session = .{};
+    into_next = null;
+    into_taken = null;
+}
+
+// ── Host, mapped, slab, view, and MLX-import constructors ──
+
+/// `fresh` over a buffer no pass has yet to run over: the host may write it at once.
+pub fn freshHost(dtype: Dtype, shape: []const c_int) Error!*Tensor {
+    const t = try freshFor(dtype, shape, true);
+    t.store.known_zero = false;
+    return t;
+}
+
+/// MLX's `array(value, dtype)` for a float dtype: the value through float, rounded to the dtype on the host.
+pub fn scalar(value: f64, dtype: Dtype) Error!*Tensor {
+    const f: f32 = @floatCast(value);
+    return switch (dtype) {
+        .float32 => fromHost(std.mem.asBytes(&f), dtype, &.{}),
+        .float16 => fromHost(std.mem.asBytes(&@as(f16, @floatCast(f))), dtype, &.{}),
+        .bfloat16 => blk: {
+            const bits: u32 = @bitCast(f);
+            const rounded: u16 = if (std.math.isNan(f)) 0x7FC0 else @intCast((bits + 0x7FFF + ((bits >> 16) & 1)) >> 16);
+            break :blk fromHost(std.mem.asBytes(&rounded), dtype, &.{});
+        },
+        else => refusing("a host scalar of a dtype that is not float", error.TensorDtype),
+    };
+}
+
+/// A handle on the engine's counter page, u32 [counter_page_words], zero when Metal makes it and held for the process.
+pub fn counterPage() Error!*Tensor {
+    const s = try st();
+    return s.boxes.counterPage(s.dev);
+}
+
+/// A tensor holding a copy of `bytes`.
+pub fn fromHost(bytes: []const u8, dtype: Dtype, shape: []const c_int) Error!*Tensor {
+    const t = try freshFor(dtype, shape, true);
+    errdefer release(t);
+    t.store.known_zero = false;
+    if (t.nbytes() != bytes.len) return error.TensorShape;
+    @memcpy(t.store.ptr[0..bytes.len], bytes);
+    return t;
+}
+
+const TailBorrowHooks = struct {
+    pub fn borrow(_: @This(), ptr: [*]u8, len: usize) ?storage.TailBorrow {
+        return arena_mgr.borrowTailBuffer(ptr, len);
+    }
+};
+
+/// A tensor over `ptr`, page-aligned memory its maker mapped and filled: no copy, and the pages are wired once.
+pub fn wrapMapped(ptr: [*]u8, dtype: Dtype, shape: []const c_int, payload: ?*anyopaque, release_fn: MappedRelease) Error!*Tensor {
+    const s = try st();
+    return storage.MappedStorage.wrapMappedInner(&s.boxes, &mapped_counters, &s.stats, ptr, dtype, shape, payload, release_fn, false, false, TailBorrowHooks{});
+}
+
+/// Like `wrapMapped`, for pages already owned and accounted for under another Metal buffer (e.g. static arena tail).
+pub fn wrapMappedAliased(ptr: [*]u8, dtype: Dtype, shape: []const c_int, payload: ?*anyopaque, release_fn: MappedRelease) Error!*Tensor {
+    const s = try st();
+    return storage.MappedStorage.wrapMappedInner(&s.boxes, &mapped_counters, &s.stats, ptr, dtype, shape, payload, release_fn, true, false, TailBorrowHooks{});
+}
+
+/// Like `wrapMapped`, for streaming `PageSlab` mappings whose bytes may be asynchronously filled under `fill_marks`.
+pub fn wrapMappedFillable(ptr: [*]u8, dtype: Dtype, shape: []const c_int, payload: ?*anyopaque, release_fn: MappedRelease) Error!*Tensor {
+    const s = try st();
+    return storage.MappedStorage.wrapMappedInner(&s.boxes, &mapped_counters, &s.stats, ptr, dtype, shape, payload, release_fn, false, true, TailBorrowHooks{});
+}
+
+/// Like `wrapMappedAliased`, for streaming `PageSlab` mappings whose bytes may be asynchronously filled under `fill_marks`.
+pub fn wrapMappedAliasedFillable(ptr: [*]u8, dtype: Dtype, shape: []const c_int, payload: ?*anyopaque, release_fn: MappedRelease) Error!*Tensor {
+    const s = try st();
+    return storage.MappedStorage.wrapMappedInner(&s.boxes, &mapped_counters, &s.stats, ptr, dtype, shape, payload, release_fn, true, true, TailBorrowHooks{});
+}
+
+/// `wrapMapped` for a state owner's buffer (a request's `Media`): written in place by an op while it is sole.
+pub fn wrapOwned(ptr: [*]u8, dtype: Dtype, shape: []const c_int, payload: ?*anyopaque, release_fn: MappedRelease) Error!*Tensor {
+    const t = try wrapMapped(ptr, dtype, shape, payload, release_fn);
+    t.store.origin.mapped.owned = true;
+    return t;
+}
+
+/// Wraps a page-aligned mapping (`ptr[0..len]`) ONCE as a shared `MappedSlab` holding one `metal.Buffer`.
+pub fn createMappedSlab(ptr: [*]u8, len: usize, payload: ?*anyopaque, release_fn: MappedRelease) Error!*MappedSlab {
+    const s = try st();
+    return storage.MappedStorage.createMappedSlab(&mapped_counters, &s.stats, ptr, len, payload, release_fn);
+}
+
+/// Drops one reference on `slab`; when the last reference dies, releases its `metal.Buffer` and invokes `release_fn`.
+pub fn releaseMappedSlab(slab: *MappedSlab) void {
+    storage.MappedStorage.releaseMappedSlab(slab, &mapped_counters, if (state) |*s| &s.stats else null);
+}
+
+/// A tensor over `[offset .. offset + nbytes]` inside an existing `MappedSlab`.
+pub fn wrapMappedSlice(slab: *MappedSlab, offset: usize, dtype: Dtype, shape: []const c_int) Error!*Tensor {
+    const s = try st();
+    return storage.MappedStorage.wrapMappedSlice(&s.boxes, slab, offset, dtype, shape);
+}
+
+const Core = @This();
+
+const MoveHooks = struct {
+    s: *State,
+
+    pub fn takeBack(_: MoveHooks) void {
+        Core.takeBack();
+    }
+
+    pub fn done(h: MoveHooks) u64 {
+        return h.s.sched.done;
+    }
+
+    pub fn sync(h: MoveHooks) Error!void {
+        return h.s.sched.syncState(execEnv(h.s));
+    }
+
+    pub fn untrackPeak(_: MoveHooks, store: *const Store) void {
+        peaks.removeLive(peak_trace_hook, store);
+    }
+
+    pub fn dropStore(_: MoveHooks, old: *Store) void {
+        Core.dropStore(old);
+    }
+};
+
+/// Moves the pool buffer under `t` into the mapping at `ptr` (`len` bytes, at least the store's).
+pub fn moveToMapped(t: *Tensor, ptr: [*]u8, len: usize, payload: ?*anyopaque, release_fn: MappedRelease) Error!void {
+    const s = try st();
+    return storage.MappedStorage.moveToMappedInner(t, &mapped_counters, &s.stats, refusal(), ptr, len, payload, release_fn, false, MoveHooks{ .s = s });
+}
+
+/// Like `moveToMapped`, assuming the caller already called `core.sync()` after all GPU ops producing `t`.
+pub fn moveToMappedSynced(t: *Tensor, ptr: [*]u8, len: usize, payload: ?*anyopaque, release_fn: MappedRelease) Error!void {
+    const s = try st();
+    return storage.MappedStorage.moveToMappedInner(t, &mapped_counters, &s.stats, refusal(), ptr, len, payload, release_fn, true, MoveHooks{ .s = s });
+}
+
+/// Like `moveToMapped`, moving `t`'s pool store into `[offset .. offset + store.len]` of `slab`.
+pub fn moveToMappedSlice(t: *Tensor, slab: *MappedSlab, offset: usize, already_synced: bool) Error!void {
+    const s = try st();
+    return storage.MappedStorage.moveToMappedSlice(t, refusal(), slab, offset, already_synced, MoveHooks{ .s = s });
+}
+
+/// Another tensor on `base`'s bytes, to be given its own shape, strides and offset.
+pub fn share(base: *const Tensor) Error!*Tensor {
+    const s = try st();
+    return s.boxes.share(base);
+}
+
+pub fn release(t: *Tensor) void {
+    // A box holds one tensor at a time: released again before it is reused, it would sit in the free list twice and
+    // give two owners one tensor, and its store would go back to the pool while in use.
+    if (!t.live) {
+        double_releases += 1;
+        return mlx.latchError("[engine] release: a tensor released twice");
+    }
+    if (comptime enable_mlx) {
+        if (t.twin.ctx != null) _ = mlx.mlx_array_free(t.twin);
+    }
+    if (t.pending) |p| freePending(p);
+    dropStore(t.store);
+    state.?.boxes.unbox(t);
+}
+
+/// A tensor over the memory of an MLX array, evaluated here if it was not; no copy.
+pub fn import(a: mlx.mlx_array) Error!*Tensor {
+    if (comptime !enable_mlx) return error.MlxAtRest;
+    // At rest MLX is asked nothing: an array of its own that reaches an op of ours is a model on MLX's work outside
+    // its turn, refused by name.
+    if (mlx.engine.mlx_at_rest.on.load(.monotonic)) return error.MlxAtRest;
+    // An array of no elements has no memory to share: its shape and dtype are all of it.
+    const dims = mlx.getShape(a);
+    for (dims) |d| if (d == 0) return fresh(mlx.mlx_array_dtype(a), dims);
+    if (dryOn()) return refusing("an MLX array met by a dry recording: MLX's work is never dry", error.TensorUnsupported);
+    if (plan.session.mode == .narrow) return refusing("an MLX array met by a narrow execution on the arena: MLX's memory is no part of the plan", error.TensorUnsupported);
+    const s = try st();
+    return storage.MappedStorage.importMlxArray(&s.boxes, &s.stats, a, dims);
+}
+
+/// `a` as a tensor the caller releases: ours with one more reference, or an import of an MLX array.
+pub fn take(a: mlx.mlx_array) Error!*Tensor {
+    // An empty handle is what a maker that failed gave its caller: the op that takes it says so.
+    if (a.ctx == null) return error.TensorNull;
+    if (isOurs(a)) return share(try ready(a));
+    return import(a);
+}
+
+/// The tensor behind `a` with its bytes final: a slice update still pending is written first.
+pub fn ready(a: mlx.mlx_array) Error!*Tensor {
+    const t = of(a);
+    // Its box waits for the next tensor, and its store may already be another's.
+    if (!t.live) return refusing("a tensor used after its release", error.TensorUnsupported);
+    if (t.pending != null) try @import("ops.zig").settle(t);
+    return t;
+}
+
+/// `t` now owns `from`'s bytes and layout; `from` is gone.
+pub fn adopt(t: *Tensor, from: *Tensor) void {
+    if (comptime enable_mlx) {
+        if (t.twin.ctx != null) {
+            _ = mlx.mlx_array_free(t.twin);
+            t.twin = .{};
+        }
+    }
+    dropStore(t.store);
+    t.store = from.store;
+    t.offset = from.offset;
+    t.strides = from.strides;
+    t.row_contiguous = from.row_contiguous;
+    state.?.boxes.unbox(from);
+}
+
+/// Whether no one else reads `store`'s bytes, so that a write into them changes nothing another holder sees.
+pub fn sole(store: *const Store) Error!bool {
+    if (store.refs != 1) takeBack();
+    return storage.sole(store);
+}
+
+/// Like `sole`, allowing `extra_refs` caller-owned alias handles on `store`.
+pub fn soleWith(store: *const Store, extra_refs: u32) Error!bool {
+    if (store.refs != 1 + extra_refs) takeBack();
+    return storage.soleWith(store, extra_refs);
+}
+
+pub fn countUpdate(in_place: bool) void {
+    const s = &state.?.stats;
+    if (in_place) s.updates_in_place += 1 else s.updates_copied += 1;
+}
+
+pub fn newPending(update: *Tensor, start: []const c_int, stop: []const c_int) Error!*Pending {
+    return storage.newPending(update, start, stop);
+}
+
+pub fn freePending(p: *Pending) void {
+    release(p.update);
+    gpa.destroy(p);
+}
+
+/// Drops any pending slice update on `t`, releasing its update tensor without applying it.
+pub fn dropPending(t: *Tensor) void {
+    if (t.pending) |p| {
+        t.pending = null;
+        freePending(p);
+    }
+}
+
+// ── Passes & host synchronization ──
+
+/// The open pass, begun now if none is.
+pub fn pass() Error!metal.Pass {
+    const s = try st();
+    const dry = dryOn();
+    const prof = kernelProfOn();
+    const rec = recordingOn();
+    const dbl = (if (comptime builtin.is_test) kernel_double_hook != null else false) or profiler.double_env != null;
+    s.sched.pass_flags = .{
+        .dry_on = dry,
+        .kernel_prof_on = prof,
+        .recording_on = rec,
+        .doubling_on = dbl,
+    };
+    if (dry) return .{ .cmd = null, .encoder = null, .rec = &dry_rec };
+    return s.sched.openPass(execEnv(s), prof);
+}
+
+/// Binds the bytes of `t`, which the dispatch being encoded reads, at `index` of the open pass.
+pub fn bind(p: metal.Pass, t: *const Tensor, index: usize) void {
+    const s = &state.?;
+    const flags = s.sched.pass_flags;
+    const tail_range = if (!flags.dry_on and t.store.origin == .arena and !t.store.escaped) arena_mod.noteBindTail(t, s.sched.seq) else null;
+    s.sched.bind(p, t, index, flags.dry_on, flags.kernel_prof_on, tail_range);
+}
+
+/// `bind` for bytes the dispatch being encoded writes.
+pub fn bindOut(p: metal.Pass, t: *const Tensor, index: usize) void {
+    const s = &state.?;
+    const flags = s.sched.pass_flags;
+    const tail_range = if (!flags.dry_on and t.store.origin == .arena and !t.store.escaped) arena_mod.noteBindTail(t, s.sched.seq) else null;
+    s.sched.bindOut(p, t, index, flags.dry_on, flags.kernel_prof_on, tail_range);
+}
+
+/// `bindOut` for a write that misses every element the dispatches before it write to `t`.
+pub fn bindOutDisjoint(p: metal.Pass, t: *const Tensor, index: usize) void {
+    const s = &state.?;
+    const flags = s.sched.pass_flags;
+    const tail_range = if (!flags.dry_on and t.store.origin == .arena and !t.store.escaped) arena_mod.noteBindTail(t, s.sched.seq) else null;
+    s.sched.bindOutDisjoint(p, t, index, flags.dry_on, flags.kernel_prof_on, tail_range);
+}
+
+inline fn beforeDispatch() void {
+    const s = &state.?;
+    const flags = s.sched.pass_flags;
+    s.sched.beforeDispatch(&s.stats, flags.dry_on, &dry_rec, s.boxes.counters, flags.recording_on, recording.gen, flags.kernel_prof_on, &profiler);
+}
+
+/// Records the dispatch whose buffers were just bound, at its level in the pass.
+pub fn dispatch(p: metal.Pass, grid: metal.Size, group: metal.Size) void {
+    const s = &state.?;
+    const flags = s.sched.pass_flags;
+    beforeDispatch();
+    if (flags.dry_on) return;
+    p.dispatch(grid, group);
+    if (flags.doubling_on) {
+        @branchHint(.unlikely);
+        const hook = if (comptime builtin.is_test) kernel_double_hook else null;
+        if (profiler.kernelDoubled(hook, &s.stats)) {
+            s.sched.doubledLevel();
+            p.dispatch(grid, group);
+        }
+    }
+}
+
+/// `dispatch` with `grid` in threadgroups.
+pub fn dispatchGroups(p: metal.Pass, grid: metal.Size, group: metal.Size) void {
+    const s = &state.?;
+    const flags = s.sched.pass_flags;
+    beforeDispatch();
+    if (flags.dry_on) return;
+    p.dispatchGroups(grid, group);
+    if (flags.doubling_on) {
+        @branchHint(.unlikely);
+        const hook = if (comptime builtin.is_test) kernel_double_hook else null;
+        if (profiler.kernelDoubled(hook, &s.stats)) {
+            s.sched.doubledLevel();
+            p.dispatchGroups(grid, group);
+        }
+    }
+}
+
+/// The pipeline `pipeline`, named `name`, was made since `t0`.
+pub fn madePipeline(name: []const u8, t0: u64, pipeline: metal.Pipeline) void {
+    const ns = nowNs() - t0;
+    profiler.nameOf(name, pipeline);
+    pipelines += 1;
+    pipeline_ns += ns;
+    const log = @import("../log.zig");
+    if (!sealed) return log.debug("[engine] compiled {s}\n", .{name});
+    pipelines_late += 1;
+    if (comptime builtin.is_test) noteLate(name);
+    log.warn("[engine] compiled inside a request ({d} ms, {s}): {s}\n", .{ ns / std.time.ns_per_ms, late_where, name });
+}
+
+/// The test that calls this compiles after the seal on purpose, for `why`; the allowance ends with the test.
+pub fn allowLate(why: []const u8) void {
+    late_tracker.allowLate(why);
+}
+
+pub fn warmSkipped() void {
+    late_tracker.warmSkipped();
+}
+
+pub fn warmSkippedEnd() void {
+    late_tracker.warmSkippedEnd();
+}
+
+pub fn warmSkippedLoads() usize {
+    return late_tracker.warmSkippedLoads();
+}
+
+/// Resets `warm_skipped` down to `kept` if a test leaked warm-skipped loads; returns the leaked count (0 if none).
+pub fn takeLeakedWarmSkipped(kept: usize) usize {
+    return late_tracker.takeLeakedWarmSkipped(kept);
+}
+
+/// Tests only: sets `warm_skipped` to an exact value while holding `late_mu` (for restoring unit-test state).
+pub fn setWarmSkippedForTest(n: usize) void {
+    late_tracker.setWarmSkippedForTest(n);
+}
+
+/// A pipeline named `name` was made after the seal, in a test process.
+pub fn noteLate(name: []const u8) void {
+    late_tracker.noteLate(name);
+}
+
+/// The late pipelines the test did not allow: an owned copy of their count and first name.
+pub fn takeLateUnallowed() ?LateUnallowed {
+    return late_tracker.takeLateUnallowed();
+}
+
+/// The first late pipelines' names in a test process, for a test that finds one to say which.
+pub const late_names = struct {
+    pub const Snapshot = pass_mod.LateNamesSnapshot;
+
+    /// Copies up to `out.len` bytes of the recorded late pipeline names into `out` while holding `late_mu`.
+    pub fn copy(out: []u8) []const u8 {
+        return late_tracker.copyNames(out);
+    }
+
+    /// An owned value copy of the recorded late pipeline names snapshotted while holding `late_mu`.
+    pub fn snapshot() Snapshot {
+        return late_tracker.snapshotNames();
+    }
+
+    pub fn clear() void {
+        late_tracker.clearNames();
+    }
+};
+
+/// `pipeline`, which a manifest made ahead, is first used as `name`.
+pub fn preloadedPipeline(name: []const u8, pipeline: metal.Pipeline) void {
+    profiler.nameOf(name, pipeline);
+    pipelines_preloaded += 1;
+}
+
+/// The most dispatches one pass held and the most passes in flight at once since the last take; both start again.
+pub fn takePassHighs() pass_mod.Scheduler.PassHighs {
+    const s = &(state orelse return .{ .longest = 0, .flying = 0 });
+    return pass_mod.Scheduler.takePassHighs(&s.stats);
+}
+
+/// Hands the open pass to the GPU without waiting for it.
+pub fn submit() Error!void {
+    const s = try st();
+    return s.sched.submit(execEnv(s));
+}
+
+/// Hands the open pass to the GPU signaling `gpu_done_buf` at `rdma_seq` after making `src` coherent.
+pub fn submitForRdma(src: *const Tensor, dst: *Tensor, rdma_seq: u64) Error!void {
+    const s = try st();
+    return s.sched.submitForRdma(src, dst, rdma_seq, execEnv(s), kernelProfOn());
+}
+
+/// Returns the coherent RDMA staging pointer `submitForRdma` will copy `src` into for `rdma_seq`,
+/// or `null` when staging is unavailable, `src` exceeds `stage_slot_bytes`, or `src` is unaligned.
+pub fn rdmaStagePtr(src: *const Tensor, rdma_seq: u64) ?[*]const u8 {
+    const rs = rdma_sync orelse return null;
+    const sl = rs.stageSlice(src, rdma_seq) orelse return null;
+    return sl.ptr;
+}
+
+/// Records RDMA read/write watermarks for a collective whose source was synchronized via `hostRead`.
+pub fn recordHostSyncedRdma(src: *const Tensor, dst: *Tensor, rdma_seq: u64) void {
+    const s = &(state orelse return);
+    s.sched.recordHostSyncedRdma(src, dst, rdma_seq);
+}
+
+/// Commits the open pass (opening one if needed) with a GPU->CPU `MTLSharedEvent` signal.
+/// Strict no-op during `plan.Mode.dry` recordings (`dryOn()`).
+pub fn encodeExternalSignal(ev: metal.SharedEvent, val: u64) Error!void {
+    if (dryOn()) return;
+    const s = try st();
+    return s.sched.encodeExternalSignal(ev, val, execEnv(s), kernelProfOn());
+}
+
+/// Dual-path GPU wait for `ev >= val` preserving Encoder 1 GPU overlap with CPU offload I/O
+/// (Metal 4 Split-CB vs Metal 3 Two-Encoder Same-CB). Strict no-op during `dryOn()`.
+pub fn flushEncoderAndWaitEvent(ev: metal.SharedEvent, val: u64) Error!void {
+    if (dryOn()) return;
+    const s = try st();
+    return s.sched.flushEncoderAndWaitEvent(ev, val, execEnv(s), kernelProfOn());
+}
+
+/// Convenience alias for `flushEncoderAndWaitEvent` (strict no-op during `dryOn()`).
+pub fn waitExternalEvent(ev: metal.SharedEvent, val: u64) Error!void {
+    return flushEncoderAndWaitEvent(ev, val);
+}
+
+/// Dispatches encoded into the open pass and not yet handed to the GPU.
+pub fn openDispatches() u32 {
+    const s = &(state orelse return 0);
+    return s.sched.openDispatches();
+}
+
+/// Submits the open pass and waits until the GPU has run everything submitted.
+pub fn sync() Error!void {
+    const s = try st();
+    return s.sched.syncState(execEnv(s));
+}
+
+/// The forward evaluated an array: a recording marks the wait, and an arena execution waits for every pass submitted
+/// and gives back its host ring's bytes past the highest host ask still alive (`plan_region`).
+pub fn evalPoint() Error!void {
+    if (recordingOn()) if (plan.session.recorder) |rec| {
+        rec.wait() catch return error.OutOfMemory;
+    };
+    if (!plan.arenaActive()) return;
+    const s = try st();
+    try s.sched.syncState(execEnv(s));
+    arena_mgr.resetHostRingAfterEval();
+}
+
+/// A store over an MLX array that waits for a pass of ours is freed now, its passes waited on.
+pub fn settleMlxAliases() void {
+    const s = &(state orelse return);
+    if (!s.mapped.hasRetiredMlx()) return;
+    s.sched.syncState(execEnv(s)) catch {};
+}
+
+/// Ends the open pass and waits for everything submitted; nothing when the engine never ran.
+pub fn close() void {
+    const s = &(state orelse return);
+    s.sched.syncState(execEnv(s)) catch {};
+    metal.commitResident();
+    s.sched.readGpuSpans(&s.stats, &profiler, 0);
+}
+
+/// No pass is open and none is running.
+pub fn idle() bool {
+    const s = &(state orelse return true);
+    return s.sched.idle();
+}
+
+/// Whether every pass that binds `t`'s bytes has run.
+pub fn settled(t: *const Tensor) bool {
+    return state.?.sched.settled(t);
+}
+
+/// `fresh` for a tensor the host fills: its buffer is one no submitted pass still binds.
+pub fn freshForHost(dtype: Dtype, shape: []const c_int) Error!*Tensor {
+    return freshFor(dtype, shape, true);
+}
+
+/// `t`'s bytes for the host to read once the pass that last wrote them has run. Row-contiguous tensors only.
+pub fn hostRead(t: *const Tensor) Error![]u8 {
+    const s = try st();
+    return s.sched.hostRead(t, dryOn(), refusal(), execEnv(s));
+}
+
+/// Waits only until the submitted pass that last wrote `t` finishes on the GPU, leaving later submitted passes
+/// in flight and skipping `evalPoint`.
+pub fn waitWritten(t: *const Tensor) Error!void {
+    const s = try st();
+    return s.sched.waitWritten(t, execEnv(s));
+}
+
+/// `t`'s bytes on the host once every pass that binds them has run, for the host to write. Row-contiguous tensors only.
+pub fn hostBytes(t: *const Tensor) Error![]u8 {
+    const s = try st();
+    return s.sched.hostBytes(t, dryOn(), refusal(), execEnv(s));
+}
+
+/// Test-only hooks for `src/tensor/core_test.zig`; empty in non-test builds so private engine state stays hidden.
+pub const test_hooks = if (builtin.is_test) struct {
+    pub fn externalEventAbort() ?ExternalEventAbort {
+        return ext_event_abort;
+    }
+
+    pub fn getState() Error!*State {
+        return st();
+    }
+
+    pub fn makeExecEnv(s: *State) pass_mod.ExecEnv {
+        return execEnv(s);
+    }
+
+    pub fn runBeforeDispatch() void {
+        beforeDispatch();
+    }
+
+    pub fn runTakeBack() void {
+        takeBack();
+    }
+
+    pub fn statePtr() *?State {
+        return &state;
+    }
+
+    pub fn arenaMgrPtr() *arena_mod.Manager {
+        return &arena_mgr;
+    }
+
+    pub fn peaksPtr() *pool_mod.PeakTracker {
+        return &peaks;
+    }
+
+    pub fn rdmaSyncPtr() *?RdmaSync {
+        return &rdma_sync;
+    }
+
+    pub fn faultHit() bool {
+        return fault.hit();
+    }
+
+    pub fn faultInnerPtr() *pool_mod.FaultInjector {
+        return &fault.inner;
+    }
+
+    pub fn arenaCheckInnerPtr() *arena_mod.GuardCheck {
+        return &arena_check.inner;
+    }
+
+    pub fn intoTakenPtr() *?*const Store {
+        return &into_taken;
+    }
+} else struct {};

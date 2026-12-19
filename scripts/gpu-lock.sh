@@ -1,0 +1,269 @@
+#!/bin/bash
+# gpu-lock.sh — the box-exclusive lock (AGENTS.md, Team process).
+#
+# When to take it is RULE below (`gpu-lock.sh rule` prints it). Acquire right before EACH run and release as soon as
+# it ends; never hold the lock across a queue, or while analysing, editing, building or waiting.
+#
+#   gpu-lock.sh rule              print the rule: what the lock is for, and what runs beside it without it
+#   gpu-lock.sh run <owner> [--max-min N] -- <cmd...>
+#                                 take the lock, run <cmd>, release on any exit (signals included), exit with its
+#                                 status; the recorded holder PID is the command's
+#   gpu-lock.sh acquire <owner> [--pid P] [--max-min N]
+#                                 take a ticket, wait for it to come up, then hold the lock as <owner>. No holder PID
+#                                 is recorded unless --pid is given, so a plain acquire is never auto-freed (a caller
+#                                 may exit before its job runs): only `release` or the coordinator's `break` frees it.
+#   gpu-lock.sh release <owner>   release a lock <owner> holds (refused otherwise)
+#   gpu-lock.sh break <holder>    COORDINATOR ONLY: free a live overdue/idle holder, or one with no recorded PID
+#                                 (refused unless it names the holder)
+#   gpu-lock.sh status            holder, its PID and age, OVERDUE past its declared max, then the live queue in order
+#
+# Once the lock is taken (`run` and `acquire`), it waits until available memory stops rising, at most
+# GPU_LOCK_SETTLE_MAX_S (default 60; 0 skips): a previous holder's memory comes back seconds after its process exits,
+# and a model load that checks free memory at start would fail its preflight in that gap.
+# `status` also names a QUIET marker (~/.sushi/runs/QUIET) and its age: a stale one blocks every build on the box.
+# A holder whose recorded PID (`run`, or `acquire --pid`) is gone is freed by the next `acquire` or `status`. A live holder past its
+# --max-min (default 15) is only flagged OVERDUE; stopping it is the coordinator's call.
+# Waiters are served first-come-first-served: only the lowest live ticket may take
+# the lock. A ticket whose waiter process is gone is skipped and pruned.
+# GPU_LOCK_DIR overrides the lock directory; every agent on the box must share it.
+set -u
+
+RULE='The GPU lock is for three things, and never there to block others:
+  1. quiet: a run that needs the box to itself (it also sets ~/.sushi/runs/QUIET);
+  2. timing: a bench, timing or profile whose number is recorded;
+  3. a big job: one whose memory beside the box'"'"'s other jobs could run it out of memory.
+Everything else runs beside whatever holds the lock, without taking it: a conversion, a tune, a KLD
+reading, a logits or byte comparison, a pilot, a build, a test. Load moves none of their results, only
+their speed.
+M5 Ultra (256 GB): before a job starts, add its planned peak to what the box holds now; when the sum stays
+30 GB under the box, it runs without the lock. A job that does not fit, or any one job of 120 GB or more
+(a resident DeepSeek STQ load, a BF16 Hy4-Flash load), takes the lock and waits for it.
+A long job that is not quiet, timed or big never holds the lock, so a conversion or a tune leaves it free
+for a KLD beside it. A timing taken beside other work is stated as contended; a quiet run waits for the
+box to empty.'
+
+L="${GPU_LOCK_DIR:-/tmp/sushi-gpu.lock.d}"
+Q="$L.queue"
+POLL="${GPU_LOCK_POLL_S:-5}"
+SETTLE_MAX="${GPU_LOCK_SETTLE_MAX_S:-60}"
+SETTLE_POLL="${GPU_LOCK_SETTLE_POLL_S:-2}"
+QUIET="${GPU_LOCK_QUIET:-$HOME/.sushi/runs/QUIET}"
+
+# A ticket is a symlink $Q/<n> whose text is "<pid> <owner>": created atomically, contents
+# included. A served ticket reads "done" and stays until a higher ticket prunes it, so the
+# highest number is never deleted and ticket numbers only grow.
+# Listed with a glob, not ls: a waiter whose ls lists nothing would number itself 1 and jump the queue.
+tickets() {
+  local f
+  for f in "$Q"/*; do
+    f=${f##*/}
+    case "$f" in '' | *[!0-9]*) ;; *) echo "$f" ;; esac
+  done | sort -n
+}
+live() {
+  local v pid
+  v=$(readlink "$Q/$1" 2>/dev/null) && [ "$v" != done ] || return 1
+  pid=${v%% *}
+  kill -0 "$pid" 2>/dev/null || ps -p "$pid" >/dev/null 2>&1
+}
+
+alive() { kill -0 "$1" 2>/dev/null || ps -p "$1" >/dev/null 2>&1; }
+
+# The lock dir holds `owner` (old format: "<owner> <time>") and, additively, `start` (epoch), `max_min` and `pid`.
+# `pid` is written last, so a lock without one is old-format or still being filled and is never auto-freed.
+# Renaming `pid` away is the claim: of several reapers only one wins.
+reap() {
+  local p o
+  [ -d "$L" ] && p=$(cat "$L/pid" 2>/dev/null) && [ -n "$p" ] && ! alive "$p" || return 1
+  o=$(cat "$L/owner" 2>/dev/null)
+  mv "$L/pid" "$L/pid.reap.$$" 2>/dev/null || return 1
+  if [ "$(cat "$L/pid.reap.$$")" != "$p" ]; then mv "$L/pid.reap.$$" "$L/pid" 2>/dev/null; return 1; fi
+  rm -rf "$L"
+  echo "gpu-lock: freed the lock of ${o%% *}: holder pid $p is gone" >&2
+}
+
+# Available memory in MiB: free, inactive, speculative and purgeable pages (GPU_LOCK_MEM_CMD replaces it in tests).
+avail_mb() {
+  if [ -n "${GPU_LOCK_MEM_CMD:-}" ]; then $GPU_LOCK_MEM_CMD; return; fi
+  vm_stat | awk '/page size of/ {ps = $8} /^Pages (free|inactive|speculative|purgeable):/ {n += $NF}
+    END {printf "%d\n", n * ps / 1048576}'
+}
+
+# Waits until two readings a poll apart differ by under 512 MiB, or the cap passes.
+settle() {
+  local i prev cur
+  [ "$SETTLE_MAX" -gt 0 ] || return 0
+  prev=$(avail_mb)
+  for ((i = 0; i < SETTLE_MAX / (SETTLE_POLL > 0 ? SETTLE_POLL : 1); i++)); do
+    sleep "$SETTLE_POLL"
+    cur=$(avail_mb)
+    [ $((cur - prev)) -lt 512 ] && return 0
+    prev=$cur
+  done
+  echo "gpu-lock: available memory still rising after ${SETTLE_MAX}s; starting anyway" >&2
+}
+
+# Returns 0 when the caller of `acquire` (original parent process, or explicit --pid target) is gone.
+caller_gone() {
+  local orig_ppid=$1 target_pid=$2 cur_ppid
+  if [ -n "$target_pid" ] && ! alive "$target_pid"; then return 0; fi
+  if [ -n "$orig_ppid" ] && [ "$orig_ppid" -gt 1 ]; then
+    cur_ppid=$(ps -o ppid= -p "$$" 2>/dev/null | tr -d ' ')
+    if [ -n "$cur_ppid" ] && [ "$cur_ppid" != "$orig_ppid" ]; then return 0; fi
+    if ! alive "$orig_ppid"; then return 0; fi
+  fi
+  return 1
+}
+
+# take <owner> <pid|empty> <max-min> [watch_ppid]
+take() {
+  local owner=$1 target_pid=$2 max_min=$3 watch_ppid=${4:-} n last t ahead held=0
+  mkdir -p "$Q"
+  last=$(tickets | tail -1)
+  n=$((${last:-0} + 1))
+  until ln -s "$$ $owner" "$Q/$n" 2>/dev/null; do n=$((n + 1)); done
+  abort_take() {
+    [ "$held" = 1 ] && rm -rf "$L"
+    ln -s done "$Q/.done.$$" 2>/dev/null && mv -f "$Q/.done.$$" "$Q/$n" 2>/dev/null || rm -f "$Q/$n"
+  }
+  trap 'abort_take; exit 130' INT
+  trap 'abort_take; exit 143' TERM
+  trap 'abort_take; exit 129' HUP
+  while :; do
+    if caller_gone "$watch_ppid" "$target_pid"; then
+      abort_take
+      echo "gpu-lock: caller/target pid gone while waiting; aborting acquire for $owner" >&2
+      exit 1
+    fi
+    reap
+    ahead=
+    for t in $(tickets); do
+      [ "$t" -lt "$n" ] || break
+      if live "$t"; then ahead=$t; break; fi
+      rm -f "$Q/$t"
+    done
+    if [ -z "$ahead" ] && mkdir "$L" 2>/dev/null; then
+      held=1
+      if caller_gone "$watch_ppid" "$target_pid"; then
+        abort_take
+        echo "gpu-lock: caller/target pid gone on acquire; releasing lock for $owner" >&2
+        exit 1
+      fi
+      break
+    fi
+    sleep "$POLL"
+  done
+  echo "$owner $(date '+%Y-%m-%d %H:%M:%S')" > "$L/owner"
+  date +%s > "$L/start"
+  echo "$max_min" > "$L/max_min"
+  [ -z "$target_pid" ] || echo "$target_pid" > "$L/pid"
+  ln -s done "$Q/.done.$$" && mv -f "$Q/.done.$$" "$Q/$n"
+  settle
+  if caller_gone "$watch_ppid" "$target_pid"; then
+    rm -rf "$L"
+    echo "gpu-lock: caller/target pid gone during settle; releasing lock for $owner" >&2
+    exit 1
+  fi
+  trap - INT TERM HUP
+}
+
+# release_as <owner> [break]: fails unless <owner> holds the lock
+release_as() {
+  local holder
+  holder=$(cut -d' ' -f1 "$L/owner" 2>/dev/null)
+  if [ "$holder" != "$1" ]; then
+    echo "gpu-lock: $1 does not hold the lock (holder: ${holder:-none})" >&2
+    return 1
+  fi
+  [ "${2:-}" = break ] && echo "gpu-lock: broke the lock held by $(cat "$L/owner")" >&2
+  rm -rf "$L"
+}
+
+usage() {
+  echo "usage: gpu-lock.sh run <owner> [--max-min N] -- <cmd...> | acquire <owner> [--pid P] [--max-min N] | release|break <owner> | status | rule" >&2
+  exit 2
+}
+
+# parse <acquire|run> args...: sets $pid and $max, and REST (the command, for run).
+parse() {
+  local mode=$1
+  shift
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --pid) [ "$mode" = acquire ] || usage; pid=${2:-}; shift 2 || usage ;;
+      --max-min) max=${2:-}; shift 2 || usage ;;
+      --) [ "$mode" = run ] || usage; shift; break ;;
+      *) usage ;;
+    esac
+  done
+  case "$pid$max" in *[!0-9]*) usage ;; esac
+  [ "$max" -ge 1 ] || usage
+  REST=("$@")
+  [ "$mode" = acquire ] || [ ${#REST[@]} -gt 0 ] || usage
+}
+
+case "${1:-}" in
+  acquire)
+    owner="${2:-}"; [ -n "$owner" ] || usage
+    shift 2
+    pid= max=15
+    parse acquire "$@"
+    take "$owner" "$pid" "$max" "$PPID"
+    ;;
+  run)
+    owner="${2:-}"; [ -n "$owner" ] || usage
+    shift 2
+    pid= max=15
+    parse run "$@"
+    take "$owner" "$$" "$max"
+    child=
+    trap 'release_as "$owner"' EXIT
+    trap 'kill -TERM "$child" 2>/dev/null' INT TERM HUP
+    "${REST[@]}" <&0 &
+    child=$!
+    echo "$child" > "$L/pid"
+    while :; do
+      wait "$child"
+      rc=$?
+      kill -0 "$child" 2>/dev/null || break
+    done
+    exit "$rc"
+    ;;
+  release | break)
+    owner="${2:-}"; [ -n "$owner" ] || usage
+    release_as "$owner" "$1" || exit 1
+    ;;
+  rule)
+    echo "$RULE"
+    ;;
+  status)
+    reap
+    if [ -d "$L" ]; then
+      cat "$L/owner" 2>/dev/null || echo "unknown (lock dir without owner)"
+      p=$(cat "$L/pid" 2>/dev/null)
+      if [ -n "$p" ]; then
+        max=$(cat "$L/max_min" 2>/dev/null || echo 15)
+        now=$(date +%s)
+        mins=$(((now - $(cat "$L/start" 2>/dev/null || echo "$now")) / 60))
+        flag=
+        [ "$mins" -gt "$max" ] && flag=" OVERDUE"
+        echo "  pid $p alive, held $mins min of $max max$flag"
+      else
+        echo "  no pid recorded"
+      fi
+    else
+      echo free
+    fi
+    i=0
+    for t in $(tickets); do
+      live "$t" || continue
+      v=$(readlink "$Q/$t")
+      i=$((i + 1))
+      echo "  $i. ${v#* } (pid ${v%% *}, ticket $t)"
+    done
+    if [ -e "$QUIET" ]; then
+      echo "QUIET set $((($(date +%s) - $(stat -f %m "$QUIET")) / 60)) min ago ($QUIET)"
+    fi
+    ;;
+  *) usage ;;
+esac

@@ -1,0 +1,54 @@
+// Test root for the `kernels` domain (`test-kernels`).
+// Run with: zig build test -Dtest-step=test-kernels
+
+// src/exl3 reaches these through `mlx_host`.
+pub const mlx = @import("mlx.zig");
+pub const log = @import("log.zig");
+pub const io_util = @import("io_util.zig");
+
+comptime {
+    _ = @import("test_rest.zig");
+    _ = @import("test_note.zig");
+}
+
+test {
+    _ = @import("affine_int8_nax.zig");
+    _ = @import("attn_kernels.zig");
+    _ = @import("dflash_conv.zig");
+    _ = @import("dflash_qmv.zig");
+    _ = @import("expert_bf16_kernels.zig");
+    _ = @import("fast6_dense.zig");
+    _ = @import("fast8_dense.zig");
+    _ = @import("fp8_block.zig");
+    _ = @import("fp8_int8_nax.zig");
+    _ = @import("hc_kernels.zig");
+    _ = @import("kv_offload_gpu_test.zig");
+    _ = @import("linear.zig");
+    _ = @import("metal.zig");
+    _ = @import("metal_mlx.zig");
+    _ = @import("mlx.zig");
+    _ = @import("mlx_kernel_keys.zig");
+    _ = @import("mlx_pages.zig");
+    _ = @import("mlx_util.zig");
+    _ = @import("moe_gqmv.zig");
+    _ = @import("moe_router.zig");
+    _ = @import("moe_stream_compute.zig");
+    _ = @import("mtp_dense_rows.zig");
+    _ = @import("mtp_qmv.zig");
+    _ = @import("nax_gate.zig");
+    _ = @import("sampler_draw.zig");
+    _ = @import("verify_moe.zig");
+    _ = @import("verify_qmm.zig");
+    _ = @import("tensor/arena.zig");
+    _ = @import("tensor/core_test.zig");
+    _ = @import("tensor/ops.zig");
+    _ = @import("tensor/pass.zig");
+    _ = @import("tensor/pool.zig");
+    _ = @import("tensor/kernel.zig");
+    _ = @import("tensor/metallib_exl3.zig");
+    _ = @import("tensor/pipeline_cache.zig");
+    _ = @import("tensor/pipeline_registry.zig");
+    _ = @import("tensor/plan/fixed_ring.zig");
+    _ = @import("tensor/route_test.zig");
+    _ = @import("tensor/stock_test.zig");
+}

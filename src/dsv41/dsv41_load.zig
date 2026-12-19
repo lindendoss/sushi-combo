@@ -1,0 +1,34 @@
+//! DeepSeek-V4.1's own load (the `load` slot of `arch.zig`): its resident trunk from the release's shards, read by name.
+const std = @import("std");
+const model = @import("../model.zig");
+const model_weights = @import("../model_weights.zig");
+const log = @import("../log.zig");
+const expert_quant = @import("../expert_quant.zig");
+const source = @import("dsv41_source.zig");
+const arch = @import("arch.zig");
+const trunk = @import("../trunk.zig");
+const ModelConfig = model.ModelConfig;
+
+/// The resident trunk, and the vision tower when asked for; the routed experts stream.
+pub fn weights(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, config: *const ModelConfig, load_vision: bool) !?model_weights.Weights {
+    const stq = config.dsv41.?.expert_dec != null;
+    if (config.expert_layout != (if (stq) expert_quant.Layout.exl3_k4 else .mxfp4_w123)) {
+        log.err("deepseek_v41: model.safetensors.index.json does not list every routed expert (layout {s}); the download is incomplete\n", .{@tagName(config.expert_layout)});
+        return error.ExpertLayoutUnsupported;
+    }
+    return try source.loadResidentSliced(io, allocator, model_dir, .{ .dspark = arch.drafterOn(config), .vision = load_vision and config.has_vision }, try config.tpSlicePlan());
+}
+
+/// Whether the pack ships the DSpark stages its drafter runs on.
+pub fn shipsHead(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8) bool {
+    return source.shipsDspark(io, allocator, model_dir);
+}
+
+/// TP follower warm loop driven while the lead rank runs its spec/served warmup.
+pub fn followUntilWarmDone(xfm: *trunk.Trunk) !void {
+    return @import("dsv41_serving.zig").followUntilWarmDone(xfm);
+}
+
+pub const refusals = struct {
+    pub const SsdBudgetBelowVision = "--memory-budget-gb cannot hold the vision tower (--vision, or the default on DeepSeek-V4.1) beside the minimum expert cache. Raise the budget or pass --no-vision.";
+};

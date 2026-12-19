@@ -1,0 +1,1860 @@
+//! Acyclic leaf owning the `SlotPrefill` state machine and prefill phase driver
+//! (`restore -> encode -> plan -> chunks`), chunk-width pricing callbacks, interleave
+//! budget switch, checkpoint/thought-point helpers, and prefill failure/QSA-retry teardown.
+//!
+//! Kept strictly acyclic under `src/scheduler/`: never imports `scheduler.zig`, `server.zig`,
+//! scheduler callers, or architecture modules. Consumes concrete slot/host views (`PrefillSlot`,
+//! `PrefillHost`) and function-pointer hook bundles (`PrefillHooks`) with zero `anytype`.
+const std = @import("std");
+const builtin = @import("builtin");
+const arch_drafter = @import("../arch/drafter.zig");
+const arch_handle = @import("../arch/handle.zig");
+const cache_stats = @import("../cache_stats.zig");
+const dflash_mod = @import("../dflash.zig");
+const generate_mod = @import("../generate.zig");
+const io_util = @import("../io_util.zig");
+const kv_disk_cache = @import("../kv_disk_cache.zig");
+const log = @import("../log.zig");
+const mlx = @import("../mlx.zig");
+const model_handle = @import("../model_handle.zig");
+const model_mod = @import("../model.zig");
+const model_registry_mod = @import("../model_registry.zig");
+const mtp_plan = @import("../mtp_plan.zig");
+const prefix_cache_mod = @import("../prefix_cache.zig");
+const prefix_ops = @import("prefix_ops.zig");
+const slot_exit = @import("slot_exit.zig");
+const prefix_policy = @import("../prefix_policy.zig");
+const prefill_job = @import("../prefill_job.zig");
+const prefill_plan = @import("../prefill_plan.zig");
+const restore_dump = @import("../restore_dump.zig");
+const restore_tape_emit = @import("../restore_tape_emit.zig");
+const sampler = @import("../sampler.zig");
+const sched_policy = @import("../sched_policy.zig");
+const services_mod = @import("services.zig");
+const slot_mod = @import("slot.zig");
+const token_sink = @import("token_sink.zig");
+const trunk = @import("../trunk.zig");
+const expectError = @import("../test_expect.zig").expectError;
+
+const Trunk = trunk.Trunk;
+const KVCache = trunk.KVCache;
+const Generator = generate_mod.Generator;
+const LoadedModel = model_registry_mod.LoadedModel;
+
+pub const PrefillStep = enum { more, done };
+pub const Phase = enum { restore, encode, plan, chunks };
+
+/// TEST-ONLY: when true, `phases` records `mlx.engine.fault.sites` only inside `.restore`,
+/// excluding post-restore `sp.plan` (`KVCache.growToReservation`) and `sp.chunk` allocations.
+pub var record_restore_only_for_test: if (builtin.is_test) bool else void = if (builtin.is_test) false else {};
+
+/// Where a hot-cache lookup restores an arch whose state is not the slot's SSM entries.
+pub const RestoreTarget = struct {
+    rec: prefix_cache_mod.Recurrent,
+    /// The restore carries the assistant context.
+    takes_dflash: bool = false,
+    /// The restore carries the MTP head's history.
+    takes_mtp: bool = false,
+    /// The restore log line's prefix.
+    log_tag: []const u8 = "[prefix]",
+};
+
+/// A lookup's restore targets and its accumulated lookup/restore time.
+pub const Lookup = struct {
+    target: ?RestoreTarget,
+    rec: prefix_cache_mod.Recurrent,
+    dfl: ?dflash_mod.DflashCtx = null,
+    dfl_base: usize = 0,
+    mtp: ?generate_mod.MtpCacheRef = null,
+    mtp_base: usize = 0,
+    ns: u64 = 0,
+
+    pub fn deinit(l: *Lookup) void {
+        if (l.dfl) |*dc| dc.deinit();
+        if (l.mtp) |*mc| mc.deinit();
+    }
+};
+
+/// Concrete per-slot view consumed by `prefill_driver` without importing `scheduler.zig`.
+pub const PrefillSlot = struct {
+    ablated: bool = false,
+    raw: *anyopaque,
+    allocator: std.mem.Allocator,
+    request_id: u64 = 0,
+    model: *LoadedModel,
+    cache: *KVCache,
+    moe_seq_offset: *usize,
+    ssm_entries: ?[]trunk.SSMCacheEntry = null,
+    ctx: *model_handle.ForwardCtx,
+    decode_state: *?Generator,
+    facts: slot_mod.Facts = .{},
+    full_prompt: []const u32 = &.{},
+    sampling: sampler.SamplingParams = .{},
+    eos_token_ids: []const u32 = &.{},
+    max_tokens: u32 = 0,
+    has_tools: bool = false,
+    enable_thinking: bool = false,
+    enable_drafter: bool = false,
+    dflash: ?*dflash_mod.DflashModel = null,
+    enable_mtp: bool = false,
+    return_progress: bool = false,
+    mtp: ?arch_drafter.Drafter = null,
+    spec_cfg: slot_mod.SpecConfig = .{},
+    mrope: *slot_mod.MropeSpec,
+    admission: *slot_mod.AdmissionHold,
+    vision_embeddings: *?mlx.mlx_array,
+    deferred_media: ?*anyopaque = null,
+    vision_key: u64 = 0,
+    media_start: ?usize = null,
+    media_chain: []const prefix_policy.MediaSpan = &.{},
+    ring_cps: *prefix_cache_mod.SlotRingCps,
+    restored_entry: *u64,
+    restored_whole: *bool,
+    restored_disk: *?kv_disk_cache.RestoredRows,
+    prefill_computed: *u32,
+    cached_tokens: *u32,
+    prompt_tokens: *u32,
+    restore_ns: *?u64,
+    prefill_progress: *slot_mod.PrefillProgress,
+    cancelled: *std.atomic.Value(bool),
+    state: *sched_policy.SlotState,
+    handover_token: *?u32,
+    top_logprobs: ?u32 = null,
+    media_refusal: *?services_mod.MediaRefusal,
+    memory_context_refusal: *?model_registry_mod.MemoryContextRefusal,
+    /// Slot phase/output callbacks.
+    get_driver: *const fn (*anyopaque) ?*anyopaque = noopGetDriver,
+    set_driver: *const fn (*anyopaque, ?*anyopaque) void = noopSetDriver,
+    skip_prefix_cache: *const fn (*anyopaque) bool = noopBool,
+    set_skip_prefix_cache: *const fn (*anyopaque, bool) void = noopSetBool,
+    cancelled_prefill_sink: *const fn (*anyopaque) ?*Generator.CancelledCheckpointSink = noopSink,
+    note_prefill_progress: *const fn (*anyopaque) void = noopUnary,
+    push_token: *const fn (*anyopaque, u32) void = noopPushToken,
+    mark_error: *const fn (*anyopaque, []const u8) void = noopMarkError,
+    prefix_view: *const fn (*anyopaque) prefix_ops.PrefixSlot,
+
+    pub fn skipPrefixCache(self: *const PrefillSlot) bool {
+        return self.skip_prefix_cache(self.raw);
+    }
+
+    pub fn setSkipPrefixCache(self: *const PrefillSlot, skip: bool) void {
+        self.set_skip_prefix_cache(self.raw, skip);
+    }
+
+    pub fn cancelledPrefillSink(self: *const PrefillSlot) ?*Generator.CancelledCheckpointSink {
+        return self.cancelled_prefill_sink(self.raw);
+    }
+
+    pub fn pushToken(self: *const PrefillSlot, tok: u32) void {
+        self.push_token(self.raw, tok);
+    }
+
+    pub fn markError(self: *const PrefillSlot, name: []const u8) void {
+        self.mark_error(self.raw, name);
+    }
+
+    pub fn prefixSlot(self: *const PrefillSlot) prefix_ops.PrefixSlot {
+        return self.prefix_view(self.raw);
+    }
+
+    fn noopGetDriver(_: *anyopaque) ?*anyopaque {
+        return null;
+    }
+    fn noopSetDriver(_: *anyopaque, _: ?*anyopaque) void {}
+    fn noopBool(_: *anyopaque) bool {
+        return false;
+    }
+    fn noopSetBool(_: *anyopaque, _: bool) void {}
+    fn noopSink(_: *anyopaque) ?*Generator.CancelledCheckpointSink {
+        return null;
+    }
+    fn noopUnary(_: *anyopaque) void {}
+    fn noopPushToken(_: *anyopaque, _: u32) void {}
+    fn noopMarkError(_: *anyopaque, _: []const u8) void {}
+};
+
+/// Concrete function-pointer hook table bridging `prefill_driver` to scheduler/arch/admission/vision.
+pub const PrefillHooks = struct {
+    prefix: *const prefix_ops.PrefixHooks,
+    reset_for_retry: *const fn (slot: *anyopaque, xfm: *Trunk) void = noopSlotTrunk,
+    restore_target: *const fn (slot: *anyopaque, xfm: *Trunk) ?RestoreTarget = noopRestoreTarget,
+    restore_pause: *const fn (slot: *anyopaque, xfm: *Trunk) void = noopSlotTrunk,
+    restore_resume: *const fn (slot: *anyopaque, xfm: *Trunk) void = noopSlotTrunk,
+    restore_end: *const fn (slot: *anyopaque, xfm: *Trunk) void = noopSlotTrunk,
+    publish_disk_stats: *const fn (sch: *anyopaque) void = noopSch,
+    publish_live_kv_residency: *const fn (sch: *anyopaque) void = noopSch,
+    publish_hot_cache_residency: *const fn (sch: *anyopaque) void = noopSch,
+    publish_model_reserved: *const fn (sch: *anyopaque, model: *LoadedModel) void = noopSchModel,
+    /// Returns skipped soft-token rows when every deferred media block lies inside the restored prefix; null if any block remains.
+    skipped_media_all: *const fn (deferred_media: *anyopaque, consumed: usize) ?usize = noopSkippedMedia,
+    free_vision_array: *const fn (ve: mlx.mlx_array) void = noopFreeVision,
+    begin_media_encode: *const fn (media_out: *anyopaque, sch: *anyopaque, model: *LoadedModel, deferred_media: *anyopaque, consumed: usize, cancel: *const std.atomic.Value(bool)) anyerror!void = noopBeginMedia,
+    admit_static_ledger: *const fn (sch: *anyopaque, slot: *anyopaque) anyerror!void = noopAdmitLedger,
+    bind_mrope: *const fn (slot: *anyopaque) anyerror!void = noopBindMrope,
+    release_group: *const fn (xfm: *Trunk, ctx: *model_handle.ForwardCtx) anyerror!void = noopReleaseGroup,
+    native_dflash_armed: *const fn (slot: *anyopaque) bool = noopBoolSlot,
+    add_live_shared: *const fn (allocator: std.mem.Allocator, sch: *anyopaque, model: usize, exclude_slot: *anyopaque, out: *std.ArrayList(u64)) anyerror!void = noopAddLiveShared,
+    add_live: *const fn (allocator: std.mem.Allocator, sch: *anyopaque, model: usize, out: *std.ArrayList(u64)) anyerror!void = noopAddLive,
+    admission_pass_armed: *const fn (cfg: ?*const model_mod.ModelConfig) bool = noopAdmissionArmed,
+    fewer_checkpoints_to_admit: *const fn (cap: u32, ctx: ?*anyopaque, fits: *const fn (?*anyopaque, u32) bool) ?u32 = noopFewerCps,
+    log_checkpoints_kept: *const fn (slot: *anyopaque, kept: u32, cp_max: u32) void = noopLogCps,
+    post_eviction_prefill_chunk: *const fn (admitted: u32, reasked: u32) services_mod.PostEvictionWidth = defaultPostEviction,
+    growth_commit_at: *const fn (cfg: *const model_mod.ModelConfig, prompt_len: usize, max_tokens: u32, kv_bits: u64, admitted_commit: u64, decision: services_mod.PostEvictionWidth, hot_matched: u32, capacity_tokens: u64, hot_checked_out: bool, enable_mtp: bool) u64 = defaultGrowthCommit,
+    adaptive_chunk_width_for: *const fn (admission: services_mod.AdmissionHooks, cfg: ?*const model_mod.ModelConfig) bool = noopAdaptiveWidth,
+    has_active_decoders: *const fn (sch: *anyopaque) bool = noopBoolSch,
+    thought_grid: *const fn (slot: *anyopaque, gen: *const Generator) ?u32 = noopThoughtGrid,
+    arm_arch_thought_point: *const fn (slot: *anyopaque, gen: *Generator, checkpoints_on: bool) void = noopArmThought,
+
+    fn noopSlotTrunk(_: *anyopaque, _: *Trunk) void {}
+    fn noopRestoreTarget(_: *anyopaque, _: *Trunk) ?RestoreTarget {
+        return null;
+    }
+    fn noopSch(_: *anyopaque) void {}
+    fn noopSchModel(_: *anyopaque, _: *LoadedModel) void {}
+    fn noopSkippedMedia(_: *anyopaque, _: usize) ?usize {
+        return null;
+    }
+    fn noopFreeVision(_: mlx.mlx_array) void {}
+    fn noopBeginMedia(_: *anyopaque, _: *anyopaque, _: *LoadedModel, _: *anyopaque, _: usize, _: *const std.atomic.Value(bool)) anyerror!void {}
+    fn noopAdmitLedger(_: *anyopaque, _: *anyopaque) anyerror!void {}
+    fn noopBindMrope(_: *anyopaque) anyerror!void {}
+    fn noopReleaseGroup(_: *Trunk, _: *model_handle.ForwardCtx) anyerror!void {}
+    fn noopBoolSlot(_: *anyopaque) bool {
+        return false;
+    }
+    fn noopAddLiveShared(_: std.mem.Allocator, _: *anyopaque, _: usize, _: *anyopaque, _: *std.ArrayList(u64)) anyerror!void {}
+    fn noopAddLive(_: std.mem.Allocator, _: *anyopaque, _: usize, _: *std.ArrayList(u64)) anyerror!void {}
+    fn noopAdmissionArmed(_: ?*const model_mod.ModelConfig) bool {
+        return false;
+    }
+    fn noopFewerCps(_: u32, _: ?*anyopaque, _: *const fn (?*anyopaque, u32) bool) ?u32 {
+        return null;
+    }
+    fn noopLogCps(_: *anyopaque, _: u32, _: u32) void {}
+    fn defaultPostEviction(_: u32, reasked: u32) services_mod.PostEvictionWidth {
+        return .{ .width = reasked, .widened = false, .moved = false };
+    }
+    fn defaultGrowthCommit(_: *const model_mod.ModelConfig, _: usize, _: u32, _: u64, admitted_commit: u64, _: services_mod.PostEvictionWidth, _: u32, _: u64, _: bool, _: bool) u64 {
+        return admitted_commit;
+    }
+    fn noopAdaptiveWidth(_: services_mod.AdmissionHooks, _: ?*const model_mod.ModelConfig) bool {
+        return false;
+    }
+    fn noopBoolSch(_: *anyopaque) bool {
+        return false;
+    }
+    fn noopThoughtGrid(_: *anyopaque, _: *const Generator) ?u32 {
+        return null;
+    }
+    fn noopArmThought(_: *anyopaque, _: *Generator, _: bool) void {}
+};
+
+/// Concrete scheduler view consumed by `prefill_driver`.
+pub const PrefillHost = struct {
+    raw: *anyopaque,
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    queue_mu: *std.Io.Mutex,
+    metrics_enabled: bool = false,
+    admission: services_mod.AdmissionHooks = .{},
+    inflight_tokens: *std.atomic.Value(u64),
+    inflight_expected: *std.atomic.Value(u64),
+    restore_unit_bytes: u64 = sched_policy.RESTORE_UNIT_BYTES,
+    work_epoch: u64 = 0,
+    cancel_after_chunks_for_test: ?u32 = null,
+    hooks: *const PrefillHooks,
+    /// The packed prefill group this host's prefill jobs may join (`PackedGroup.arrive`), and the scheduler's
+    /// recruit chain that runs the next queued member's unit before the joint forwards. Live only while a group
+    /// is forming on the inference thread; null runs every prefill solo.
+    packed_group: ?*prefill_job.PackedGroup = null,
+    packed_recruit: ?*const fn (ctx: *anyopaque) void = null,
+    packed_recruit_ctx: *anyopaque = undefined,
+};
+
+/// Kill switch for prefill-side interleaving (`SUSHI_PREFILL_INTERLEAVE=0`: a prefill that started
+/// runs to its end before another, at its own width, and streams tick once after each). Default ON.
+var prefill_interleave_cached: std.atomic.Value(u8) = .init(0);
+
+pub fn prefillInterleaveEnabled() bool {
+    const cached = prefill_interleave_cached.load(.acquire);
+    if (cached != 0) return cached == 2;
+    const raw = std.c.getenv("SUSHI_PREFILL_INTERLEAVE");
+    const on = raw == null or !std.mem.eql(u8, std.mem.sliceTo(raw.?, 0), "0");
+    prefill_interleave_cached.store(if (on) 2 else 1, .release);
+    return on;
+}
+
+pub fn swapPrefillInterleaveForTest(next: ?bool) ?bool {
+    const encoded: u8 = if (next) |on| (if (on) 2 else 1) else 0;
+    const prev = prefill_interleave_cached.swap(encoded, .acq_rel);
+    return switch (prev) {
+        0 => null,
+        1 => false,
+        else => true,
+    };
+}
+
+/// Maximum final-span token count (`prompt_ids.len - loop_end`) where a resident model runs
+/// `PrefillJob.finish()` immediately at the end of its final prefix chunk instead of yielding `.more`
+/// for a full `DecodeShare` round-trip. On DeepSeek-V4.1, `snapshotBackoff` leaves only 2–3 narrow
+/// tokens; finishing immediately eliminates `.prefix_done` TTFT stalls and immediately graduates the
+/// slot into the active decode batch, while models with wider final spans (e.g. 30-token backoff) or
+/// SSD-streamed experts keep yielding cleanly.
+pub const TINY_FINISH_SPAN_MAX: usize = 8;
+
+/// Whether `SlotPrefill.chunk` yields `.more` after `PrefillJob.step` reaches `.done` (`.prefix_done`),
+/// letting active decoders tick before `PrefillJob.finish()` runs the final span.
+pub fn shouldYieldBeforeFinish(
+    interleave_enabled: bool,
+    ran_chunk: bool,
+    has_active_decoders: bool,
+    final_span_tokens: usize,
+    experts_resident: bool,
+) bool {
+    if (!sched_policy.yieldBeforePrefillFinish(interleave_enabled, ran_chunk, has_active_decoders)) return false;
+    if (experts_resident and final_span_tokens <= TINY_FINISH_SPAN_MAX) return false;
+    return true;
+}
+
+/// Priority scan state for `InferenceLoop.pickPrefillSlot`: tracks the highest-priority
+/// slot index across `cancelled > restoring > (whole ? started) > finishing (.prefix_done) > starved_started > unstarted`.
+/// `starved_started` only preempts `unstarted` (never started-vs-started `sched_policy.pickPrefill`) so
+/// continuous fresh arrivals cannot indefinitely starve an already-started prefill
+/// (`SchedProgress.starvation_trace`).
+pub const PrefillPriorityScan = struct {
+    cancelled: ?usize = null,
+    restoring: ?usize = null,
+    finishing: ?usize = null,
+    finishing_req_id: u64 = std.math.maxInt(u64),
+    starved_started: ?usize = null,
+    starved_passed: u32 = 0,
+    starved_req_id: u64 = std.math.maxInt(u64),
+    unstarted: ?usize = null,
+    unstarted_req_id: u64 = std.math.maxInt(u64),
+    started: ?usize = null,
+
+    pub fn observe(
+        self: *PrefillPriorityScan,
+        idx: usize,
+        request_id: u64,
+        is_cancelled: bool,
+        has_driver: bool,
+        is_restoring: bool,
+        is_prefix_done: bool,
+    ) void {
+        self.observeWithPassed(idx, request_id, is_cancelled, has_driver, is_restoring, is_prefix_done, 0);
+    }
+
+    pub fn observeWithPassed(
+        self: *PrefillPriorityScan,
+        idx: usize,
+        request_id: u64,
+        is_cancelled: bool,
+        has_driver: bool,
+        is_restoring: bool,
+        is_prefix_done: bool,
+        passed: u32,
+    ) void {
+        if (self.cancelled == null and is_cancelled) self.cancelled = idx;
+        if (has_driver) {
+            if (is_restoring) self.restoring = idx;
+            if (is_prefix_done and (self.finishing == null or request_id < self.finishing_req_id)) {
+                self.finishing = idx;
+                self.finishing_req_id = request_id;
+            }
+            if (self.started == null) self.started = idx;
+            if (passed >= sched_policy.MAX_FRESH_PREFILL_PASSES and
+                (self.starved_started == null or passed > self.starved_passed or
+                    (passed == self.starved_passed and request_id < self.starved_req_id)))
+            {
+                self.starved_started = idx;
+                self.starved_passed = passed;
+                self.starved_req_id = request_id;
+            }
+        } else {
+            if (self.unstarted == null or request_id < self.unstarted_req_id) {
+                self.unstarted = idx;
+                self.unstarted_req_id = request_id;
+            }
+        }
+    }
+
+    pub fn pick(self: PrefillPriorityScan, whole_prefill: bool) ?usize {
+        return self.cancelled orelse
+            self.restoring orelse
+            (if (whole_prefill) self.started else null) orelse
+            self.finishing orelse
+            (if (self.unstarted != null) self.starved_started orelse self.unstarted else null);
+    }
+};
+
+pub fn shouldAbortEarlyOnCancel(phase: Phase, cancelled: bool) bool {
+    return phase != .chunks and cancelled;
+}
+
+/// Transfers ownership out of an optional slot, clearing the source first so errdefers never double-free.
+pub fn takeOwned(comptime T: type, held: *?T) ?T {
+    defer held.* = null;
+    return held.*;
+}
+
+/// What a prefill computed for: its units' time less its restore lookups (`Slot.restore_ns`, reported apart).
+pub fn prefillComputeNs(units_ns: u64, restore_ns: ?u64) u64 {
+    return units_ns -| (restore_ns orelse 0);
+}
+
+/// The SSM checkpoint stride a request's prefill walks at: the load's when a hot cache is attached, else 0.
+pub fn walkCheckpointStride(model: *const LoadedModel) u32 {
+    return if (model.prefix_cache != null) model.ssm_checkpoint_stride else 0;
+}
+
+/// The checkpoints a request may list when no write-through frees them as they land: with an SSD tier
+/// behind the cache it holds at most `SSM_RESIDENT_MAX - 1` states.
+pub fn ssmCheckpointCap(slot: *const PrefillSlot, cp_max: u32, write_through: bool) u32 {
+    if (!ssmCheckpointCapped(slot, write_through)) return cp_max;
+    const cap = trunk.SSM_RESIDENT_MAX - 1;
+    return if (cp_max == 0) cap else @min(cp_max, cap);
+}
+
+pub fn ssmCheckpointCapped(slot: *const PrefillSlot, write_through: bool) bool {
+    if (write_through or !slot.facts.caps_ssm_checkpoints) return false;
+    const hc: *prefix_cache_mod.HotPrefixCache = if (slot.model.prefix_cache) |*p| p else return false;
+    return hc.disk != null;
+}
+
+/// Does this request's prefill move each checkpoint to SSD and free its RAM copy?
+pub fn checkpointsRelease(slot: *const PrefillSlot, new_span: usize) bool {
+    const pv = slot.prefixSlot();
+    return slot.facts.releases_checkpoints and prefix_ops.writeThroughArmed(&pv, new_span);
+}
+
+/// The request shape that takes a thought point: admission bills the state from this answer, arming acts on it.
+pub fn thoughtPointWanted(slot: *const PrefillSlot, checkpoints_on: bool) bool {
+    if (!checkpoints_on or !slot.has_tools or !slot.enable_thinking) return false;
+    if (slot.full_prompt.len < kv_disk_cache.MIN_PERSIST_TOKENS) return false;
+    return switch (slot.facts.thought_point) {
+        .off => false,
+        .always => true,
+        .with_mtp => slot.enable_mtp,
+    };
+}
+
+/// Arms the thought restore point on `gen` right behind the generated `</think>` for recurrent archs.
+pub fn armThoughtPoint(slot: *const PrefillSlot, gen: *Generator, checkpoints_on: bool, hooks: *const PrefillHooks) void {
+    if (!thoughtPointWanted(slot, checkpoints_on)) return;
+    const grid: u32 = hooks.thought_grid(slot.raw, gen) orelse if (gen.specParadigm() == .autoregressive_mtp and slot.ssm_entries != null)
+        1
+    else
+        return;
+    const tok = slot.model.tokenizer orelse return;
+    const open = tok.specialTokenId("<think>") orelse return;
+    const close = tok.specialTokenId("</think>") orelse return;
+    if (std.mem.indexOfScalar(u32, slot.full_prompt[slot.full_prompt.len - 2 ..], open) == null) return;
+    gen.thought_point = .{
+        .closer = close,
+        .grid = grid,
+        .min_tokens = mtp_plan.thought_point_min_tokens,
+        .base = slot.full_prompt.len,
+    };
+}
+
+/// A request whose MTP head drafts for a recurrent trunk ends its reply on a restore point the next turn shares.
+pub fn armDecodeEndPoint(slot: *const PrefillSlot, gen: *Generator, checkpoints_on: bool) void {
+    if (!checkpoints_on or slot.ssm_entries == null) return;
+    if (gen.specParadigm() != .autoregressive_mtp or gen.mtp_cache == null) return;
+    gen.end_point_armed = true;
+}
+
+/// Context for a prefill's adaptive width pricing (`SlotPrefill.width`). Stores the admission hooks
+/// directly so `prefill_driver` never depends on `Scheduler`.
+pub const ChunkWidthCtx = struct {
+    adapt: ?services_mod.AdaptWidthFn = null,
+    widen_ok: ?services_mod.WidenOkFn = null,
+    cfg: ?*const model_mod.ModelConfig = null,
+    kv_bits: u64 = 16,
+    /// This slot's own per-model cache; only `stagedHostBytes` is read on the inference thread.
+    hc: ?*prefix_cache_mod.HotPrefixCache = null,
+    loop_end: ?usize = null,
+    room: trunk.Room = .{},
+};
+
+fn chunkWidthStagedBytes(wc: *ChunkWidthCtx) u64 {
+    const hc = wc.hc orelse return 0;
+    return hc.stagedHostBytes();
+}
+
+pub fn chunkWidenConfirmCb(opaque_ctx: *anyopaque, pos: usize, want: u32) bool {
+    const wc: *ChunkWidthCtx = @ptrCast(@alignCast(opaque_ctx));
+    const cfg = wc.cfg orelse return false;
+    const ok = wc.widen_ok orelse return false;
+    return ok(cfg, wc.kv_bits, pos, want, wc.loop_end, wc.room, chunkWidthStagedBytes(wc));
+}
+
+pub fn chunkWidthCb(
+    opaque_ctx: *anyopaque,
+    pos: usize,
+    cur: u32,
+    cap: u32,
+    st: *mtp_plan.AdaptiveWidthState,
+) u32 {
+    const wc: *ChunkWidthCtx = @ptrCast(@alignCast(opaque_ctx));
+    const cfg = wc.cfg orelse return cur;
+    const pick = wc.adapt orelse return cur;
+    wc.loop_end = st.loop_end;
+    wc.room = st.room;
+    return pick(cfg, wc.kv_bits, pos, cur, cap, st, chunkWidthStagedBytes(wc));
+}
+
+fn discardKvpRestore(slot: *const PrefillSlot, hc: *prefix_cache_mod.HotPrefixCache, checked_out: bool) void {
+    slot.moe_seq_offset.* = 0;
+    hc.setLastRestored(.{});
+    if (checked_out) hc.releaseCheckout(@intFromPtr(slot.raw), "kvp restore fallback");
+    // discardRestore also owns the ring fork and clears the published tier and progress.
+    const pv = slot.prefixSlot();
+    prefix_ops.discardRestore(&pv);
+}
+
+/// Records a prefix restore on `slot` and updates prefill progress before publishing live residency.
+pub fn publishRestoredPrefill(
+    host: *const PrefillHost,
+    slot: *const PrefillSlot,
+    matched: u32,
+    source: cache_stats.Source,
+    watch_prefill: bool,
+) void {
+    if (matched > 0) {
+        const pv = slot.prefixSlot();
+        prefix_ops.noteRestore(&pv, matched, source);
+    }
+    if (watch_prefill) {
+        slot.prefill_progress.processed.store(matched, .release);
+        slot.prefill_progress.cache.store(matched, .release);
+    }
+    if (matched > 0 and host.metrics_enabled) {
+        host.queue_mu.lockUncancelable(host.io);
+        defer host.queue_mu.unlock(host.io);
+        host.hooks.publish_live_kv_residency(host.raw);
+    }
+}
+
+/// Fails a slot whose prefill erred: latches settled error name, closes `SlotPrefill`, releases
+/// native/ledger state once, and transitions `exec_phase` to `.terminated`.
+pub fn failPrefill(slot: *const PrefillSlot, err: anyerror, hooks: *const prefix_ops.PrefixHooks) void {
+    var detail_buf: [512]u8 = undefined;
+    const settled = mlx.settledErrorDetail(err, &detail_buf);
+    const name = @errorName(settled.err);
+    if (settled.detail) |detail| {
+        log.err("[scheduler] prefill failed for slot: {s} ({s}) req={d} arena={s}\n", .{ name, detail, slot.request_id, mlx.engine.sessionModeName() });
+    } else {
+        log.err("[scheduler] prefill failed for slot: {s} req={d}\n", .{ name, slot.request_id });
+    }
+    slot.markError(name);
+    const pv = slot.prefixSlot();
+    slot_exit.finalizeSlotWithoutCommitOnce(&pv, "slot release", hooks);
+    // An execution a failed prefill left open would refuse the next unit: unwind it before it runs.
+    if (mlx.engine.recoverTickState()) |recovered| log.warn("[engine] recovered {s} after failed prefill\n", .{recovered});
+}
+
+/// Chunk width cap while another stream is decoding (0 = keep prefill's own width).
+pub fn interleaveCap(host: *const PrefillHost, slot: *const PrefillSlot) usize {
+    const cfg = slot.model.config orelse return 0;
+    if (cfg.interleave_prefill_chunk == 0 or !prefillInterleaveEnabled()) return 0;
+    return if (host.hooks.has_active_decoders(host.raw)) cfg.interleave_prefill_chunk else 0;
+}
+
+/// Runs `HotPrefixCache.lookupImpl` into `lk`, shielding any entries whose buffers live siblings still share.
+pub fn restoreLookup(
+    host: *const PrefillHost,
+    slot: *const PrefillSlot,
+    hc: *prefix_cache_mod.HotPrefixCache,
+    lk: *Lookup,
+    xfm_ptr: *Trunk,
+    disk_arm: prefix_cache_mod.DiskArm,
+) !prefix_cache_mod.LookupResult {
+    const target = lk.target;
+    const dfl_restore: ?prefix_cache_mod.DflashTarget = if (lk.dfl) |*dc| .{ .cache = &dc.cache, .base_pos = &lk.dfl_base } else null;
+    const mtp_kv: ?*KVCache = if (lk.mtp) |*mc| mc.kv() else null;
+    const mtp_head: ?*Trunk = if (lk.mtp) |*mc| mc.head() else null;
+    var live_shared: std.ArrayList(u64) = .empty;
+    defer live_shared.deinit(host.allocator);
+    {
+        host.queue_mu.lockUncancelable(host.io);
+        defer host.queue_mu.unlock(host.io);
+        try host.hooks.add_live_shared(host.allocator, host.raw, @intFromPtr(slot.model), slot.raw, &live_shared);
+    }
+    return hc.lookupImpl(
+        slot.cache,
+        slot.moe_seq_offset,
+        lk.rec,
+        xfm_ptr.s,
+        slot.full_prompt,
+        slot.has_tools,
+        slot.vision_key,
+        slot.media_start,
+        slot.media_chain,
+        if (target == null or target.?.takes_dflash) dfl_restore else null,
+        if (target == null or target.?.takes_mtp) (if (mtp_kv) |k| .{ .cache = k, .base_pos = &lk.mtp_base, .head = mtp_head } else null) else null,
+        @intFromPtr(slot.raw),
+        slot.skipPrefixCache(),
+        live_shared.items,
+        disk_arm,
+    );
+}
+
+/// A request's prefill state machine across loop units: restore, media encode steps,
+/// admission/plan, and prefix chunks. Lives on `Slot.exec_phase.prefilling.driver` from
+/// its first unit until prefill completion or teardown.
+///
+/// Parameterized on `MediaEncode` so `SlotPrefill` carries zero comptime dependency on
+/// `vision_queue.zig`, `Slot`, or `Scheduler`.
+pub fn SlotPrefillFor(comptime MediaEncode: type) type {
+    return struct {
+        const Self = @This();
+        pub const LookupState = Lookup;
+
+        /// Opaque scheduler pointer forwarded only to `hooks.publish_disk_stats` on pending-restore abort.
+        sch_ctx: *anyopaque,
+        /// Scheduler in-flight prefill gauges updated by `publish` and unwound by `reset`.
+        inflight_tokens: *std.atomic.Value(u64),
+        inflight_expected: *std.atomic.Value(u64),
+        phase: Phase = .restore,
+        /// The units' own compute+restore time; ticks between units are billed to decoding streams.
+        ns: u64 = 0,
+        /// A decode tick ran between two of this prefill's units.
+        interleaved: bool = false,
+        /// The last unit ran prefix lookup alone (a media request's, before its encode).
+        looked_up: bool = false,
+        /// Decode time run between units, for the `[interleave]` debug line.
+        hosted_ns: u64 = 0,
+        /// Last restore descriptor re-applied to `HotPrefixCache` before a later unit reads it.
+        restored: prefix_cache_mod.HotPrefixCache.Restored = .{},
+        /// Active restore targets while SSD restore runs across units.
+        lookup: ?Lookup = null,
+        qsa_gap_retried: bool = false,
+        /// `--metrics` was active when prefill started, plus this prefill's contribution to in-flight gauges.
+        observed: bool = false,
+        gauge_tokens: u64 = 0,
+        gauge_expected: u64 = 0,
+        chunks_seen: u32 = 0,
+
+        use_head_mtp: bool = false,
+        use_drafter_rounds: bool = false,
+        use_dflash: bool = false,
+        hot_matched: u32 = 0,
+        /// Restored rows belong to this slot (checkout or SSD restore) and are credited in admission.
+        hot_checked_out: bool = false,
+        /// Spec caches restored with the prefix until `PrefillJob.init` adopts them.
+        dflash_restored: ?dflash_mod.DflashCtx = null,
+        mtp_restored: ?generate_mod.MtpRestored = null,
+        vision_consumed: usize = 0,
+        vision_skipped: usize = 0,
+        media: ?MediaEncode = null,
+        cp_stride: u32 = 0,
+        write_through_on: bool = false,
+        write_through: prefix_ops.WriteThroughCtx,
+        width: ChunkWidthCtx,
+        job: ?prefill_job.PrefillJob = null,
+
+        pub fn driverOf(slot: *const PrefillSlot) ?*Self {
+            const raw = slot.get_driver(slot.raw) orelse return null;
+            return @ptrCast(@alignCast(raw));
+        }
+
+        pub fn of(host: *const PrefillHost, slot: *const PrefillSlot) !*Self {
+            if (driverOf(slot)) |sp| return sp;
+            const sp = try slot.allocator.create(Self);
+            sp.* = .{
+                .sch_ctx = host.raw,
+                .inflight_tokens = host.inflight_tokens,
+                .inflight_expected = host.inflight_expected,
+                .write_through = .{
+                    .slot = slot.raw,
+                    .view_slot = slot.prefix_view,
+                    .hooks = host.hooks.prefix,
+                },
+                .width = .{
+                    .adapt = host.admission.adapt,
+                    .widen_ok = host.admission.widen_ok,
+                    .cfg = slot.model.config,
+                    .kv_bits = 16,
+                    .hc = null,
+                },
+            };
+            slot.set_driver(slot.raw, sp);
+            return sp;
+        }
+
+        /// Frees resources held by the prefill driver and resets it to `.restore` (caller holds model turn).
+        pub fn reset(sp: *Self, slot: *const PrefillSlot, hooks: *const PrefillHooks) void {
+            if (sp.lookup) |*lk| {
+                if (slot.model.prefix_cache) |*hc| if (hc.pending_restore != null) {
+                    const xfm = arch_handle.trunk(slot.model.handle.?);
+                    const had_deferred = if (hc.disk) |*d| d.budget_deferred else false;
+                    if (lk.target != null) hooks.restore_resume(slot.raw, xfm);
+                    _ = hc.finishRestore(slot.moe_seq_offset, error.Cancelled);
+                    if (had_deferred) hooks.publish_disk_stats(sp.sch_ctx);
+                    if (lk.target != null) hooks.restore_end(slot.raw, xfm);
+                };
+                lk.deinit();
+            }
+            if (sp.job) |*j| j.deinit();
+            if (sp.media) |*m| m.end();
+            if (sp.dflash_restored) |*dc| dc.deinit();
+            if (sp.mtp_restored) |*mr| mr.cache.deinit();
+            slot.cache.ring_marks = &.{};
+            _ = sp.inflight_tokens.fetchSub(sp.gauge_tokens, .monotonic);
+            _ = sp.inflight_expected.fetchSub(sp.gauge_expected, .monotonic);
+            const kept = .{
+                sp.sch_ctx,
+                sp.inflight_tokens,
+                sp.inflight_expected,
+                sp.ns,
+                sp.interleaved,
+                sp.qsa_gap_retried,
+                sp.width,
+                sp.hosted_ns,
+                sp.restored,
+                sp.write_through.view_slot,
+                sp.write_through.hooks,
+            };
+            sp.* = .{
+                .sch_ctx = kept[0],
+                .inflight_tokens = kept[1],
+                .inflight_expected = kept[2],
+                .ns = kept[3],
+                .interleaved = kept[4],
+                .qsa_gap_retried = kept[5],
+                .write_through = .{
+                    .slot = slot.raw,
+                    .view_slot = kept[9],
+                    .hooks = kept[10],
+                },
+                .width = kept[6],
+                .hosted_ns = kept[7],
+                .restored = kept[8],
+            };
+        }
+
+        /// Publishes this prefill's delta to the scheduler's in-flight token gauges.
+        pub fn publish(sp: *Self, slot: *const PrefillSlot) void {
+            if (!sp.observed) return;
+            const tokens: u64 = slot.prefill_computed.*;
+            const expected: u64 = if (sp.job) |*j| j.loop_end else sp.gauge_expected;
+            _ = sp.inflight_tokens.fetchAdd(tokens -% sp.gauge_tokens, .monotonic);
+            _ = sp.inflight_expected.fetchAdd(expected -% sp.gauge_expected, .monotonic);
+            sp.gauge_tokens = tokens;
+            sp.gauge_expected = expected;
+        }
+
+        pub fn pricing(sp: *Self) ?Generator.WidthPricing {
+            return if (sp.width.adapt != null) .{
+                .ctx = &sp.width,
+                .call = chunkWidthCb,
+                .confirm = chunkWidenConfirmCb,
+            } else null;
+        }
+
+        /// Closes and frees `slot`'s active `SlotPrefill` driver, if any. Idempotent.
+        pub fn close(slot: *const PrefillSlot, hooks: *const PrefillHooks) void {
+            const sp = driverOf(slot) orelse return;
+            {
+                const turn = arch_handle.turnFor(slot.model.handle, slot.model.config);
+                defer turn.end();
+                sp.reset(slot, hooks);
+            }
+            slot.allocator.destroy(sp);
+            slot.set_driver(slot.raw, null);
+        }
+
+        /// Units a prefill has left for `sched_policy.pickPrefill`.
+        pub fn unitsLeft(slot: *const PrefillSlot) u32 {
+            return unitsLeftParts(driverOf(slot), slot.model.config, slot.full_prompt.len, slot.deferred_media != null);
+        }
+
+        pub fn unitsLeftParts(sp_opt: ?*const Self, cfg: ?*const model_mod.ModelConfig, prompt_len: usize, has_deferred_media: bool) u32 {
+            const sp = sp_opt orelse return 1;
+            if (sp.phase == .restore) return 1;
+            const beside: usize = if (cfg) |c| c.interleave_prefill_chunk else 0;
+            if (sp.job) |*j| return j.stepsLeft(beside);
+            const pinned: usize = if (cfg) |c| c.pinned_prefill_chunk else 0;
+            const own = if (pinned != 0) pinned else sched_policy.UNPINNED_PICK_WIDTH;
+            const width = if (beside != 0) @min(own, beside) else own;
+            const chunks = std.math.divCeil(usize, prompt_len -| sp.hot_matched, width) catch 1;
+            const before: usize = if (sp.phase == .encode) (if (sp.media) |*m| m.stepsLeft() else @intFromBool(has_deferred_media)) else 0;
+            return @intCast(@min(@max(chunks, 1) + before, std.math.maxInt(u32)));
+        }
+
+        /// Drops a restored prefix entry that tripped `QsaHistoryGap` and resets the slot for a cold prefill retry.
+        pub fn retryQsaHistoryGap(sp: *Self, slot: *const PrefillSlot, hooks: *const PrefillHooks) void {
+            const turn = arch_handle.turnFor(slot.model.handle, slot.model.config);
+            defer turn.end();
+            if (slot.model.prefix_cache) |*hc| {
+                hc.releaseCheckout(@intFromPtr(slot.raw), "QSA history gap");
+                hc.setLastRestored(sp.restored);
+                _ = prefix_cache_mod.HotPrefixCache.dropQsaGapEntry(hc);
+            }
+            sp.restored = .{};
+            hooks.prefix.sync_parked(slot.model);
+            if (slot.ssm_entries) |ents| prefix_cache_mod.HotPrefixCache.resetSsmEntries(ents);
+            if (slot.decode_state.*) |*g| {
+                g.deinit(slot.allocator);
+                slot.decode_state.* = null;
+            }
+            if (slot.model.handle) |h| {
+                const xf = arch_handle.trunk(h);
+                slot.cache.truncate(0, xf.s) catch |e| log.warn("[hot-cache] dropping the restored rows failed: {s}\n", .{mlx.settledErrorName(e)});
+                hooks.prefix.reset_tables(xf);
+                hooks.reset_for_retry(slot.raw, xf);
+            }
+            slot.moe_seq_offset.* = 0;
+            const pv = slot.prefixSlot();
+            prefix_ops.discardRestore(&pv);
+            slot.prefill_computed.* = 0;
+            slot.setSkipPrefixCache(true);
+            log.warn("[hot-cache] restored entry failed the QSA history check — dropped, cold prefill\n", .{});
+            sp.qsa_gap_retried = true;
+        }
+
+        /// Drives one unit of `slot`'s prefill state machine (`restore -> encode -> plan -> chunks`).
+        pub fn phases(sp: *Self, host: *const PrefillHost, slot: *const PrefillSlot) !PrefillStep {
+            const policy = @import("../billing/policy.zig");
+            const previous_ablation = policy.priceAblation(slot.ablated);
+            defer policy.setPricingAblation(previous_ablation);
+            sp.looked_up = false;
+            // In `.chunks`, `PrefillJob.step` checks cancel itself so it can salvage forwarded progress and SSM checkpoints.
+            // In every earlier phase no chunks have run yet: abort before evicting cache, donating checkouts, or encoding media.
+            if (shouldAbortEarlyOnCancel(sp.phase, slot.cancelled.load(.acquire))) return error.Cancelled;
+            if (sp.phase == .restore) {
+                if (comptime builtin.is_test) if (record_restore_only_for_test) {
+                    mlx.engine.fault.sites.paused = false;
+                };
+                defer if (comptime builtin.is_test) if (record_restore_only_for_test) {
+                    mlx.engine.fault.sites.paused = true;
+                };
+                if (try sp.restore(host, slot) == .more) return .more;
+                const has_media = if (slot.deferred_media) |d| blk: {
+                    if (host.hooks.skipped_media_all(d, sp.vision_consumed)) |skipped_rows| {
+                        if (slot.vision_embeddings.*) |old| {
+                            host.hooks.free_vision_array(old);
+                            slot.vision_embeddings.* = null;
+                        }
+                        sp.vision_skipped = skipped_rows;
+                        slot.ctx.vision_embeddings = null;
+                        break :blk false;
+                    }
+                    break :blk true;
+                } else false;
+                sp.phase = if (has_media) .encode else .plan;
+                // Restore + admit + first chunk run in one unit so another request cannot interleave between
+                // restored state and first rows; media encode steps remain separate units.
+                sp.looked_up = has_media;
+                if (sp.looked_up) return .more;
+            }
+            if (sp.phase == .encode) {
+                if (slot.deferred_media) |d| return sp.encode(host, slot, d);
+                sp.phase = .plan;
+            }
+            if (sp.phase == .plan) {
+                try sp.plan(host, slot);
+                sp.phase = .chunks;
+            }
+            return sp.chunk(host, slot);
+        }
+
+        /// One step of deferred media encoding; yields back to the loop after each block so cancel stops promptly.
+        pub fn encode(sp: *Self, host: *const PrefillHost, slot: *const PrefillSlot, d: *anyopaque) !PrefillStep {
+            if (sp.media == null) {
+                if (slot.vision_embeddings.*) |old| {
+                    host.hooks.free_vision_array(old);
+                    slot.vision_embeddings.* = null;
+                }
+                sp.media = @as(MediaEncode, undefined);
+                host.hooks.begin_media_encode(&sp.media.?, host.raw, slot.model, d, sp.vision_consumed, slot.cancelled) catch |e| {
+                    sp.media = null;
+                    return e;
+                };
+            }
+            if (sp.media.?.step() == .more) return .more;
+            const encoded = sp.media.?.finish(slot.media_refusal) catch |err| {
+                if (err == error.MediaRefused) log.warn("[scheduler] media refused: {s}\n", .{if (slot.media_refusal.*) |*r| r.text() else "no text"});
+                return err;
+            };
+            sp.media.?.end();
+            sp.media = null;
+            slot.vision_embeddings.* = encoded.embeddings;
+            sp.vision_skipped = encoded.skipped_rows;
+            slot.ctx.vision_embeddings = slot.vision_embeddings.*;
+            sp.phase = .plan;
+            return .more;
+        }
+
+        /// Before lookup: advertises live residency, admits on the static ledger, binds `ForwardCtx`, and wires spec modes.
+        pub fn admit(sp: *Self, host: *const PrefillHost, slot: *const PrefillSlot) !void {
+            const observe = host.metrics_enabled;
+            if (observe) {
+                sp.observed = true;
+                host.queue_mu.lockUncancelable(host.io);
+                defer host.queue_mu.unlock(host.io);
+                host.hooks.publish_live_kv_residency(host.raw);
+            }
+            try host.hooks.admit_static_ledger(host.raw, slot.raw);
+            try host.hooks.bind_mrope(slot.raw);
+            const watch_prefill = slot.return_progress or observe;
+            if (watch_prefill) {
+                slot.prefill_progress.total.store(slot.full_prompt.len, .release);
+                slot.prefill_progress.cache.store(0, .monotonic);
+                slot.prefill_progress.processed.store(0, .monotonic);
+                slot.prefill_progress.elapsed_ms.store(0, .monotonic);
+            }
+
+            slot.ctx.cache = slot.cache;
+            slot.ctx.moe_seq_offset = slot.moe_seq_offset;
+            slot.ctx.ssm_entries = slot.ssm_entries;
+            slot.ctx.vision_embeddings = slot.vision_embeddings.*;
+            slot.ctx.capture_hidden = null;
+            slot.ctx.enable_thinking = slot.enable_thinking;
+            if (slot.model.handle) |h| try host.hooks.release_group(arch_handle.trunk(h), slot.ctx);
+
+            const owns_module_state = slot.model.handle != null and
+                arch_handle.trunk(slot.model.handle.?).moduleSpecWiring();
+            const module_spec_rollback = slot.model.handle != null and
+                arch_handle.trunk(slot.model.handle.?).moduleStateSpecRollback();
+            const wiring = sched_policy.specInitWiring(
+                owns_module_state,
+                module_spec_rollback,
+                slot.enable_mtp,
+                slot.mtp != null,
+                slot.enable_drafter,
+                slot.dflash != null,
+            );
+            const use_mtp = wiring.use_mtp;
+            const use_drafter_rounds = use_mtp and if (slot.mtp) |h| h.usesDrafterRounds() else false;
+            const use_head_mtp = use_mtp and !use_drafter_rounds;
+            const use_dflash = wiring.use_dflash or host.hooks.native_dflash_armed(slot.raw);
+            log.debug("[spec-wiring] mtp={} dflash={} (slot: drafter_flag={} dflash_handle={})\n", .{
+                use_mtp,             use_dflash,
+                slot.enable_drafter, slot.dflash != null,
+            });
+            sp.use_head_mtp = use_head_mtp;
+            sp.use_drafter_rounds = use_drafter_rounds;
+            sp.use_dflash = use_dflash;
+        }
+
+        /// First prefill phase: admits request, wires spec modes, and runs prefix-cache lookup / stepped SSD restore.
+        pub fn restore(sp: *Self, host: *const PrefillHost, slot: *const PrefillSlot) !PrefillStep {
+            const xfm_ptr: *Trunk = arch_handle.trunk(slot.model.handle.?);
+            const stepping = sp.lookup != null;
+            if (!stepping) try sp.admit(host, slot);
+            const hc = if (slot.model.prefix_cache) |*c| c else {
+                sp.hot_matched = 0;
+                sp.hot_checked_out = false;
+                sp.vision_consumed = 0;
+                return .done;
+            };
+            defer sp.restored = hc.lastRestored();
+            // The stepped reader drops its protection before the sidecar hook can take a request pin.
+            var flush_budget = false;
+            defer if (flush_budget) {
+                hc.flushDeferredBudget();
+                host.hooks.publish_disk_stats(host.raw);
+            };
+            const sw = io_util.Stopwatch.init(host.io);
+            var lookup_res: anyerror!prefix_cache_mod.LookupResult = undefined;
+            if (!stepping) {
+                const target = host.hooks.restore_target(slot.raw, xfm_ptr);
+                sp.lookup = .{ .target = target, .rec = if (target) |t| t.rec else if (slot.ssm_entries) |e| .{ .ssm = e } else .none };
+                const lk = &sp.lookup.?;
+                if (sp.use_dflash and slot.dflash != null) lk.dfl = dflash_mod.DflashCtx.init(slot.allocator, slot.dflash.?, 0) catch null;
+                if (sp.use_head_mtp and slot.mtp != null) lk.mtp = slot.mtp.?.makeCache(slot.allocator) catch null;
+                lookup_res = restoreLookup(host, slot, hc, lk, xfm_ptr, .stepped);
+                const pending = if (lookup_res) |r| r.pending else |_| false;
+                if (pending) {
+                    if (target != null) host.hooks.restore_pause(slot.raw, xfm_ptr);
+                    lk.ns += sw.read();
+                    return .more;
+                }
+            } else {
+                const lk = &sp.lookup.?;
+                const failed: ?anyerror = if (hc.stepRestore(host.restore_unit_bytes)) |more| blk: {
+                    if (more) {
+                        lk.ns += sw.read();
+                        return .more;
+                    }
+                    break :blk null;
+                } else |err| err;
+                if (lk.target != null) host.hooks.restore_resume(slot.raw, xfm_ptr);
+                const finished = hc.finishRestoreHoldingBudget(slot.moe_seq_offset, failed);
+                flush_budget = if (hc.disk) |*d| d.budget_deferred else false;
+                lookup_res = finished orelse restoreLookup(host, slot, hc, lk, xfm_ptr, .off);
+            }
+            const lk = &sp.lookup.?;
+            defer {
+                lk.deinit();
+                sp.lookup = null;
+            }
+            lk.ns += sw.read();
+            const lookup_ns = lk.ns;
+            slot.restore_ns.* = (slot.restore_ns.* orelse 0) + lookup_ns;
+            const target = lk.target;
+            if (target != null) host.hooks.restore_end(slot.raw, xfm_ptr);
+            const watch_prefill = slot.return_progress or sp.observed;
+            var hot_matched: u32 = 0;
+            var hot_checked_out: bool = false;
+            var dflash_restored: ?dflash_mod.DflashCtx = null;
+            errdefer if (dflash_restored) |*dc| dc.deinit();
+            var mtp_restored: ?generate_mod.MtpRestored = null;
+            errdefer if (mtp_restored) |*mr| mr.cache.deinit();
+            var lookup = lookup_res catch |err| blk: {
+                if (err == error.QsaHistoryGap) return err;
+                log.warn("[hot-cache] lookup failed: {s} — proceeding with cold prefill\n", .{mlx.settledErrorName(err)});
+                break :blk prefix_cache_mod.LookupResult{ .matched = 0, .full_match = false };
+            };
+            if (target != null and slot.cache.step == 0) {
+                if (lookup.checked_out) hc.releaseCheckout(@intFromPtr(slot.raw), "restoreEnd cold fallback");
+                hc.setLastRestored(.{});
+                lookup = .{ .matched = 0, .full_match = false };
+            }
+            var restore_line_buf: [192]u8 = undefined;
+            if (prefix_cache_mod.restoreLogLine(
+                &restore_line_buf,
+                if (target) |t| t.log_tag else "[prefix]",
+                lookup.matched,
+                slot.full_prompt.len,
+                if (lookup.matched == 0) "nothing" else if (hc.last_restored_live) "the live state" else if (hc.last_restored_held) "a held restore point (RAM)" else if (hc.last_restored_disk_id != null) "SSD" else "RAM",
+                lookup_ns / std.time.ns_per_ms,
+            )) |line| log.info("{s} req={d}\n", .{ line, slot.request_id }) else |_| {}
+            if (lookup.matched > 0 and lookup.matched <= slot.full_prompt.len) {
+                hot_matched = @intCast(lookup.matched);
+                hot_checked_out = lookup.ownsRestoredRows();
+                slot.restored_entry.* = lookup.entry_id;
+                slot.restored_whole.* = lookup.entry_id != 0 and (lookup.checked_out or lookup.whole_entry);
+                slot.restored_disk.* = lookup.disk_restore;
+            }
+            publishRestoredPrefill(host, slot, hot_matched, if (hot_matched > 0) hc.lastRestoredTier() else .hot, watch_prefill);
+            if (hot_matched >= prefix_cache_mod.RING_RESTORE_MIN_TOKENS and !lookup.full_match and slot.ring_cps.fork == null) {
+                slot.ring_cps.fork = slot.cache.ringCheckpoint(hot_matched, xfm_ptr.s) catch |err| blk: {
+                    log.warn("[hot-cache] ring checkpoint at the restore failed: {s}\n", .{mlx.settledErrorName(err)});
+                    break :blk null;
+                };
+            }
+            if (lk.dfl) |*dc| {
+                if (lookup.dflash_base != null and lk.dfl_base + dc.cache.step == hot_matched) {
+                    dc.base_pos = lk.dfl_base;
+                    dflash_restored = dc.*;
+                } else {
+                    dc.deinit();
+                }
+                lk.dfl = null;
+            }
+            if (lk.mtp) |*mc| {
+                if (lookup.mtp_base != null and lk.mtp_base + mc.step() == hot_matched) {
+                    mtp_restored = .{ .cache = mc.*, .base = lk.mtp_base };
+                } else {
+                    mc.deinit();
+                }
+                lk.mtp = null;
+            }
+            if (hot_matched > 0) if (lookup.disk_restore) |dr| if (hc.disk) |*d| if (d.kvp_required) {
+                const mtp_kv_ptr: ?*trunk.KVCache = if (mtp_restored) |*mr| mr.cache.kv() else null;
+                const mtp_pos: usize = if (mtp_restored) |*mr| mr.cache.step() else 0;
+                const ok = host.hooks.prefix.restore_kv_offload_sidecar(
+                    slot.model.handle.?,
+                    slot.cache,
+                    slot.ssm_entries,
+                    mtp_kv_ptr,
+                    d,
+                    dr.id,
+                    hot_matched,
+                    mtp_pos,
+                    xfm_ptr.s,
+                ) catch |err| blk: {
+                    log.warn("[hot-cache] kv-offload .kvp restore e{d} failed: {s} — falling back to cold prefill\n", .{ dr.id, mlx.settledErrorName(err) });
+                    break :blk false;
+                };
+                if (!ok) {
+                    slot.cache.truncate(0, xfm_ptr.s) catch {};
+                    if (slot.ssm_entries) |ents| prefix_cache_mod.HotPrefixCache.resetSsmEntries(ents);
+                    if (dflash_restored) |*dc| {
+                        dc.deinit();
+                        dflash_restored = null;
+                    }
+                    if (mtp_restored) |*mr| {
+                        mr.cache.deinit();
+                        mtp_restored = null;
+                    }
+                    hot_matched = 0;
+                    hot_checked_out = false;
+                    discardKvpRestore(slot, hc, lookup.checked_out);
+                    publishRestoredPrefill(host, slot, 0, .hot, watch_prefill);
+                }
+            };
+            // Return any rejected spec-snap or lookup scratch buffers to Metal before `plan()` reserves.
+            if (mlx.engine.isStream(xfm_ptr.s)) mlx.engine.trim();
+            if (restore_tape_emit.tapeOn()) restore_tape_emit.tapeLookup(.{
+                .hc = hc,
+                .request = slot.request_id,
+                .prompt = slot.full_prompt,
+                .matched = hot_matched,
+                .cache = slot.cache,
+                .rec = lk.rec,
+                .dflash = if (dflash_restored) |*d| d else null,
+                .dflash_base = lookup.dflash_base,
+                .mtp = if (mtp_restored) |*m| &m.cache else null,
+                .mtp_base = lookup.mtp_base,
+                .entry_id = lookup.entry_id,
+                .s = xfm_ptr.s,
+            });
+            sp.hot_matched = hot_matched;
+            sp.hot_checked_out = hot_checked_out;
+            sp.dflash_restored = takeOwned(dflash_mod.DflashCtx, &dflash_restored);
+            sp.mtp_restored = takeOwned(generate_mod.MtpRestored, &mtp_restored);
+            sp.vision_consumed = if (hot_matched > 0)
+                prefill_plan.countSpliceRows(@ptrCast(slot.full_prompt[0..hot_matched]), xfm_ptr.config.image_token_id, xfm_ptr.config.video_token_id)
+            else
+                0;
+            return .done;
+        }
+
+        /// Before the first chunk: runs the eviction-to-admit pass, picks chunk width and checkpoints,
+        /// donates any checkout, and initializes `prefill_job.PrefillJob`.
+        pub fn plan(sp: *Self, host: *const PrefillHost, slot: *const PrefillSlot) !void {
+            const observe = sp.observed;
+            const watch_prefill = slot.return_progress or observe;
+            const xfm_ptr: *Trunk = arch_handle.trunk(slot.model.handle.?);
+            const hot_matched = sp.hot_matched;
+            var hot_checked_out = sp.hot_checked_out;
+            const prefill_tokens: []const u32 = slot.full_prompt[hot_matched..];
+            if (slot.model.prefix_cache) |*hc| hc.setLastRestored(sp.restored);
+            var cp_stride: u32 = walkCheckpointStride(slot.model);
+            var cp_max: u32 = slot.model.ssm_checkpoint_max;
+
+            var admitted_prefill_chunk: u32 = 0;
+            var evicted_live_bytes: u64 = 0;
+            if (host.hooks.admission_pass_armed(slot.model.config)) if (host.admission.fits) |fits_fn| {
+                if (slot.model.config) |cfg| {
+                    const Probe = struct {
+                        cfg: *const model_mod.ModelConfig,
+                        seq: usize,
+                        max_tokens: u32,
+                        kv_cfg: trunk.KVQuantConfig,
+                        unchunked: bool,
+                        warm_matched: u64,
+                        warm_capacity: u64,
+                        warm_will_donate: bool,
+                        enable_mtp: bool,
+                        checkpoints: services_mod.CheckpointPlan,
+                        fits: services_mod.AdmissionFitsFn,
+                        fn call(ctx: ?*anyopaque) bool {
+                            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+                            return self.fits(self.cfg, self.seq, self.max_tokens, self.kv_cfg, self.unchunked, self.warm_matched, self.warm_capacity, self.warm_will_donate, self.enable_mtp, self.checkpoints);
+                        }
+                        fn keeping(ctx: ?*anyopaque, n: u32) bool {
+                            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+                            self.checkpoints.keep = n;
+                            return call(ctx);
+                        }
+                    };
+                    var probe = Probe{
+                        .cfg = cfg,
+                        .seq = slot.full_prompt.len,
+                        .max_tokens = slot.max_tokens,
+                        .kv_cfg = slot.cache.config,
+                        .unchunked = prefill_plan.visionPrefillUnchunked(slot.vision_embeddings.* != null),
+                        .warm_matched = hot_matched,
+                        .warm_capacity = slot.cache.residentCapacityTokens(),
+                        .warm_will_donate = hot_checked_out,
+                        .enable_mtp = slot.enable_mtp,
+                        .checkpoints = .{
+                            .keep = if (slot.facts.bills_checkpoints and cp_stride > 0) cp_max else 0,
+                            .released = checkpointsRelease(slot, slot.full_prompt.len - hot_matched),
+                            .thought = thoughtPointWanted(slot, cp_stride > 0),
+                        },
+                        .fits = fits_fn,
+                    };
+                    var fits = Probe.call(&probe);
+                    var live_shared: std.ArrayList(u64) = .empty;
+                    defer live_shared.deinit(host.allocator);
+                    if (!fits and !hot_checked_out and hot_matched > 0) {
+                        host.queue_mu.lockUncancelable(host.io);
+                        defer host.queue_mu.unlock(host.io);
+                        try host.hooks.add_live_shared(host.allocator, host.raw, @intFromPtr(slot.model), slot.raw, &live_shared);
+                    }
+                    if (!fits and !hot_checked_out and hot_matched > 0) if (slot.model.prefix_cache) |*hc| {
+                        if (hc.checkoutRestored(@intFromPtr(slot.raw), false, live_shared.items)) {
+                            hot_checked_out = true;
+                            probe.warm_will_donate = true;
+                            fits = Probe.call(&probe);
+                        }
+                    };
+                    if (!fits) {
+                        if (host.admission.request_chunk) |pick_pre| {
+                            admitted_prefill_chunk = pick_pre(cfg, slot.full_prompt.len, slot.max_tokens, slot.cache.config, probe.unchunked, probe.warm_matched, probe.warm_capacity, probe.warm_will_donate, probe.enable_mtp);
+                        }
+                        var protect: std.ArrayList(u64) = .empty;
+                        defer protect.deinit(host.allocator);
+                        if (sp.restored.entry_id != 0) try protect.append(host.allocator, sp.restored.entry_id);
+                        {
+                            host.queue_mu.lockUncancelable(host.io);
+                            defer host.queue_mu.unlock(host.io);
+                            try host.hooks.add_live(host.allocator, host.raw, @intFromPtr(slot.model), &protect);
+                            try host.hooks.add_live_shared(host.allocator, host.raw, @intFromPtr(slot.model), slot.raw, &protect);
+                        }
+                        var report = if (slot.model.prefix_cache) |*hc|
+                            hc.evictLruToAdmitProtecting(slot.full_prompt.len, &probe, Probe.call, protect.items)
+                        else
+                            prefix_cache_mod.EvictionReport{ .admitted = false };
+                        if (!report.admitted and !hot_checked_out and hot_matched > 0) if (slot.model.prefix_cache) |*hc| {
+                            if (hc.checkoutRestored(@intFromPtr(slot.raw), true, live_shared.items)) {
+                                hot_checked_out = true;
+                                probe.warm_will_donate = true;
+                                report.admitted = Probe.call(&probe);
+                            }
+                        };
+                        host.hooks.publish_hot_cache_residency(host.raw);
+                        host.hooks.publish_model_reserved(host.raw, slot.model);
+                        evicted_live_bytes = report.bytes;
+                        const kept: ?u32 = if (!report.admitted and slot.facts.bills_checkpoints and cp_stride > 0)
+                            host.hooks.fewer_checkpoints_to_admit(cp_max, &probe, Probe.keeping)
+                        else
+                            null;
+                        if (kept) |n| {
+                            host.hooks.log_checkpoints_kept(slot.raw, n, cp_max);
+                            cp_max = n;
+                            if (n == 0) cp_stride = 0;
+                        }
+                        if (!report.admitted and kept == null) {
+                            log.warn("[scheduler] prefill refused: {d} tokens do not fit after evicting every hot-cache entry but the one it restores from\n", .{slot.full_prompt.len});
+                            if (host.admission.refused_log) |report_fn| {
+                                slot.memory_context_refusal.* = report_fn(cfg, slot.model, slot.full_prompt.len, slot.max_tokens, slot.cache.config, probe.unchunked, probe.warm_matched, probe.warm_capacity, probe.warm_will_donate, probe.enable_mtp, probe.checkpoints);
+                            }
+                            return error.PrefillDoesNotFit;
+                        }
+                    }
+                }
+            };
+
+            const req_prefill_chunk: u32 = if (slot.model.config) |cfg| blk: {
+                const pin = cfg.pinned_prefill_chunk;
+                const pick = host.admission.request_chunk orelse break :blk pin;
+                const reasked = pick(
+                    cfg,
+                    slot.full_prompt.len,
+                    slot.max_tokens,
+                    slot.cache.config,
+                    prefill_plan.visionPrefillUnchunked(slot.vision_embeddings.* != null),
+                    hot_matched,
+                    slot.cache.residentCapacityTokens(),
+                    hot_checked_out,
+                    slot.enable_mtp,
+                );
+                const decision = host.hooks.post_eviction_prefill_chunk(admitted_prefill_chunk, reasked);
+                const kv_bits: u64 = if (slot.cache.config.scheme == .off) 16 else slot.cache.config.bits;
+                slot.admission.growth_commit = host.hooks.growth_commit_at(
+                    cfg,
+                    slot.full_prompt.len,
+                    slot.max_tokens,
+                    kv_bits,
+                    slot.admission.growth_commit,
+                    decision,
+                    hot_matched,
+                    slot.cache.residentCapacityTokens(),
+                    hot_checked_out,
+                    slot.enable_mtp,
+                );
+                if (decision.widened) {
+                    log.info("[prefill] re-ask: width {d} -> {d} after the eviction pass returned {d} MB\n", .{ admitted_prefill_chunk, decision.width, evicted_live_bytes >> 20 });
+                } else if (decision.moved) {
+                    log.warn("[prefill] re-ask: width {d} is NARROWER than the admitted {d} after the eviction pass returned {d} MB — memory moved between the two reads; the re-ask is the live reading, so it runs\n", .{ decision.width, admitted_prefill_chunk, evicted_live_bytes >> 20 });
+                }
+                break :blk decision.width;
+            } else 0;
+
+            if (slot.model.prefix_cache) |*hc| {
+                if (!hc.ram_enabled and hc.disk != null and slot.full_prompt.len +| slot.max_tokens < kv_disk_cache.MIN_PERSIST_TOKENS) {
+                    cp_stride = 0;
+                }
+            }
+            const pv = slot.prefixSlot();
+            const write_through_on = prefix_ops.writeThroughArmed(&pv, prefill_tokens.len);
+            cp_max = ssmCheckpointCap(slot, cp_max, write_through_on);
+            sp.width = .{
+                .adapt = host.admission.adapt,
+                .widen_ok = host.admission.widen_ok,
+                .cfg = slot.model.config,
+                .kv_bits = if (slot.cache.config.scheme == .off) 16 else slot.cache.config.bits,
+                .hc = if (slot.model.prefix_cache) |*p| p else null,
+            };
+
+            if (slot.model.prefix_cache != null and slot.cache.swa_ring_window > 0) {
+                var at: [prefix_cache_mod.RING_MARKS_MAX]usize = undefined;
+                const positions = if (slot.model.tokenizer.?.specialTokenId(prefix_cache_mod.RING_MARK_TOKEN)) |im_start|
+                    prefix_cache_mod.ringMarkPositions(slot.full_prompt, hot_matched, im_start, &at)
+                else
+                    at[0..0];
+                slot.ring_cps.armMarks(slot.cache, positions);
+            }
+            slot.cache.ring_marks = slot.ring_cps.markSlice();
+
+            // Transfer ownership of restored spec caches before `PrefillJob.init` so errdefers never double-free.
+            const dflash_pass = takeOwned(dflash_mod.DflashCtx, &sp.dflash_restored);
+            const mtp_pass = takeOwned(generate_mod.MtpRestored, &sp.mtp_restored);
+            if (slot.model.prefix_cache) |*hc| hc.donateCheckout(@intFromPtr(slot.raw));
+            if (hot_checked_out) slot.cache.adoptRestored();
+            const pricing_opt = sp.pricing();
+            sp.cp_stride = cp_stride;
+            sp.write_through_on = write_through_on;
+            sp.job = try prefill_job.PrefillJob.init(
+                host.io,
+                slot.allocator,
+                xfm_ptr,
+                slot.model.tokenizer.?,
+                prefill_tokens,
+                slot.max_tokens,
+                slot.sampling,
+                slot.eos_token_ids,
+                .{
+                    .drafter_block_size = slot.spec_cfg.drafter_block_size,
+                    .dflash_enabled = sp.use_dflash,
+                    .dflash = if (sp.use_dflash) slot.dflash else null,
+                    .dflash_block_size = slot.spec_cfg.drafter_block_size,
+                    .mtp_enabled = sp.use_head_mtp,
+                    .mtp = if (sp.use_head_mtp) slot.mtp else null,
+                    .model_has_mtp = slot.mtp != null,
+                    .mtp_depth = slot.spec_cfg.mtp_depth,
+                    .lookup_prompt = slot.full_prompt,
+                    .ctx = slot.ctx.*,
+                    .skip_lazy_preforward = !sp.use_head_mtp and !sp.use_dflash,
+                    .drafter_enabled = sp.use_drafter_rounds,
+                    .ssm_checkpoint_stride = cp_stride,
+                    .ssm_checkpoint_max = cp_max,
+                    .ssm_checkpoint_pos_offset = hot_matched,
+                    .vision_rows_before = if (slot.vision_embeddings.* != null) sp.vision_consumed - sp.vision_skipped else 0,
+                    .pinned_prefill_chunk = req_prefill_chunk,
+                    .dflash_ctx_restored = dflash_pass,
+                    .mtp_cache_restored = mtp_pass,
+                    .cancel_flag = slot.cancelled,
+                    .cancelled_checkpoint_sink = slot.cancelledPrefillSink(),
+                    .prefill_computed = slot.prefill_computed,
+                    .prefill_progress_abs = if (watch_prefill) &slot.prefill_progress.processed else null,
+                    .prefill_progress_ms = if (watch_prefill) &slot.prefill_progress.elapsed_ms else null,
+                    .prefill_wake = if (slot.return_progress) .{ .ctx = slot.raw, .call = slot.note_prefill_progress } else null,
+                    .write_through_hook = if (write_through_on)
+                        .{ .ctx = &sp.write_through, .call = prefix_ops.prefillWriteThroughCb }
+                    else
+                        null,
+                    .width_priced = pricing_opt != null,
+                    .adaptive_chunk_width = host.hooks.adaptive_chunk_width_for(host.admission, sp.width.cfg),
+                    .top_logprobs = slot.top_logprobs,
+                    .packed_group = host.packed_group,
+                    .packed_recruit = host.packed_recruit,
+                    .packed_recruit_ctx = host.packed_recruit_ctx,
+                },
+            );
+        }
+
+        /// One chunk of the prefix; the last finishes the job and installs `slot.decode_state`.
+        pub fn chunk(sp: *Self, host: *const PrefillHost, slot: *const PrefillSlot) !PrefillStep {
+            const job = &sp.job.?;
+            const pricing_opt = sp.pricing();
+            if (pricing_opt) |p| {
+                try job.repriceWidth(p);
+                job.confirmWiden(p);
+            }
+            const pos_before = job.pos;
+            const stepped = try job.step(interleaveCap(host, slot));
+            const ran_chunk = job.pos > pos_before;
+            const final_span_tokens = job.prompt_ids.len -| job.loop_end;
+            const experts_resident = if (slot.model.config) |cfg| (!cfg.expert_streaming or cfg.expert_resident) else true;
+            if (stepped == .more or shouldYieldBeforeFinish(
+                prefillInterleaveEnabled(),
+                ran_chunk,
+                host.hooks.has_active_decoders(host.raw),
+                final_span_tokens,
+                experts_resident,
+            )) {
+                sp.chunks_seen += 1;
+                host.queue_mu.lockUncancelable(host.io);
+                defer host.queue_mu.unlock(host.io);
+                if (comptime builtin.is_test) if (host.cancel_after_chunks_for_test) |n| {
+                    if (sp.chunks_seen == n) slot.cancelled.store(true, .release);
+                };
+                host.hooks.publish_live_kv_residency(host.raw);
+                return .more;
+            }
+            var gen = try job.finish();
+            job.deinit();
+            sp.job = null;
+            const xfm_ptr: *Trunk = arch_handle.trunk(slot.model.handle.?);
+            const hot_matched = sp.hot_matched;
+            const cp_stride = sp.cp_stride;
+            slot.cache.ring_marks = &.{};
+            slot.ring_cps.keepCompleteMarks(slot.cache);
+            gen.timeout_ns = slot.spec_cfg.timeout_ns;
+            gen.work_epoch = host.work_epoch;
+
+            slot.decode_state.* = gen;
+            const installed = &slot.decode_state.*.?;
+            host.hooks.arm_arch_thought_point(slot.raw, installed, sp.write_through_on and cp_stride > 0);
+            armThoughtPoint(slot, installed, cp_stride > 0, host.hooks);
+            armDecodeEndPoint(slot, installed, cp_stride > 0);
+            // Stream MTP handover t1 directly without transitioning `exec_phase` while `sp` is still live.
+            if (token_sink.handoverToken(
+                installed.specParadigm() == .autoregressive_mtp,
+                installed.completion_tokens,
+                installed.done,
+                installed.next_token_id,
+                slot.eos_token_ids,
+            )) |t1| {
+                slot.pushToken(t1);
+                slot.handover_token.* = t1;
+            }
+            if (slot.model.prefix_cache != null and slot.ring_cps.prompt_end == null) {
+                slot.ring_cps.prompt_end = slot.cache.ringCheckpoint(slot.full_prompt.len, xfm_ptr.s) catch |err| blk: {
+                    log.warn("[hot-cache] ring checkpoint failed: {s}; the entry restores at its end only\n", .{mlx.settledErrorName(err)});
+                    break :blk null;
+                };
+            }
+            if (slot.decode_state.*) |*g| g.clearPoolBeforeDecode();
+            slot.cached_tokens.* = hot_matched;
+            const pv = slot.prefixSlot();
+            prefix_ops.recordKeptRestore(&pv);
+            slot.prompt_tokens.* = gen.prompt_tokens + slot.cached_tokens.*;
+            slot.state.* = .decoding;
+            if (hot_matched == 0) {
+                const cold_pos = if (slot.moe_seq_offset.* > 0) slot.moe_seq_offset.* else slot.cache.step;
+                _ = restore_dump.dumpRestoreIfEnabled(slot.cache, slot.ssm_entries, xfm_ptr.s, .{
+                    .kind = "cold",
+                    .pos = cold_pos,
+                    .source = "cold",
+                });
+            }
+            return .done;
+        }
+    };
+}
+
+// ============================================================================
+// Unit tests (MLX-free logic, run in `test-generate` or `test-host`)
+// ============================================================================
+
+const testing = std.testing;
+
+test "prefill_driver: prefillComputeNs, interleave kill-switch, and takeOwned" {
+    try testing.expectEqual(@as(u64, 700), prefillComputeNs(1000, 300));
+    try testing.expectEqual(@as(u64, 1000), prefillComputeNs(1000, null));
+    try testing.expectEqual(@as(u64, 0), prefillComputeNs(100, 300));
+
+    const prev_interleave = swapPrefillInterleaveForTest(true);
+    defer _ = swapPrefillInterleaveForTest(prev_interleave);
+    try testing.expect(prefillInterleaveEnabled());
+    _ = swapPrefillInterleaveForTest(false);
+    try testing.expect(!prefillInterleaveEnabled());
+
+    var held: ?u32 = 42;
+    try testing.expectEqual(@as(?u32, 42), takeOwned(u32, &held));
+    try testing.expect(held == null);
+}
+
+test "prefill_driver: shouldYieldBeforeFinish skips yield only for resident tiny final spans" {
+    // Resident model with tiny final span (e.g. DeepSeek-V4.1 2-token `<｜Assistant｜><think>` backoff):
+    // finish immediately instead of stalling behind DecodeShare / unstarted arrivals.
+    try testing.expect(!shouldYieldBeforeFinish(true, true, true, 1, true));
+    try testing.expect(!shouldYieldBeforeFinish(true, true, true, 2, true));
+    try testing.expect(!shouldYieldBeforeFinish(true, true, true, TINY_FINISH_SPAN_MAX, true));
+
+    // Wider final span (e.g. default 30-token snapshot_backoff) keeps yielding beside active decoders.
+    try testing.expect(shouldYieldBeforeFinish(true, true, true, TINY_FINISH_SPAN_MAX + 1, true));
+    try testing.expect(shouldYieldBeforeFinish(true, true, true, 30, true));
+
+    // SSD-streamed model (e.g. M5 Max 128 GB) keeps yielding even on tiny final spans.
+    try testing.expect(shouldYieldBeforeFinish(true, true, true, 2, false));
+
+    // Single-stream (`has_active_decoders = false`), interleave off, or `ran_chunk = false` never yield.
+    try testing.expect(!shouldYieldBeforeFinish(true, true, false, 30, false));
+    try testing.expect(!shouldYieldBeforeFinish(false, true, true, 30, false));
+    try testing.expect(!shouldYieldBeforeFinish(true, false, true, 30, false));
+}
+
+test "prefill_driver: PrefillPriorityScan prioritizes prefix_done finishing slots ahead of unstarted arrivals" {
+    // Earliest `.prefix_done` slot beats both `unstarted` and mid-chunk `.stepping` slots.
+    var scan: PrefillPriorityScan = .{};
+    scan.observe(0, 1, false, true, false, false); // stepping
+    scan.observe(1, 2, false, false, false, false); // unstarted
+    scan.observe(2, 4, false, true, false, true); // prefix_done (later arrival)
+    scan.observe(3, 3, false, true, false, true); // prefix_done (earlier arrival)
+    try testing.expectEqual(@as(?usize, 3), scan.pick(false));
+
+    // When interleave is OFF (`whole_prefill = true`), the first started slot still runs to completion.
+    try testing.expectEqual(@as(?usize, 0), scan.pick(true));
+
+    // Without any `.prefix_done` slot, earliest `unstarted` runs ahead of `.stepping`.
+    var scan_unstarted: PrefillPriorityScan = .{};
+    scan_unstarted.observe(0, 1, false, true, false, false);
+    scan_unstarted.observe(1, 5, false, false, false, false);
+    scan_unstarted.observe(2, 2, false, false, false, false);
+    try testing.expectEqual(@as(?usize, 2), scan_unstarted.pick(false));
+
+    // Restoring and cancelled still outrank `.prefix_done`.
+    var scan_restore = scan;
+    scan_restore.observe(4, 10, false, true, true, false);
+    try testing.expectEqual(@as(?usize, 4), scan_restore.pick(false));
+
+    var scan_cancel = scan_restore;
+    scan_cancel.observe(5, 20, true, false, false, false);
+    try testing.expectEqual(@as(?usize, 5), scan_cancel.pick(false));
+}
+
+test "prefill_driver: a load without a hot cache forwards only the prompt's last token in its final span" {
+    var lm: LoadedModel = .{
+        .allocator = testing.allocator,
+        .id = "tail-test",
+        .path = "/tmp/tail-test",
+        .bytes_on_disk = null,
+        .arch_hint = .{},
+        .config = null,
+        .weights = null,
+        .handle = null,
+        .tokenizer = null,
+        .chat_config = null,
+        .vision_encoder = null,
+        .drafter_path = "",
+        .drafter_block_size = 0,
+        .prefix_cache = null,
+        .refcount = .init(0),
+        .last_used_ns = 0,
+        .bytes_resident = 0,
+        .state = .ready,
+        .error_name = null,
+        .ssm_checkpoint_stride = 8192,
+    };
+    const prompt_len: usize = 37_000;
+    const arch_back: usize = 30;
+    // The chain `PrefillJob.init` reads: stride -> checkpointing -> backoff -> final span of `backoff + 1` tokens.
+    const off_stride = walkCheckpointStride(&lm);
+    try testing.expectEqual(@as(u32, 0), off_stride);
+    const off_cp = prefill_plan.shouldCheckpointSsmPrefill(off_stride, true, false);
+    try testing.expect(!off_cp);
+    try testing.expectEqual(@as(usize, 0), prefill_plan.snapshotBackoffOf(off_cp, prompt_len - 1, false, arch_back));
+
+    lm.prefix_cache = prefix_cache_mod.HotPrefixCache.initWithMem(testing.allocator, 4, 0);
+    defer {
+        lm.prefix_cache.?.deinit();
+        lm.prefix_cache = null;
+    }
+    const on_stride = walkCheckpointStride(&lm);
+    try testing.expectEqual(@as(u32, 8192), on_stride);
+    const on_cp = prefill_plan.shouldCheckpointSsmPrefill(on_stride, true, false);
+    try testing.expect(on_cp);
+    try testing.expectEqual(arch_back, prefill_plan.snapshotBackoffOf(on_cp, prompt_len - 1, false, arch_back));
+}
+
+test "prefill_driver: SlotPrefill lifecycle, gauge accounting, and prefillUnitsLeft" {
+    const StubMedia = struct {
+        steps: usize = 2,
+        ended: bool = false,
+        pub fn stepsLeft(self: *const @This()) usize {
+            return self.steps;
+        }
+        pub fn end(self: *@This()) void {
+            self.ended = true;
+        }
+    };
+    const TestPrefill = SlotPrefillFor(StubMedia);
+
+    const stub_prefix_hooks: prefix_ops.PrefixHooks = .{};
+    const stub_prefill_hooks: PrefillHooks = .{ .prefix = &stub_prefix_hooks };
+
+    const StubSlot = struct {
+        allocator: std.mem.Allocator = testing.allocator,
+        model: *LoadedModel,
+        cache: KVCache,
+        moe_seq_offset: usize = 0,
+        ctx: model_handle.ForwardCtx = undefined,
+        decode_state: ?Generator = null,
+        full_prompt: []const u32 = &.{},
+        mrope: slot_mod.MropeSpec = .{},
+        deferred_media: ?*u8 = null,
+        admission: slot_mod.AdmissionHold = .{},
+        vision_embeddings: ?mlx.mlx_array = null,
+        ring_cps: prefix_cache_mod.SlotRingCps = .{},
+        restored_entry: u64 = 0,
+        restored_whole: bool = false,
+        restored_disk: ?kv_disk_cache.RestoredRows = null,
+        prefill_computed: u32 = 0,
+        cached_tokens: u32 = 0,
+        prompt_tokens: u32 = 0,
+        restore_ns: ?u64 = null,
+        prefill_progress: slot_mod.PrefillProgress = .{},
+        cancelled: std.atomic.Value(bool) = .init(false),
+        detached: std.atomic.Value(bool) = .init(false),
+        state: sched_policy.SlotState = .pending_prefill,
+        finished: bool = false,
+        error_code: ?[]const u8 = null,
+        prefix_committed: bool = false,
+        state_released: bool = false,
+        handover_token: ?u32 = null,
+        media_refusal: ?services_mod.MediaRefusal = null,
+        memory_context_refusal: ?model_registry_mod.MemoryContextRefusal = null,
+        driver: ?*TestPrefill = null,
+        tier: ?cache_stats.Source = null,
+
+        fn getDriver(raw: *anyopaque) ?*anyopaque {
+            const s: *@This() = @ptrCast(@alignCast(raw));
+            return s.driver;
+        }
+        fn setDriver(raw: *anyopaque, drv: ?*anyopaque) void {
+            const s: *@This() = @ptrCast(@alignCast(raw));
+            s.driver = if (drv) |p| @ptrCast(@alignCast(p)) else null;
+        }
+
+        fn setTier(raw: *anyopaque, tier: ?cache_stats.Source) void {
+            const s: *@This() = @ptrCast(@alignCast(raw));
+            s.tier = tier;
+        }
+
+        fn prefixView(raw: *anyopaque) prefix_ops.PrefixSlot {
+            const s: *@This() = @ptrCast(@alignCast(raw));
+            return .{
+                .raw = s,
+                .set_restore_tier = setTier,
+                .allocator = s.allocator,
+                .model = s.model,
+                .cache = &s.cache,
+                .decode_state = &s.decode_state,
+                .ring_cps = &s.ring_cps,
+                .prefill_progress = &s.prefill_progress,
+                .restored_disk = &s.restored_disk,
+                .restored_entry = &s.restored_entry,
+                .restored_whole = &s.restored_whole,
+                .cached_tokens = &s.cached_tokens,
+                .finished = &s.finished,
+                .error_code = &s.error_code,
+                .cancelled = &s.cancelled,
+                .detached = &s.detached,
+                .state = &s.state,
+                .prefix_committed = &s.prefix_committed,
+                .state_released = &s.state_released,
+            };
+        }
+        fn view(self: *@This()) PrefillSlot {
+            return .{
+                .raw = self,
+                .allocator = self.allocator,
+                .model = self.model,
+                .cache = &self.cache,
+                .moe_seq_offset = &self.moe_seq_offset,
+                .ctx = &self.ctx,
+                .decode_state = &self.decode_state,
+                .full_prompt = self.full_prompt,
+                .mrope = &self.mrope,
+                .admission = &self.admission,
+                .vision_embeddings = &self.vision_embeddings,
+                .deferred_media = self.deferred_media,
+                .ring_cps = &self.ring_cps,
+                .restored_entry = &self.restored_entry,
+                .restored_whole = &self.restored_whole,
+                .restored_disk = &self.restored_disk,
+                .prefill_computed = &self.prefill_computed,
+                .cached_tokens = &self.cached_tokens,
+                .prompt_tokens = &self.prompt_tokens,
+                .restore_ns = &self.restore_ns,
+                .prefill_progress = &self.prefill_progress,
+                .cancelled = &self.cancelled,
+                .state = &self.state,
+                .handover_token = &self.handover_token,
+                .media_refusal = &self.media_refusal,
+                .memory_context_refusal = &self.memory_context_refusal,
+                .get_driver = getDriver,
+                .set_driver = setDriver,
+                .prefix_view = prefixView,
+            };
+        }
+    };
+
+    var cfg = model_mod.ModelConfig{ .pinned_prefill_chunk = 100 };
+    var reg = try model_registry_mod.ModelRegistry.init(testing.allocator, testing.io, null, 2, 0, null);
+    defer reg.deinit();
+    const model = try reg.registerStub("stub", "/stub", 1);
+    model.config = &cfg;
+    defer model.config = null;
+    var queue_mu: std.Io.Mutex = .init;
+    var inflight_tokens = std.atomic.Value(u64).init(0);
+    var inflight_expected = std.atomic.Value(u64).init(0);
+    var dummy_sch: u8 = 0;
+    const host: PrefillHost = .{
+        .raw = &dummy_sch,
+        .allocator = testing.allocator,
+        .io = testing.io,
+        .queue_mu = &queue_mu,
+        .inflight_tokens = &inflight_tokens,
+        .inflight_expected = &inflight_expected,
+        .hooks = &stub_prefill_hooks,
+    };
+    const prompt: [350]u32 = @splat(1);
+    var slot = StubSlot{
+        .model = model,
+        .cache = .{ .entries = &.{}, .step = 0, .allocator = testing.allocator, .config = .dense },
+        .full_prompt = &prompt,
+    };
+
+    const sv0 = slot.view();
+    // A declined sidecar must undo even the bookkeeping published before the hook ran.
+    {
+        var hc = prefix_cache_mod.HotPrefixCache.initWithMem(testing.allocator, 1, 0);
+        defer hc.deinit();
+        try hc.entries.append(testing.allocator, .{
+            .tokens = &.{},
+            .has_tools = false,
+            .snapshot = try slot.cache.ringMark(16),
+            .last_used = 1,
+            .quant_config = .dense,
+            .kv_bytes = 0,
+            .checkout = .{ .slot = @intFromPtr(&slot), .kind = .whole },
+        });
+        hc.setLastRestored(.{ .entry_id = 1, .disk_id = 2, .shared = 16 });
+        slot.moe_seq_offset = 16;
+        slot.restored_entry = 1;
+        slot.restored_whole = true;
+        slot.restored_disk = .{ .id = 2, .rows = 16 };
+        slot.ring_cps.fork = try slot.cache.ringMark(16);
+        defer slot.ring_cps.deinit();
+        publishRestoredPrefill(&host, &sv0, 16, .ssd, true);
+        try testing.expect(slot.tier == .ssd and slot.cached_tokens == 16);
+        discardKvpRestore(&sv0, &hc, true);
+        try testing.expectEqual(0, slot.moe_seq_offset);
+        try testing.expectEqualDeep(prefix_cache_mod.HotPrefixCache.Restored{}, hc.lastRestored());
+        try testing.expect(hc.entries.items[0].checkout == null and slot.ring_cps.fork == null);
+        try testing.expect(slot.tier == null and slot.cached_tokens == 0);
+        try testing.expect(slot.restored_entry == 0 and !slot.restored_whole and slot.restored_disk == null);
+        try testing.expectEqual(0, slot.prefill_progress.processed.load(.acquire));
+        try testing.expectEqual(0, slot.prefill_progress.cache.load(.acquire));
+    }
+
+    // Unstarted slot is 1 unit; restore phase is 1 unit; plan phase scales by remaining chunks.
+    try testing.expectEqual(@as(u32, 1), TestPrefill.unitsLeft(&sv0));
+    const sp = try TestPrefill.of(&host, &sv0);
+    defer TestPrefill.close(&sv0, &stub_prefill_hooks);
+    try testing.expectEqual(@as(u32, 1), TestPrefill.unitsLeft(&sv0));
+
+    sp.phase = .plan;
+    try testing.expectEqual(@as(u32, 4), TestPrefill.unitsLeft(&sv0));
+    sp.hot_matched = 250;
+    try testing.expectEqual(@as(u32, 1), TestPrefill.unitsLeft(&sv0));
+    sp.hot_matched = 0;
+
+    // Encode phase adds remaining media steps; plan phase adds none even with deferred_media present.
+    var dummy_media: u8 = 0;
+    slot.deferred_media = &dummy_media;
+    const sv1 = slot.view();
+    try testing.expectEqual(@as(u32, 4), TestPrefill.unitsLeft(&sv1));
+    sp.phase = .encode;
+    sp.media = .{ .steps = 2 };
+    try testing.expectEqual(@as(u32, 6), TestPrefill.unitsLeft(&sv1));
+
+    // Gauge publishing updates scheduler atomics and `close` unwinds them to 0 cleanly.
+    sp.observed = true;
+    sp.gauge_expected = 0;
+    slot.prefill_computed = 128;
+    sp.publish(&sv1);
+    try testing.expectEqual(@as(u64, 128), inflight_tokens.load(.monotonic));
+    TestPrefill.close(&sv1, &stub_prefill_hooks);
+    try testing.expect(slot.driver == null);
+    try testing.expectEqual(@as(u64, 0), inflight_tokens.load(.monotonic));
+    try testing.expectEqual(@as(u64, 0), inflight_expected.load(.monotonic));
+
+    // `admit` invokes `bind_mrope` only after `admit_static_ledger` succeeds, mutates `*slot.mrope`, and propagates OOM.
+    const AdmitState = struct {
+        var ledger_fail: bool = false;
+        var bind_oom: bool = false;
+        var bind_calls: usize = 0;
+        const pos = [_]i32{ 0, 1, 2 };
+
+        fn admitLedger(_: *anyopaque, _: *anyopaque) anyerror!void {
+            if (ledger_fail) return error.PrefillDoesNotFit;
+        }
+        fn bindMrope(raw: *anyopaque) anyerror!void {
+            bind_calls += 1;
+            if (bind_oom) return error.OutOfMemory;
+            const s: *StubSlot = @ptrCast(@alignCast(raw));
+            if (s.mrope.pos == null) s.mrope = .{ .pos = &pos, .total = 1, .delta = 7 };
+        }
+    };
+    const admit_hooks: PrefillHooks = .{
+        .prefix = &stub_prefix_hooks,
+        .admit_static_ledger = AdmitState.admitLedger,
+        .bind_mrope = AdmitState.bindMrope,
+    };
+    const admit_host: PrefillHost = .{
+        .raw = &dummy_sch,
+        .allocator = testing.allocator,
+        .io = testing.io,
+        .queue_mu = &queue_mu,
+        .inflight_tokens = &inflight_tokens,
+        .inflight_expected = &inflight_expected,
+        .hooks = &admit_hooks,
+    };
+    const sv2 = slot.view();
+    const sp2 = try TestPrefill.of(&admit_host, &sv2);
+    defer TestPrefill.close(&sv2, &admit_hooks);
+
+    AdmitState.ledger_fail = true;
+    AdmitState.bind_oom = false;
+    AdmitState.bind_calls = 0;
+    try expectError(error.PrefillDoesNotFit, sp2.admit(&admit_host, &sv2));
+    try testing.expectEqual(@as(usize, 0), AdmitState.bind_calls);
+    try testing.expect(sv2.mrope.pos == null);
+
+    AdmitState.ledger_fail = false;
+    AdmitState.bind_oom = true;
+    try expectError(error.OutOfMemory, sp2.admit(&admit_host, &sv2));
+    try testing.expectEqual(@as(usize, 1), AdmitState.bind_calls);
+
+    AdmitState.bind_oom = false;
+    try sp2.admit(&admit_host, &sv2);
+    try testing.expectEqual(@as(usize, 2), AdmitState.bind_calls);
+    try testing.expectEqual(@as(usize, 1), sv2.mrope.total);
+    try testing.expectEqual(@as(i32, 7), sv2.mrope.delta);
+    try testing.expectEqual(&AdmitState.pos, sv2.mrope.pos.?);
+}
+
+test "prefill_driver: early cancel aborts restore, encode, and plan but lets chunks salvage" {
+    for ([_]Phase{ .restore, .encode, .plan }) |ph| {
+        try testing.expect(shouldAbortEarlyOnCancel(ph, true));
+        try testing.expect(!shouldAbortEarlyOnCancel(ph, false));
+    }
+    try testing.expect(!shouldAbortEarlyOnCancel(.chunks, true));
+    try testing.expect(!shouldAbortEarlyOnCancel(.chunks, false));
+}
+
+test "prefill_driver: starvation_trace bound lets aged started prefill beat fresh arrivals (proof/sched-batch/SchedProgress.lean)" {
+    // Below bound: fresh unstarted arrival beats started prefill.
+    var under: PrefillPriorityScan = .{};
+    under.observeWithPassed(0, 1, false, true, false, false, sched_policy.MAX_FRESH_PREFILL_PASSES - 1);
+    under.observeWithPassed(1, 2, false, false, false, false, 0);
+    try testing.expectEqual(@as(?usize, 1), under.pick(false));
+
+    // At bound: aged started prefill beats fresh arrival so continuous fresh 1-token arrivals cannot starve it.
+    var aged: PrefillPriorityScan = .{};
+    aged.observeWithPassed(0, 1, false, true, false, false, sched_policy.MAX_FRESH_PREFILL_PASSES);
+    aged.observeWithPassed(1, 2, false, false, false, false, 0);
+    try testing.expectEqual(@as(?usize, 0), aged.pick(false));
+
+    // Among multiple starved started prefills, highest passed wins (earliest request_id breaks ties).
+    aged.observeWithPassed(2, 0, false, true, false, false, sched_policy.MAX_FRESH_PREFILL_PASSES);
+    try testing.expectEqual(@as(?usize, 2), aged.pick(false));
+    aged.observeWithPassed(3, 9, false, true, false, false, sched_policy.MAX_FRESH_PREFILL_PASSES + 1);
+    try testing.expectEqual(@as(?usize, 3), aged.pick(false));
+
+    // Without any unstarted arrival, started-vs-started still defers to `sched_policy.pickPrefill` (returns null).
+    var started_only: PrefillPriorityScan = .{};
+    started_only.observeWithPassed(0, 1, false, true, false, false, sched_policy.MAX_FRESH_PREFILL_PASSES + 5);
+    try testing.expectEqual(@as(?usize, null), started_only.pick(false));
+
+    // Finishing (`.prefix_done`), restoring, and cancelled still outrank `starved_started`.
+    aged.observeWithPassed(4, 10, false, true, false, true, 0);
+    try testing.expectEqual(@as(?usize, 4), aged.pick(false));
+    aged.observeWithPassed(5, 11, false, true, true, false, 0);
+    try testing.expectEqual(@as(?usize, 5), aged.pick(false));
+    aged.observeWithPassed(6, 12, true, false, false, false, 0);
+    try testing.expectEqual(@as(?usize, 6), aged.pick(false));
+}

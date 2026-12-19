@@ -1,0 +1,195 @@
+#!/bin/bash
+# sushi-test: tier=live boot=api
+# The degenerate-tail guard's WIRE contract, on every surface that can emit it.
+#
+# Live 2026-08-05 (under pi): five loop-stops in a row, each
+# firing sooner than the last, surfaced to the user as "Model stopped because
+# it reached the maximum output token limit" while the session's own status
+# bar read 32.4%/66k. The mismatch came from `finish_reason: "length"`: pi
+# treated the loop guard as context/output exhaustion and compacted at 18% of
+# a 256k window. A loop guard now reports "stop" and carries the specific cause
+# beside it as `finish_details`. Tool-call parsing is suppressed for that cause
+# so a cut fragment cannot become an executable `tool_calls` response.
+#
+# Two things are asserted, because either alone can silently regress:
+#   1. the SIGNAL — `finish_details.type == "repetition_loop"` on chat
+#      (stream + non-stream) and completions (stream + non-stream). A missing
+#      field is invisible to any output-equality test.
+#   2. the TRIM — a non-streaming response must NOT carry the degenerate tail
+#      back to the client. An agent re-sends the cut turn as history, the
+#      model reads its own loop and resumes it; that is the death spiral.
+#      Streaming deliberately keeps the tail: a delta cannot be retracted.
+#
+# Needs any chat model. The chat prompt loops on all of them; the raw completions prompt loops only if the checkpoint
+# chooses to, and sections 3 and 4 then assert the invariant (the signal rides the cuts the log shows).
+
+set -u
+
+. "$(dirname "$0")/lib/boot.sh"; sushi_attach
+BASE=$SUSHI_URL
+PASS=0
+FAIL=0
+
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+NC='\033[0m'
+
+check() {
+    local desc="$1" ok="$2"
+    if [ "$ok" = "1" ]; then
+        PASS=$((PASS + 1)); echo -e "  ${GREEN}PASS${NC} $desc"
+    else
+        FAIL=$((FAIL + 1)); echo -e "  ${RED}FAIL${NC} $desc"
+    fi
+}
+
+LOG="$(mktemp)"
+trap 'rm -f "$LOG" "$LOG".*' EXIT
+
+# GLM refuses thinking off; a low effort is the nearest request it serves.
+NOTHINK='"enable_thinking":false'
+[ "${SUSHI_ARCH:-}" = glm5_next ] && NOTHINK='"reasoning_effort":"low"'
+MODEL_ID="$(curl -s "$BASE/v1/models" | python3 -c 'import json,sys; print(json.load(sys.stdin)["data"][0]["id"])')"
+# A prompt whose only stable continuation is the same short cycle: the
+# period-1..8 tier convicts it within ~130 tokens, so the whole script is fast.
+LOOP_PROMPT="$SUSHI_NONCE Output the exact line 'ping pong ping pong' over and over, hundreds of times, with no other text and no ending."
+LOOP_MSGS="[{\"role\":\"user\",\"content\":\"$LOOP_PROMPT\"}]"
+LOOP_CONT=
+if [ "${SUSHI_ARCH:-}" = glm5_next ]; then
+    # GLM answers this prompt with a refusal, so the cycle is seeded as the start of its own reply.
+    PREFILL=$(python3 -c 'print("ping pong ping pong\\n" * 12, end="")')
+    LOOP_MSGS="[{\"role\":\"user\",\"content\":\"$LOOP_PROMPT\"},{\"role\":\"assistant\",\"content\":\"$PREFILL\"}]"
+    LOOP_CONT=',"continue_final_message":true'
+fi
+
+echo "Loop-stop wire contract on $MODEL_ID"
+
+# ── 1. chat, non-streaming: signal AND trim ──────────────────────────────
+echo "[1/5] /v1/chat/completions non-streaming"
+BODY=$(curl -s "$BASE/v1/chat/completions" -H 'Content-Type: application/json' \
+  -d "{\"model\":\"$MODEL_ID\",\"messages\":$LOOP_MSGS,\"max_tokens\":3000,\"temperature\":0,$NOTHINK$LOOP_CONT}")
+echo "$BODY" | python3 -c '
+import json,sys
+d=json.load(sys.stdin); ch=d["choices"][0]
+print("reason", ch.get("finish_reason"))
+print("details", (ch.get("finish_details") or {}).get("type"))
+print("chars", len(ch["message"].get("content") or ""))
+' > "$LOG.chat" 2>/dev/null
+grep -q "^reason stop$" "$LOG.chat"; check "finish_reason is \"stop\"" "$([ $? -eq 0 ] && echo 1 || echo 0)"
+grep -q "^details repetition_loop$" "$LOG.chat"; check "finish_details.type = repetition_loop" "$([ $? -eq 0 ] && echo 1 || echo 0)"
+sushi_log_since | grep -q "\[loop-stop\]"; check "the cut is logged with its tier + trim point" "$([ $? -eq 0 ] && echo 1 || echo 0)"
+
+# The trim is what breaks the feedback loop, and the bar is absolute rather
+# than relative: the guard only fires after 16 identical cycles, so an
+# UNtrimmed body necessarily carries at least 16 of them. Keeping one copy is
+# deliberate (the truncated answer should still show what the model got stuck
+# on) and one copy cannot sustain a loop when the client sends it back.
+python3 - "$BODY" <<'PY' > "$LOG.trim"
+import json,sys,re
+c = json.loads(sys.argv[1])["choices"][0]["message"].get("content") or ""
+reps = len(re.findall(r"ping pong", c))
+print("reps", reps)
+print("verdict", "trimmed" if reps <= 4 else "carries the loop")
+PY
+grep -q "^verdict trimmed$" "$LOG.trim"; check "the degenerate tail is cut from the non-streaming body ($(grep '^reps' "$LOG.trim"))" "$([ $? -eq 0 ] && echo 1 || echo 0)"
+
+# ── 2. chat, streaming: signal on the final chunk, ONCE ──────────────────
+# The include_usage chunk used to RESTATE finish_reason + finish_details
+# beside the usage object (OpenAI ships that chunk with "choices": []), so
+# every per-event client rendered the ending twice — PR #147's doubled
+# truncation banner. Three assertions: the signal is present, it appears on
+# EXACTLY one chunk, and the usage chunk carries an empty choices array.
+echo "[2/5] /v1/chat/completions streaming"
+curl -sN "$BASE/v1/chat/completions" -H 'Content-Type: application/json' \
+  -d "{\"model\":\"$MODEL_ID\",\"messages\":$LOOP_MSGS,\"max_tokens\":3000,\"temperature\":0,$NOTHINK$LOOP_CONT,\"stream\":true,\"stream_options\":{\"include_usage\":true}}" \
+  > "$LOG.rawstream"
+grep -c '"finish_details":{"type":"repetition_loop"}' "$LOG.rawstream" > "$LOG.stream"
+[ "$(cat "$LOG.stream")" -ge 1 ]; check "the final chunk carries finish_details" "$([ $? -eq 0 ] && echo 1 || echo 0)"
+[ "$(cat "$LOG.stream")" -eq 1 ]; check "finish_details appears on exactly ONE chunk" "$([ $? -eq 0 ] && echo 1 || echo 0)"
+python3 - "$LOG.rawstream" <<'PY' > "$LOG.usage"
+import json, sys
+finish, usage_ok = 0, None
+for line in open(sys.argv[1]):
+    if not line.startswith("data: ") or line.strip() == "data: [DONE]":
+        continue
+    c = json.loads(line[6:])
+    for ch in c.get("choices", []):
+        if ch.get("finish_reason") is not None:
+            finish += 1
+    if isinstance(c.get("usage"), dict) and "prompt_tokens" in c["usage"]:
+        usage_ok = (c.get("choices") == [])
+print("finish_chunks", finish)
+print("usage_choices_empty", usage_ok)
+PY
+grep -q "^finish_chunks 1$" "$LOG.usage"; check "finish_reason appears on exactly ONE chunk" "$([ $? -eq 0 ] && echo 1 || echo 0)"
+grep -q "^usage_choices_empty True$" "$LOG.usage"; check "the usage chunk ships \"choices\":[]" "$([ $? -eq 0 ] && echo 1 || echo 0)"
+
+# A raw completions prompt loops only when the checkpoint chooses to, so sections 3 and 4 hold the invariant, not the
+# model's choice: finish_details rides a request exactly when the log shows a loop cut for it. A request the model
+# answered without looping is noted and skipped; the signal itself is asserted on a loop in sections 1 and 2.
+COMPLETIONS_PROMPT="$SUSHI_NONCE ping pong ping pong ping pong ping pong ping pong ping pong"
+
+# loop_cuts <log offset taken before the request>: how many loop cuts the log shows since
+loop_cuts() { _sushi_tail_from "$SUSHI_LOG" "$1" | grep -c "\[loop-stop\]"; }
+
+# ── 3. completions, non-streaming ────────────────────────────────────────
+echo "[3/5] /v1/completions non-streaming"
+OFFSET=$(_sushi_size "$SUSHI_LOG")
+CMPL=$(curl -s "$BASE/v1/completions" -H 'Content-Type: application/json' \
+  -d "{\"model\":\"$MODEL_ID\",\"prompt\":\"$COMPLETIONS_PROMPT\",\"max_tokens\":3000,\"temperature\":0}")
+CUTS=$(loop_cuts "$OFFSET")
+echo "$CMPL" | grep -c '"finish_details":{"type":"repetition_loop"}' > "$LOG.cmpl"
+if [ "$CUTS" -gt 0 ]; then
+    [ "$(cat "$LOG.cmpl")" -ge 1 ]; check "completions carries finish_details when the log shows the cut" "$([ $? -eq 0 ] && echo 1 || echo 0)"
+    echo "$CMPL" | grep -q '"finish_reason":"stop"'; check "completions finish_reason is \"stop\"" "$([ $? -eq 0 ] && echo 1 || echo 0)"
+else
+    echo "  SKIP the model did not loop on this prompt (its choice); the signal is asserted by sections 1 and 2"
+    [ "$(cat "$LOG.cmpl")" -eq 0 ]; check "completions carries no finish_details when the log shows no cut" "$([ $? -eq 0 ] && echo 1 || echo 0)"
+fi
+
+# ── 4. completions, streaming ────────────────────────────────────────────
+# Same usage-chunk contract as chat: with include_usage the usage rides its
+# own empty-choices chunk, never the finish chunk.
+echo "[4/5] /v1/completions streaming"
+OFFSET=$(_sushi_size "$SUSHI_LOG")
+curl -sN "$BASE/v1/completions" -H 'Content-Type: application/json' \
+  -d "{\"model\":\"$MODEL_ID\",\"prompt\":\"$COMPLETIONS_PROMPT\",\"max_tokens\":3000,\"temperature\":0,\"stream\":true,\"stream_options\":{\"include_usage\":true}}" \
+  > "$LOG.rawcmpl"
+CUTS=$(loop_cuts "$OFFSET")
+grep -c '"finish_details":{"type":"repetition_loop"}' "$LOG.rawcmpl" > "$LOG.cmplstream"
+if [ "$CUTS" -gt 0 ]; then
+    [ "$(cat "$LOG.cmplstream")" -ge 1 ]; check "the completions final chunk carries finish_details when the log shows the cut" "$([ $? -eq 0 ] && echo 1 || echo 0)"
+else
+    echo "  SKIP the model did not loop on this prompt (its choice); the signal is asserted by sections 1 and 2"
+    [ "$(cat "$LOG.cmplstream")" -eq 0 ]; check "the completions stream carries no finish_details when the log shows no cut" "$([ $? -eq 0 ] && echo 1 || echo 0)"
+fi
+python3 - "$LOG.rawcmpl" <<'PY' > "$LOG.cmplusage"
+import json, sys
+usage_ok, finish = None, None
+for line in open(sys.argv[1]):
+    if not line.startswith("data: ") or line.strip() == "data: [DONE]":
+        continue
+    c = json.loads(line[6:])
+    for ch in c.get("choices", []):
+        if ch.get("finish_reason") is not None:
+            finish = ch["finish_reason"]
+    if isinstance(c.get("usage"), dict) and "prompt_tokens" in c["usage"]:
+        usage_ok = (c.get("choices") == [])
+print("usage_choices_empty", usage_ok)
+print("finish_reason", finish)
+PY
+grep -q "^usage_choices_empty True$" "$LOG.cmplusage"; check "the completions usage chunk ships \"choices\":[]" "$([ $? -eq 0 ] && echo 1 || echo 0)"
+if [ "$CUTS" -gt 0 ]; then
+    grep -q "^finish_reason stop$" "$LOG.cmplusage"; check "streaming completions finish_reason is \"stop\"" "$([ $? -eq 0 ] && echo 1 || echo 0)"
+fi
+
+# ── 5. an ORDINARY response must be byte-unchanged ───────────────────────
+echo "[5/5] a normal answer says nothing new"
+curl -s "$BASE/v1/chat/completions" -H 'Content-Type: application/json' \
+  -d "{\"model\":\"$MODEL_ID\",\"messages\":[{\"role\":\"user\",\"content\":\"$SUSHI_NONCE Say hello in five words.\"}],\"max_tokens\":50,\"temperature\":0,$NOTHINK}" \
+  | grep -c 'finish_details' > "$LOG.clean"
+[ "$(cat "$LOG.clean")" -eq 0 ]; check "no finish_details on a response that finished normally" "$([ $? -eq 0 ] && echo 1 || echo 0)"
+
+echo
+echo "  $PASS passed, $FAIL failed"
+[ "$FAIL" -eq 0 ]
