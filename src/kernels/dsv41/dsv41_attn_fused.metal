@@ -18,7 +18,7 @@ alignas(16) threadgroup float pf[HB * KT];
 threadgroup float cr[HB], rl[HB];
 const int hh = int(tid) / TPH, sub = int(tid) % TPH;
 constexpr float LOG2E = 1.4426950408889634f;
-const float sink_val = sushi_fc_ld(sink, h0 + hh, ST_DT) * LOG2E;
+const float sink_val = (h0 + hh < H) ? (sushi_fc_ld(sink, h0 + hh, ST_DT) * LOG2E) : -INFINITY;
 const bool sink_fin = metal::isfinite(sink_val);
 float m = sink_fin ? sink_val : -INFINITY, lsum = sink_fin ? 1.0f : 0.0f;
 const float scale = scal[0] * LOG2E;
@@ -29,7 +29,8 @@ for (int r = 0; r < RT; ++r)
   #pragma clang loop unroll(full)
   for (int d = 0; d < DT_CAP; ++d) {
     if (d >= DT) break;
-    metal::simdgroup_load(qt[r][d], q + (size_t(l) * H + h0 + r * 8) * D + d0 + d * 8, D, metal::ulong2(0, 0), true);
+    if (h0 + r * 8 < H) metal::simdgroup_load(qt[r][d], q + (size_t(l) * H + h0 + r * 8) * D + d0 + d * 8, D, metal::ulong2(0, 0), true);
+    else qt[r][d] = metal::make_filled_simdgroup_matrix<T, 8, 8>(T(0));
     o[r][d] = metal::make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
   }
 for (int t0 = 0; t0 < total; t0 += KT) {
@@ -132,6 +133,7 @@ threadgroup_barrier(metal::mem_flags::mem_threadgroup);
 for (int r = 0; r < RT; ++r) {
   const float inv = rl[r * 8 + fm];
   const int head = h0 + r * 8 + fm;
+  if (head >= H) continue;
   if (EPI) {
     float v[DT_CAP][2];
     #pragma clang loop unroll(full)

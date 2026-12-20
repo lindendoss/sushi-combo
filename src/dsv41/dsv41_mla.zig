@@ -19,6 +19,7 @@ const core = @import("../tensor/core.zig");
 const tp = @import("../tp.zig");
 const w_mod = @import("dsv41_weights.zig");
 const dsv41_offload = @import("dsv41_offload.zig");
+const dsv41_amx = @import("dsv41_amx.zig");
 
 const A = sc_mod.A;
 const S = sc_mod.S;
@@ -2355,6 +2356,7 @@ fn attnOutGrouped(sc: *Scope, ctx: AttnCtx, li: usize, ly: *const Layer, obg: A,
                 return sc.keep(x1);
             };
         };
+        if (ll.o == null) if (try dsv41_amx.trySplitWoB(sc, li, ly.wo_b, mid)) |y| return y;
         return w_mod.linLora(sc, &ly.wo_b, mid, ll.o);
     };
     // Two trellis projections in a row: at one row (or 2..6 rows on TP4 where `o_groups <= 2`, 4x fewer K-blocks),
@@ -2376,6 +2378,7 @@ fn attnOutGrouped(sc: *Scope, ctx: AttnCtx, li: usize, ly: *const Layer, obg: A,
         q.done = true;
         return sc.keep(x1);
     };
+    if (try dsv41_amx.trySplitWoB(sc, li, ly.wo_b, mid)) |y| return y;
     return ly.wo_b.apply(sc, mid);
 }
 

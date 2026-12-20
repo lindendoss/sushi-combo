@@ -10,6 +10,7 @@ const log = @import("../log.zig");
 const cfg_mod = @import("dsv41_config.zig");
 const sc_mod = @import("dsv41_scope.zig");
 const kernels = @import("dsv41_kernels.zig");
+const dsv41_ane = @import("dsv41_ane.zig");
 const qat_mod = @import("dsv41_qat.zig");
 const exl3 = @import("sushi_exl3");
 const plan_api = @import("../tensor/plan/plan_api.zig");
@@ -802,6 +803,7 @@ fn stqRoutedEarlyWith(sc: *Scope, dec: exl3.format.Decode, limit: c_int, rb: *co
         return sc.reshape(try sc.keep(try exl3.rate_groups.moeDecodeClamped(sc.s, x, rb, flat, scores, k, .float32, sy, null, limit)), &.{ ci(L), ci(dim(x, 1)) });
     }
     if (shared == .layer) {
+        if (try dsv41_ane.trySharedOverlap(sc, shared.layer, limit, rb, x, flat, scores, k, early)) |y| return y;
         if (try prefillWithShared(sc, shared.layer, limit, rb, x, flat, scores, k, early)) |y| return y;
     }
     const sy = try shared.value(sc, x);
@@ -2016,6 +2018,88 @@ pub fn engramPackLocal(sc: *Scope, ctx: MoeCtx, e: *const EngramLayer, x: A, row
     return packed_local;
 }
 
+const AsymEngram = struct {
+    ranks: [8]u32 = @splat(0),
+    n: usize = 0,
+    parsed: bool = false,
+};
+var asym_engram_cfg: AsymEngram = .{};
+
+fn asymEngramRanks() []const u32 {
+    if (!asym_engram_cfg.parsed) {
+        asym_engram_cfg.parsed = true;
+        if (std.c.getenv("SUSHI_TP_ENGRAM_COMPUTE_RANKS")) |raw_c| {
+            const raw = std.mem.span(raw_c);
+            var it = std.mem.splitScalar(u8, raw, ',');
+            while (it.next()) |tok| {
+                const t = std.mem.trim(u8, tok, " \t\r\n");
+                if (t.len == 0) continue;
+                const rk = std.fmt.parseInt(u32, t, 10) catch {
+                    asym_engram_cfg.n = 0;
+                    break;
+                };
+                if (asym_engram_cfg.n < asym_engram_cfg.ranks.len) {
+                    asym_engram_cfg.ranks[asym_engram_cfg.n] = rk;
+                    asym_engram_cfg.n += 1;
+                }
+            }
+        }
+    }
+    return asym_engram_cfg.ranks[0..asym_engram_cfg.n];
+}
+
+/// Asymmetric row-sharded Engram (`SUSHI_TP_ENGRAM_COMPUTE_RANKS`, e.g. `0,1` on a heterogeneous M5 Pro + M4 Pro
+/// cluster): only the listed fast ranks compute `wkv + engramPackKv` over `L / n_comp` rows each, broadcast the
+/// compact `[L_local, P_COLS]` packed rows (`~5 MB` over TB5 RDMA), and every rank applies `engramApplyPacked`.
+fn engramApplyAsym(sc: *Scope, ctx: MoeCtx, e: *const EngramLayer, x: A, rows: A, ranks: []const u32) !A {
+    const L = dim(x, 0);
+    const n_comp = ranks.len;
+    const L_local = L / n_comp;
+    const kv_dt = ctx.act;
+    const elem_bytes: usize = if (kv_dt == .bfloat16) 2 else 4;
+    const p_cols = engramPackedCols(ctx.cfg.dim, ctx.cfg.hc_mult, kv_dt, ctx.ablation != null);
+    const part_bytes = L_local * p_cols * elem_bytes;
+    const total_bytes = L * p_cols * elem_bytes;
+    const all_buf = try std.heap.page_allocator.alloc(u8, total_bytes);
+    defer std.heap.page_allocator.free(all_buf);
+
+    var my_slot: ?usize = null;
+    for (ranks, 0..) |rk, i| {
+        if (rk == tp.rank) {
+            my_slot = i;
+            break;
+        }
+    }
+    if (my_slot) |slot| {
+        var sub = sc.child();
+        defer sub.deinit();
+        const reshaped = try sub.reshape(rows, &.{ ci(L), -1 });
+        const wkv_in = if (mlx.mlx_array_dtype(reshaped) == ctx.act) reshaped else try sub.astype(reshaped, ctx.act);
+        const r0 = slot * L_local;
+        const r1 = r0 + L_local;
+        const x_local = try sub.slice(x, 0, r0, r1);
+        const kv_local = try e.wkv.apply(&sub, try sub.slice(wkv_in, 0, r0, r1));
+        const packed_raw = try engramPackKv(&sub, ctx, e, x_local, kv_local);
+        const packed_dt = if (mlx.mlx_array_dtype(packed_raw) == kv_dt) packed_raw else try sub.astype(packed_raw, kv_dt);
+        const packed_c = try sub.contiguous(packed_dt);
+        try mlx.check(mlx.mlx_array_eval(packed_c));
+        const src_ptr: [*]const u8 = if (kv_dt == .bfloat16)
+            @ptrCast(mlx.mlx_array_data_bfloat16(packed_c) orelse return error.EngramShard)
+        else
+            @ptrCast(mlx.mlx_array_data_float32(packed_c) orelse return error.EngramShard);
+        @memcpy(all_buf[slot * part_bytes ..][0..part_bytes], src_ptr[0..part_bytes]);
+    } else {
+        if (mlx.engine.isStream(sc.s)) try mlx.engine.submit();
+    }
+
+    for (ranks, 0..) |rk, i| {
+        try tp.broadcastBytes(all_buf[i * part_bytes ..][0..part_bytes], rk);
+    }
+
+    const packed_all = try sc.keep(try mlx.newData(all_buf.ptr, &.{ ci(L), ci(p_cols) }, kv_dt));
+    return engramApplyPacked(sc, ctx, x, packed_all);
+}
+
 /// The gated write of the n-gram rows into the stream `[L, hc, dim]`: `wkv` turns the rows into one key
 /// per copy plus a shared value, and the gate is the sigmoid of the signed sqrt of a per-copy
 /// normalized stream-key dot.
@@ -2033,6 +2117,12 @@ pub fn engramApply(sc: *Scope, ctx: MoeCtx, e: *const EngramLayer, x: A, rows: A
         return applied;
     }
     if (ctx.engram_shard) |sp| if (sp.rows_local) return error.EngramShard;
+    if (tp.on() and ctx.tap == null and L > NARROW_ROWS and plan_api.session.mode != .dry) {
+        const aranks = asymEngramRanks();
+        if (aranks.len > 0 and L % aranks.len == 0) {
+            return engramApplyAsym(sc, ctx, e, x, rows, aranks);
+        }
+    }
     const reshaped = try sc.reshape(rows, &.{ ci(L), -1 });
     const wkv_in = if (mlx.mlx_array_dtype(reshaped) == ctx.act) reshaped else try sc.astype(reshaped, ctx.act);
     if (ctx.tap) |t| try t.input(t.ctx, e.layer, .engram_in, wkv_in);

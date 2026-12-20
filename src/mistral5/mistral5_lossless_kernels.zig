@@ -63,6 +63,15 @@ const decoder_header =
 pub const scale_header = decoder_header ++ "\n" ++ fp4_header;
 pub const fp4_header =
     \\constant float m5_fp4[16]={0,0.5,1,1.5,2,3,4,6,-0.0,-0.5,-1,-1.5,-2,-3,-4,-6};
+    \\#define M5_B2(b) half2(half(m5_fp4[(b)&15]),half(m5_fp4[(b)>>4]))
+    \\#define M5_R4(b) M5_B2((b)+0),M5_B2((b)+1),M5_B2((b)+2),M5_B2((b)+3)
+    \\#define M5_R16(b) M5_R4((b)+0),M5_R4((b)+4),M5_R4((b)+8),M5_R4((b)+12)
+    \\#define M5_R64(b) M5_R16((b)+0),M5_R16((b)+16),M5_R16((b)+32),M5_R16((b)+48)
+    \\constant half2 m5_fp4_byte2[256]={M5_R64(0),M5_R64(64),M5_R64(128),M5_R64(192)};
+    \\#undef M5_R64
+    \\#undef M5_R16
+    \\#undef M5_R4
+    \\#undef M5_B2
     \\inline float m5_act(float v,float limit){
     \\    float c=float(bfloat16_t(limit*precise::tanh(float(bfloat16_t(v))/limit)));
     \\    return c<0?0:float(bfloat16_t(c*c));
@@ -95,8 +104,9 @@ pub fn decodeBody(comptime scale_load: []const u8) []const u8 {
         \\        if(block<available){
         \\            float4 v=reinterpret_cast<const device float4*>(x+a)[b*8+i*16+lane/2];
         \\            float2 act=(lane&1)?v.zw:v.xy;
-        \\            sum+=float2(m5_fp4[pair.x&15],m5_fp4[pair.y&15])*sw*act.x;
-        \\            sum+=float2(m5_fp4[pair.x>>4],m5_fp4[pair.y>>4])*sw*act.y;
+        \\            half2 p0=m5_fp4_byte2[pair.x],p1=m5_fp4_byte2[pair.y];
+        \\            sum+=float2(float(p0.x),float(p1.x))*sw*act.x;
+        \\            sum+=float2(float(p0.y),float(p1.y))*sw*act.y;
         \\        }
         \\    }
         \\}
@@ -186,16 +196,15 @@ const projection_body =
     \\    }
     \\    #pragma clang loop unroll(disable)
     \\    for(uint j=0;j<4;j++){
-    \\        float4 lo[2],hi[2];
+    \\        half4 lo[2],hi[2];
     \\        #pragma unroll
     \\        for(uint c=0;c<2;c++){
     \\            uint v=words[c].x;
     \\            words[c]=words[c].yzwx;
-    \\            #pragma unroll
-    \\            for(uint i=0;i<4;i++){
-    \\                lo[c][i]=m5_fp4[(v>>(4*i))&15];
-    \\                hi[c][i]=m5_fp4[(v>>(16+4*i))&15];
-    \\            }
+    \\            half2 b0=m5_fp4_byte2[v&255u],b1=m5_fp4_byte2[(v>>8)&255u];
+    \\            half2 b2=m5_fp4_byte2[(v>>16)&255u],b3=m5_fp4_byte2[v>>24];
+    \\            lo[c]=half4(b0,b1);
+    \\            hi[c]=half4(b2,b3);
     \\        }
     \\        #pragma unroll
     \\        for(uint s=0;s<width;s++) if(s<ns){
@@ -203,7 +212,7 @@ const projection_body =
     \\            float4 a=float4(act[0]),d=float4(act[1]);
     \\            #pragma unroll
     \\            for(uint c=0;c<2;c++)
-    \\                sum[s][c]=fma(dot(lo[c],a)+dot(hi[c],d),sw[c],sum[s][c]);
+    \\                sum[s][c]=fma(dot(float4(lo[c]),a)+dot(float4(hi[c]),d),sw[c],sum[s][c]);
     \\        }
     \\    }
     \\}
@@ -441,8 +450,8 @@ pub const smat_source =
     \\}
     \\float2 acc0[4]={},acc1[4]={};
     \\for(uint k=0;k<blocks;k++){
-    \\    half4 h0=half4(half(m5_fp4[cur_word&15]),half(m5_fp4[(cur_word>>4)&15]),half(m5_fp4[(cur_word>>8)&15]),half(m5_fp4[(cur_word>>12)&15]));
-    \\    half4 h1=half4(half(m5_fp4[(cur_word>>16)&15]),half(m5_fp4[(cur_word>>20)&15]),half(m5_fp4[(cur_word>>24)&15]),half(m5_fp4[(cur_word>>28)&15]));
+    \\    half4 h0=half4(m5_fp4_byte2[cur_word&255u],m5_fp4_byte2[(cur_word>>8)&255u]);
+    \\    half4 h1=half4(m5_fp4_byte2[(cur_word>>16)&255u],m5_fp4_byte2[cur_word>>24]);
     \\    *reinterpret_cast<threadgroup half4*>(&w_tg[wr_l][col_k])=h0;
     \\    *reinterpret_cast<threadgroup half4*>(&w_tg[wr_l][col_k+4])=h1;
     \\    if(tid<64) sw_tg[tid]=cur_sw;

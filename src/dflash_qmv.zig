@@ -44,8 +44,11 @@ pub const SOURCE =
     \\}
 ;
 var kernel_cache: ?mlx.mlx_fast_metal_kernel = null;
-// Only the two admitted FFN geometries need configurations.
-var configs: [2]?mlx.mlx_fast_metal_kernel_config = @splat(null);
+const QmvKey = struct { m: c_int, n: c_int, k: c_int };
+const max_qmv_configs: usize = 32;
+var qmv_keys: [max_qmv_configs]QmvKey = undefined;
+var qmv_configs: [max_qmv_configs]mlx.mlx_fast_metal_kernel_config = undefined;
+var qmv_config_count: usize = 0;
 
 pub fn matmul(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array) !?mlx.mlx_array {
     if (!mlx.streamIsGpu(s) or !@import("trunk.zig").verifySharedHardware()) return null;
@@ -54,11 +57,15 @@ pub fn matmul(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx
     const xs = mlx.getShape(x);
     const ws = mlx.getShape(w);
     const ss = mlx.getShape(sc);
-    if (xs.len != 3 or xs[0] != 1 or xs[1] != 8 or ws.len != 2 or ss.len != 2) return null;
+    if (xs.len != 3 or xs[0] != 1 or xs[1] < 1 or xs[1] > 16 or ws.len != 2 or ss.len != 2) return null;
     const m = xs[1];
     const k = xs[2];
     const n = ws[0];
-    if (!((k == 4096 and n == 12288) or (k == 12288 and n == 4096)) or ws[1] != @divExact(k, 8) or ss[0] != n or ss[1] != @divExact(k, 64) or !std.mem.eql(c_int, ss, mlx.getShape(bi))) return null;
+    const has_nax = @import("sushi_device").current().has(.matrix_g17);
+    const ok_shape = (k >= 512 and @rem(k, 512) == 0 and n >= 8 and @rem(n, 8) == 0) and
+        ((k == 4096 and n == 12288 and m == 8) or (k == 12288 and n == 4096 and m == 8) or
+        (!has_nax and ((k == 3072 and (n == 1024 or n == 3072 or n == 12288)) or (k == 12288 and n == 3072))));
+    if (!ok_shape or ws[1] != @divExact(k, 8) or ss[0] != n or ss[1] != @divExact(k, 64) or !std.mem.eql(c_int, ss, mlx.getShape(bi))) return null;
     const kernel = blk: {
         if (kernel_cache) |value| break :blk value;
         const ins = [_][*:0]const u8{ "x", "w", "sc", "bi" };
@@ -72,17 +79,23 @@ pub fn matmul(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx
         kernel_cache = value;
         break :blk value;
     };
-    const slot: usize = if (k == 4096) 0 else 1;
+    const key = QmvKey{ .m = m, .n = n, .k = k };
     const config = blk: {
-        if (configs[slot]) |hit| break :blk hit;
+        for (0..qmv_config_count) |i| {
+            if (std.meta.eql(qmv_keys[i], key)) break :blk qmv_configs[i];
+        }
+        if (qmv_config_count >= max_qmv_configs) return null;
         const value = mlx.mlx_fast_metal_kernel_config_new();
         errdefer _ = mlx.mlx_fast_metal_kernel_config_free(value);
+        const x_tiles: c_int = @divTrunc(m + 7, 8);
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(value, &.{ 1, m, n }, 3, .bfloat16));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(value, 32, @intCast(@divExact(n, 8) * 2), 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(value, @intCast(32 * x_tiles), @intCast(@divExact(n, 8) * 2), 1));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(value, 32, 2, 1));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(value, "T", .bfloat16));
-        inline for (.{ "M", "N", "K", "NV" }, .{ m, n, k, 8 }) |name, number| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(value, name, number));
-        configs[slot] = value;
+        inline for (.{ "M", "N", "K", "NV" }, .{ m, n, k, @as(c_int, 8) }) |name, number| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(value, name, number));
+        qmv_keys[qmv_config_count] = key;
+        qmv_configs[qmv_config_count] = value;
+        qmv_config_count += 1;
         break :blk value;
     };
     const iv = mlx.mlx_vector_array_new_data(&.{ x, w, sc, bi }, 4);
@@ -167,22 +180,32 @@ pub const ACT_SOURCE =
     \\}
 ;
 var act_kernel: ?mlx.mlx_fast_metal_kernel = null;
-var act_configs: [2]?mlx.mlx_fast_metal_kernel_config = @splat(null);
+const ActKey = struct { m: c_int, k: c_int, nv: c_int };
+const max_act_configs: usize = 32;
+var act_keys: [max_act_configs]ActKey = undefined;
+var act_configs: [max_act_configs]mlx.mlx_fast_metal_kernel_config = undefined;
+var act_config_count: usize = 0;
 
-/// `silu(x·gateᵀ) · (x·upᵀ)` for the assistant's A4 g64 4096→12288 FFN at 8 or 3 rows, with the
+/// `silu(x·gateᵀ) · (x·upᵀ)` for the assistant's A4 g64 3072/4096→12288 FFN at 1..16 rows, with the
 /// bits of two MLX quantized matmuls followed by sigmoid, multiply, multiply.
 pub fn gateUpAct(s: mlx.mlx_stream, x: mlx.mlx_array, gate: [3]mlx.mlx_array, up: [3]mlx.mlx_array) !?mlx.mlx_array {
     if (!mlx.streamIsGpu(s) or !@import("trunk.zig").verifySharedHardware()) return null;
     for ([_]mlx.mlx_array{ x, gate[0], gate[1], gate[2], up[0], up[1], up[2] }) |a| if (a.ctx == null) return null;
     if (mlx.mlx_array_dtype(x) != .bfloat16) return null;
     const xs = mlx.getShape(x);
-    if (xs.len != 3 or xs[0] != 1 or (xs[1] != 8 and xs[1] != 3) or xs[2] != 4096) return null;
+    const has_nax = @import("sushi_device").current().has(.matrix_g17);
+    if (xs.len != 3 or xs[0] != 1 or xs[1] < 1 or xs[1] > 16 or (xs[2] != 4096 and (has_nax or xs[2] != 3072))) return null;
+    if (xs[2] == 4096 and xs[1] != 8 and xs[1] != 3) return null;
+    const m = xs[1];
+    const k = xs[2];
+    const n: c_int = 12288;
+    const kw = @divExact(k, 8);
+    const kg = @divExact(k, 64);
     for ([_][3]mlx.mlx_array{ gate, up }) |w| {
         if (mlx.mlx_array_dtype(w[0]) != .uint32 or mlx.mlx_array_dtype(w[1]) != .bfloat16 or mlx.mlx_array_dtype(w[2]) != .bfloat16) return null;
-        if (!std.mem.eql(c_int, mlx.getShape(w[0]), &.{ 12288, 512 }) or !std.mem.eql(c_int, mlx.getShape(w[1]), &.{ 12288, 64 }) or !std.mem.eql(c_int, mlx.getShape(w[2]), &.{ 12288, 64 })) return null;
+        if (!std.mem.eql(c_int, mlx.getShape(w[0]), &.{ n, kw }) or !std.mem.eql(c_int, mlx.getShape(w[1]), &.{ n, kg }) or !std.mem.eql(c_int, mlx.getShape(w[2]), &.{ n, kg })) return null;
     }
-    const m = xs[1];
-    const n: c_int = 12288;
+    const nv: c_int = if (m <= 3) 3 else 8;
     const kernel = blk: {
         if (act_kernel) |value| break :blk value;
         const ins = [_][*:0]const u8{ "x", "gw", "gsc", "gbi", "uw", "usc", "ubi", "sigmoid" };
@@ -196,16 +219,22 @@ pub fn gateUpAct(s: mlx.mlx_stream, x: mlx.mlx_array, gate: [3]mlx.mlx_array, up
         act_kernel = value;
         break :blk value;
     };
-    const slot: usize = if (m == 8) 0 else 1;
+    const key = ActKey{ .m = m, .k = k, .nv = nv };
     const config = blk: {
-        if (act_configs[slot]) |hit| break :blk hit;
+        for (0..act_config_count) |i| {
+            if (std.meta.eql(act_keys[i], key)) break :blk act_configs[i];
+        }
+        if (act_config_count >= max_act_configs) return null;
         const value = mlx.mlx_fast_metal_kernel_config_new();
         errdefer _ = mlx.mlx_fast_metal_kernel_config_free(value);
+        const x_tiles: c_int = @divTrunc(m + nv - 1, nv);
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(value, &.{ 1, m, n }, 3, .bfloat16));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(value, 32, @intCast(@divExact(n, 8) * 2), 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(value, @intCast(32 * x_tiles), @intCast(@divExact(n, 8) * 2), 1));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(value, 32, 2, 1));
-        inline for (.{ "M", "N", "K", "NV" }, .{ m, n, 4096, m }) |name, number| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(value, name, number));
-        act_configs[slot] = value;
+        inline for (.{ "M", "N", "K", "NV" }, .{ m, n, k, nv }) |name, number| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(value, name, number));
+        act_keys[act_config_count] = key;
+        act_configs[act_config_count] = value;
+        act_config_count += 1;
         break :blk value;
     };
     const iv = mlx.mlx_vector_array_new_data(&.{ x, gate[0], gate[1], gate[2], up[0], up[1], up[2], try @import("hc_prefill.zig").sigmoidTable(s) }, 8);

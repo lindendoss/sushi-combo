@@ -1997,7 +1997,7 @@ const ATTN_FUSED_HEAD =
     \\threadgroup float cr[HB], rl[HB];
     \\const int hh = int(tid) / TPH, sub = int(tid) % TPH;
     \\constexpr float LOG2E = 1.4426950408889634f;
-    \\const float sink_val = float(sink[h0 + hh]) * LOG2E;
+    \\const float sink_val = (h0 + hh < H) ? (float(sink[h0 + hh]) * LOG2E) : -INFINITY;
     \\const bool sink_fin = metal::isfinite(sink_val);
     \\float m = sink_fin ? sink_val : -INFINITY, lsum = sink_fin ? 1.0f : 0.0f;
     \\const float scale = scal[0] * LOG2E;
@@ -2271,7 +2271,7 @@ const ATTN_NAX_HEAD =
     \\threadgroup float cr[HB], rl[HB];
     \\const int hh = int(tid) / TPH, sub = int(tid) % TPH;
     \\constexpr float LOG2E = 1.4426950408889634f;
-    \\const float sink_val = float(sink[h0 + hh]) * LOG2E;
+    \\const float sink_val = (h0 + hh < H) ? (float(sink[h0 + hh]) * LOG2E) : -INFINITY;
     \\const bool sink_fin = metal::isfinite(sink_val);
     \\float m = sink_fin ? sink_val : -INFINITY, lsum = sink_fin ? 1.0f : 0.0f;
     \\const float scale = scal[0] * LOG2E;
@@ -2657,7 +2657,7 @@ fn attnNaxKt32Source(comptime packed_comp: bool) [:0]const u8 {
     \\threadgroup float cr[HB], rl[HB];
     \\const int hh = int(tid) / TPH, sub = int(tid) % TPH;
     \\constexpr float LOG2E = 1.4426950408889634f;
-    \\const float sink_val = float(sink[h0 + hh]) * LOG2E;
+    \\const float sink_val = (h0 + hh < H) ? (float(sink[h0 + hh]) * LOG2E) : -INFINITY;
     \\const bool sink_fin = metal::isfinite(sink_val);
     \\float m = sink_fin ? sink_val : -INFINITY, lsum = sink_fin ? 1.0f : 0.0f;
     \\const float scale = scal[0] * LOG2E;
@@ -2684,15 +2684,17 @@ fn attnNaxKt32Source(comptime packed_comp: bool) [:0]const u8 {
     \\  if (QS > 1) of1[i] = 0.0f;
     \\}
     \\{
-    \\  const auto q_b0 = q + (size_t(l) * H + h0 + int(nr0)) * D + d0 + int(fcol);
-    \\  const auto q_b1 = q + (size_t(l) * H + h0 + int(nr0) + 8) * D + d0 + int(fcol);
-    \\  const auto qa0 = dsv41_ld8(q_b0), qb0 = dsv41_ld8(q_b1);
+    \\  const int h_r0 = h0 + int(nr0), h_r1 = h_r0 + 8;
+    \\  const auto q_b0 = q + (size_t(l) * H + h_r0) * D + d0 + int(fcol);
+    \\  const auto q_b1 = q + (size_t(l) * H + h_r1) * D + d0 + int(fcol);
+    \\  const auto zq8 = metal::vec<T, 8>(T(0));
+    \\  const auto qa0 = (h_r0 < H) ? dsv41_ld8(q_b0) : zq8, qb0 = (h_r1 < H) ? dsv41_ld8(q_b1) : zq8;
     \\  #pragma clang loop unroll(full)
     \\  for (int j = 0; j < 4; ++j) {
     \\    qk_a0[j] = qa0[j]; qk_a0[4 + j] = qb0[j]; qk_a0[8 + j] = qa0[4 + j]; qk_a0[12 + j] = qb0[4 + j];
     \\  }
     \\  if (QS > 1) {
-    \\    const auto qa1 = dsv41_ld8(q_b0 + 32), qb1 = dsv41_ld8(q_b1 + 32);
+    \\    const auto qa1 = (h_r0 < H) ? dsv41_ld8(q_b0 + 32) : zq8, qb1 = (h_r1 < H) ? dsv41_ld8(q_b1 + 32) : zq8;
     \\    #pragma clang loop unroll(full)
     \\    for (int j = 0; j < 4; ++j) {
     \\      qk_a1[j] = qa1[j]; qk_a1[4 + j] = qb1[j]; qk_a1[8 + j] = qa1[4 + j]; qk_a1[12 + j] = qb1[4 + j];
@@ -2895,6 +2897,7 @@ fn attnNaxKt32Source(comptime packed_comp: bool) [:0]const u8 {
         \\      const int row = int(nr0) + hs * 8;
         \\      const float inv = rl[row];
         \\      const int head = h0 + row;
+        \\      if (head >= H) continue;
         \\      float v[8];
         \\      #pragma clang loop unroll(full)
         \\      for (int j = 0; j < 4; ++j) {
@@ -2953,6 +2956,7 @@ fn attnNaxKt32Source(comptime packed_comp: bool) [:0]const u8 {
         \\      const int row = int(nr0) + hs * 8;
         \\      const float inv = rl[row];
         \\      const int head = h0 + row;
+        \\      if (head >= H) continue;
         \\      device OT* dst = out + (size_t(l) * H + head) * D + d0 + ks * 32 + int(fcol);
         \\      *(device metal::vec<OT, 8>*)dst = metal::vec<OT, 8>(
         \\        OT(acc[hs * 4 + 0] * inv), OT(acc[hs * 4 + 1] * inv),
@@ -3029,7 +3033,7 @@ fn attnDecNaxSource(comptime packed_comp: bool, comptime split_k: bool, comptime
     ++ (if (split_k)
         \\float m = -INFINITY, lsum = 0.0f;
     else
-        \\const float sink_val = float(sink[h0 + hh]) * LOG2E;
+        \\const float sink_val = (h0 + hh < H) ? (float(sink[h0 + hh]) * LOG2E) : -INFINITY;
         \\const bool sink_fin = metal::isfinite(sink_val);
         \\float m = sink_fin ? sink_val : -INFINITY, lsum = sink_fin ? 1.0f : 0.0f;
     ) ++ "\n" ++
@@ -3262,7 +3266,7 @@ fn attnDsparkNaxSource(comptime ride: bool) [:0]const u8 {
         \\threadgroup float cr[HB], rl[HB];
         \\const int hh = int(tid) / TPH, sub = int(tid) % TPH;
         \\constexpr float LOG2E = 1.4426950408889634f;
-        \\const float sink_val = float(sink[h0 + hh]) * LOG2E;
+        \\const float sink_val = (h0 + hh < H) ? (float(sink[h0 + hh]) * LOG2E) : -INFINITY;
         \\const bool sink_fin = metal::isfinite(sink_val);
         \\float m = sink_fin ? sink_val : -INFINITY, lsum = sink_fin ? 1.0f : 0.0f;
         \\const float scale = scal[0] * LOG2E;
@@ -3527,9 +3531,9 @@ const fused_hb = 16;
 const fused_nsg = 8;
 const fused_kt = 16;
 
-/// Whether `attnFused` serves `h` heads of `d` channels.
+/// Whether `attnFused` serves `h` heads of `d` channels (`h % 8 == 0`; partial `HB = 16` tails are bounds-guarded).
 pub fn attnFusedFits(h: usize, d: usize) bool {
-    return h > 0 and h % fused_hb == 0 and d > 0 and d % (fused_nsg * 8) == 0 and d <= 512;
+    return h > 0 and h % 8 == 0 and d > 0 and d % (fused_nsg * 8) == 0 and d <= 512;
 }
 
 /// Whether `attnFused`'s matrix-unit arm (`nax`) serves `h` heads of `d` channels here: the simdgroup slices are whole
@@ -3676,7 +3680,8 @@ fn attnFusedLaunch(sc: *Scope, def: *Def, sink: A, q: A, keys: A, comp: []const 
     const nt = base.len + extra.len;
     var o: [1]A = undefined;
     const out_shape: [3]c_int = if (epi != null) .{ ci(og), ci(rows), ci(H * D / og) } else .{ ci(L), ci(H), ci(D) };
-    try launch(sc, def, ins[0..n], &.{.{ .shape = &out_shape, .dt = out_dt, .into = if (span) |part| part.into else null }}, .{ H / hb * fused_nsg * 32, L, 1 }, .{ fused_nsg * 32, 1, 1 }, tmpl[0..nt], &.{ .{ .name = "T", .dt = mlx.mlx_array_dtype(q) }, .{ .name = "OT", .dt = out_dt } }, &o);
+    const n_hblk = (H + hb - 1) / hb;
+    try launch(sc, def, ins[0..n], &.{.{ .shape = &out_shape, .dt = out_dt, .into = if (span) |part| part.into else null }}, .{ n_hblk * fused_nsg * 32, L, 1 }, .{ fused_nsg * 32, 1, 1 }, tmpl[0..nt], &.{ .{ .name = "T", .dt = mlx.mlx_array_dtype(q) }, .{ .name = "OT", .dt = out_dt } }, &o);
     return o[0];
 }
 

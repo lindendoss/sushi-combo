@@ -17,7 +17,7 @@ threadgroup T ph[HB * KT], pl[HB * KT];
 threadgroup float cr[HB], rl[HB];
 const int hh = int(tid) / TPH, sub = int(tid) % TPH;
 constexpr float LOG2E = 1.4426950408889634f;
-const float sink_val = sushi_fc_ld(sink, h0 + hh, ST_DT) * LOG2E;
+const float sink_val = (h0 + hh < H) ? (sushi_fc_ld(sink, h0 + hh, ST_DT) * LOG2E) : -INFINITY;
 const bool sink_fin = metal::isfinite(sink_val);
 float m = sink_fin ? sink_val : -INFINITY, lsum = sink_fin ? 1.0f : 0.0f;
 const float scale = scal[0] * LOG2E;
@@ -29,7 +29,10 @@ for (int hb = 0; hb < HBLK; ++hb) {
   for (int ks = 0; ks < QS_CAP; ++ks) {
     if (ks >= QS) break;
     #pragma clang loop unroll(full)
-    for (int i = 0; i < 16; ++i) qt[hb][ks][i] = q[(size_t(l) * H + h0 + hb * 16 + sushi_nax_c(lane, i % 8)) * D + d0 + ks * 32 + (i / 8) * 16 + sushi_nax_r(lane, i % 8)];
+    for (int i = 0; i < 16; ++i) {
+      const int qh = h0 + hb * 16 + sushi_nax_c(lane, i % 8);
+      qt[hb][ks][i] = (qh < H) ? q[(size_t(l) * H + qh) * D + d0 + ks * 32 + (i / 8) * 16 + sushi_nax_r(lane, i % 8)] : T(0);
+    }
   }
   #pragma clang loop unroll(full)
   for (int i = 0; i < OF_CAP * 8; ++i) { if (i >= OF * 8) break; o[hb][i] = 0.0f; }
@@ -205,6 +208,7 @@ for (int hb = 0; hb < HBLK; ++hb) {
     const int row = hb * 16 + sushi_nax_r(lane, hs * 4);
     const float inv = rl[row];
     const int head = h0 + row;
+    if (head >= H) continue;
     if (EPI) {
       float v[OF_CAP][4];
       #pragma clang loop unroll(full)

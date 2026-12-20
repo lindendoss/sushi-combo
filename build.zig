@@ -330,6 +330,7 @@ pub fn build(b: *std.Build) void {
             host_mod.addImport("webp", webp_abi_mod);
             host_mod.addObject(webp_obj);
             attachTpShim(host_mod, native_shims.tp);
+            attachAneShim(host_mod, native_shims.ane);
         }
         linkApple(host_mod, macos_sdk_frameworks);
         const host_tests = b.addTest(.{
@@ -715,6 +716,7 @@ fn addBento(
     host_mod.linkLibrary(native_shims.volume_space);
     linkApple(host_mod, macos_sdk_frameworks);
     attachTpShim(host_mod, native_shims.tp);
+    attachAneShim(host_mod, native_shims.ane);
 
     const exl3_mod = addExl3Module(b, host_mod, device_mod, target, optimize, strip);
     const enc_mod = addEncoderModule(b, host_mod, exl3_mod, device_mod, target, optimize, strip);
@@ -851,6 +853,7 @@ fn attachEngineDeps(
     mod.addObject(webp_obj);
     linkApple(mod, macos_sdk_frameworks);
     attachTpShim(mod, native_shims.tp);
+    attachAneShim(mod, native_shims.ane);
 }
 
 const MlxTestEnv = struct {
@@ -1183,6 +1186,7 @@ const TpShim = struct {
 
 const NativeShims = struct {
     tp: TpShim,
+    ane: TpShim,
     volume_space: *std.Build.Step.Compile,
     media: *std.Build.Step.Compile,
     dflash_cache_space: *std.Build.Step.Compile,
@@ -1229,8 +1233,16 @@ fn addNativeShims(
     const dflash = addCShimLib(b, "sushi_dflash_cache_space", target, optimize, strip);
     dflash.mod.addCSourceFile(.{ .file = b.path("lib/dflash_cache_space.c"), .flags = &.{"-O2"} });
 
+    const ane_mod = addCHeaderModule(b, b.path("lib/ane_dsv41.h"), b.path("lib"), target, optimize, strip);
+    const ane = addCShimLib(b, "sushi_ane_dsv41", target, optimize, strip);
+    ane.mod.addIncludePath(b.path("lib"));
+    if (macos_sdk_frameworks) |fw_path| ane.mod.addFrameworkPath(.{ .cwd_relative = fw_path });
+    ane.mod.addCSourceFile(.{ .file = b.path("lib/ane_dsv41.m"), .flags = &.{ "-O2", "-fobjc-arc" } });
+    ane.mod.addCSourceFile(.{ .file = b.path("lib/amx_dsv41.m"), .flags = &.{ "-O3", "-fobjc-arc" } });
+
     return .{
         .tp = addTpShim(b, target, optimize, strip, macos_sdk),
+        .ane = .{ .mod = ane_mod, .lib = ane.lib },
         .volume_space = volume.lib,
         .media = media.lib,
         .dflash_cache_space = dflash.lib,
@@ -1252,6 +1264,11 @@ fn addTpShim(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
 fn attachTpShim(module: *std.Build.Module, tp_shim: TpShim) void {
     module.addImport("ibv_shim", tp_shim.mod);
     module.linkLibrary(tp_shim.lib);
+}
+
+fn attachAneShim(module: *std.Build.Module, ane_shim: TpShim) void {
+    module.addImport("ane_dsv41", ane_shim.mod);
+    module.linkLibrary(ane_shim.lib);
 }
 
 fn addMlxLib(b: *std.Build, module: *std.Build.Module) void {

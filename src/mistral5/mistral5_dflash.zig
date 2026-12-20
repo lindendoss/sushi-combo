@@ -11,6 +11,7 @@ const spec = @import("../spec_commit.zig");
 const fwd = @import("mistral5_forward.zig");
 const mtp = @import("mistral5_mtp.zig");
 const model_mod = @import("mistral5_model.zig");
+const shortlist = @import("mistral5_shortlist.zig");
 
 const Arr = api.Arr;
 const Model = model_mod.Model;
@@ -26,9 +27,9 @@ pub const BayesianSpecController = struct {
     alpha: f32 = 2.8,
     beta: f32 = 1.2,
     gamma: f32 = 0.88,
-    plain_ms: f32 = 19.2,
-    draft_ms: f32 = 3.8,
-    step_ms: f32 = 3.0,
+    plain_ms: f32 = 18.2,
+    draft_ms: f32 = 2.2,
+    step_ms: f32 = 2.6,
     rounds: u64 = 0,
     bypasses: u64 = 0,
     total_drafted: u64 = 0,
@@ -95,16 +96,27 @@ fn statsEnvOn() bool {
 }
 
 pub fn tapModeFromEnv() fwd.TapMode {
-    const raw = std.c.getenv("SUSHI_M5_DFLASH_TAP") orelse return .readout_norm;
+    const raw = std.c.getenv("SUSHI_M5_DFLASH_TAP") orelse return .next_attn_read;
     const s = std.mem.span(raw);
+    if (std.mem.eql(u8, s, "readout_norm") or std.mem.eql(u8, s, "norm")) return .readout_norm;
     if (std.mem.eql(u8, s, "readout_unnorm") or std.mem.eql(u8, s, "unnorm")) return .readout_unnorm;
     if (std.mem.eql(u8, s, "next_attn") or std.mem.eql(u8, s, "next_attn_read")) return .next_attn_read;
     if (std.mem.eql(u8, s, "stream0")) return .stream0;
-    return .readout_norm;
+    return .next_attn_read;
 }
 
-pub fn jaynesBypassEnabled() bool {
-    const raw = std.c.getenv("SUSHI_M5_DFLASH_JAYNES") orelse return true;
+const HeadMode = enum { shortlist, pick, full };
+
+fn headModeFromEnv() HeadMode {
+    const raw = std.c.getenv("SUSHI_M5_DFLASH_HEAD") orelse return .shortlist;
+    const s = std.mem.span(raw);
+    if (std.mem.eql(u8, s, "pick") or std.mem.eql(u8, s, "argmax")) return .pick;
+    if (std.mem.eql(u8, s, "full")) return .full;
+    return .shortlist;
+}
+
+pub fn jaynesTruncEnabled() bool {
+    const raw = std.c.getenv("SUSHI_M5_DFLASH_JAYNES_TRUNC") orelse return false;
     return raw[0] != 0 and raw[0] != '0';
 }
 
@@ -249,7 +261,7 @@ fn commitTaps(
     const eval_vec = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(eval_vec);
     r.dflash.ctx.?.appendEvalArrays(eval_vec);
-    try mlx.check(mlx.mlx_eval(eval_vec));
+    try mlx.check(mlx.mlx_async_eval(eval_vec));
 }
 
 fn probToLogit(p_in: f32) f32 {
@@ -311,24 +323,98 @@ fn draftImpl(
     const blk_hidden = try dflash_mod.forwardBlockPrefix(df, ctx, emb_3d, r.cache.pos, want_rows);
     defer _ = mlx.mlx_array_free(blk_hidden);
 
-    // 3. Project draft rows [1..want_rows] through Mistral-5's target lm_head (FAST6/FAST8/BF16).
+    // 3. Extract draft hidden rows [1..want_rows] -> [want_drafts, dim].
     const draft_h_3d = try api.slice(blk_hidden, &.{ 0, 1, 0 }, &.{ 1, @intCast(want_rows), dim_c }, &.{ 1, 1, 1 });
     defer api.free(draft_h_3d);
     const draft_h_2d = try api.reshape(draft_h_3d, &.{ @intCast(want_drafts), dim_c });
     defer api.free(draft_h_2d);
+    const has_xform = df.config.output_multiplier != 1.0 or df.config.logit_softcap > 0;
+
+    // 4a. Fast greedy draft paths (T = 0): avoid full 262K lm_head + argpartition via coarse2 shortlist!
+    if (sampling_opt == null) {
+        const hmode = headModeFromEnv();
+        if (hmode == .pick and want_drafts <= shortlist.max_slots) {
+            var picks: [shortlist.max_slots]shortlist.Pick = undefined;
+            try shortlist.pickDraftBatch(m, draft_h_2d, picks[0..want_drafts]);
+            var raw_probs: [mtp.depth]f32 = undefined;
+            for (0..want_drafts) |i| raw_probs[i] = 1.0 / (1.0 + @exp(-picks[i].conf));
+            const k_star = r.dflash.jaynes.chooseK(raw_probs[0..want_drafts]);
+            const k_use: usize = if (jaynesTruncEnabled()) (if (k_star == 0) 1 else @min(want_drafts, @max(k_star, 4))) else want_drafts;
+            r.dflash.last_drafted = k_use;
+            const out_ids = try m.allocator.alloc(u32, k_use + 1);
+            errdefer m.allocator.free(out_ids);
+            out_ids[0] = pending;
+            const out_conf = try m.allocator.alloc(f32, k_use);
+            errdefer m.allocator.free(out_conf);
+            for (0..k_use) |i| {
+                out_ids[i + 1] = picks[i].id;
+                out_conf[i] = picks[i].conf;
+            }
+            if (jaynesTruncEnabled() and k_star == 0) out_conf[0] = @min(out_conf[0], -2.5);
+            return .{ .allocator = m.allocator, .ids = out_ids, .conf = out_conf };
+        }
+        if (hmode == .shortlist and df.selector != null) {
+            if (try shortlist.shortlistCandidates(m, draft_h_2d)) |*cands_val| {
+                var cands = cands_val.*;
+                defer cands.deinit();
+                const ids_3d = try api.reshape(cands.ids, &.{ 1, @intCast(want_drafts), cands.groups });
+                defer api.free(ids_3d);
+                const raw_sc_3d = try api.reshape(cands.scores, &.{ 1, @intCast(want_drafts), cands.groups });
+                defer api.free(raw_sc_3d);
+                const sc_3d = if (has_xform)
+                    try dflash_mod.applyLogitTransforms(raw_sc_3d, df.config.output_multiplier, df.config.logit_softcap, m.s)
+                else
+                    try api.retain(raw_sc_3d);
+                defer api.free(sc_3d);
+
+                var prng = std.Random.DefaultPrng.init(0);
+                var path = try dflash_mod.selectPathFromCandidates(
+                    m.allocator,
+                    &df.selector.?,
+                    df.config.selector_top_k,
+                    blk_hidden,
+                    ids_3d,
+                    sc_3d,
+                    pending,
+                    0.0,
+                    prng.random(),
+                    m.s,
+                );
+                defer path.deinit(m.allocator);
+
+                const k_star = r.dflash.jaynes.chooseK(path.conf[0..want_drafts]);
+                const k_use: usize = if (jaynesTruncEnabled()) (if (k_star == 0) 1 else @min(want_drafts, @max(k_star, 4))) else want_drafts;
+                r.dflash.last_drafted = k_use;
+
+                const out_ids = try m.allocator.alloc(u32, k_use + 1);
+                errdefer m.allocator.free(out_ids);
+                out_ids[0] = pending;
+                @memcpy(out_ids[1 .. k_use + 1], path.ids[0..k_use]);
+
+                const out_conf = try m.allocator.alloc(f32, k_use);
+                errdefer m.allocator.free(out_conf);
+                for (0..k_use) |i| {
+                    out_conf[i] = probToLogit(path.conf[i]);
+                }
+                if (jaynesTruncEnabled() and k_star == 0) out_conf[0] = @min(out_conf[0], -2.5);
+                return .{ .allocator = m.allocator, .ids = out_ids, .conf = out_conf };
+            }
+        }
+    }
+
+    // Full vocab lm_head path (used for stochastic T > 0 exact rejection sampling or SUSHI_M5_DFLASH_HEAD=full).
     const raw_logits_2d = try m.lmHead(draft_h_2d);
     defer api.free(raw_logits_2d);
     const raw_logits_3d = try api.reshape(raw_logits_2d, &.{ 1, @intCast(want_drafts), @intCast(vocab) });
     defer api.free(raw_logits_3d);
 
-    const has_xform = df.config.output_multiplier != 1.0 or df.config.logit_softcap > 0;
     const draft_logits_3d = if (has_xform)
         try dflash_mod.applyLogitTransforms(raw_logits_3d, df.config.output_multiplier, df.config.logit_softcap, m.s)
     else
         try api.retain(raw_logits_3d);
     defer api.free(draft_logits_3d);
 
-    // 4a. Stochastic path (T > 0, e.g. Mistral 5's recommended T=1.0, min_p=0.005):
+    // 4b. Stochastic path (T > 0, e.g. Mistral 5's recommended T=1.0, min_p=0.005):
     // Returns exact `Draft.logits` for 100% mathematically lossless Leviathan rejection sampling.
     if (sampling_opt) |sampling| {
         const suppress: ?[]const bool = if (sampling.suppress_mask) |mask| try api.hostResult(bool, mask, null) else null;
@@ -348,12 +434,8 @@ fn draftImpl(
             raw_probs[i] = @floatCast(std.math.clamp(q.probOf(row, suppress, id), 1e-6, 1.0 - 1e-6));
         }
 
-        const k_star = if (jaynesBypassEnabled())
-            r.dflash.jaynes.chooseK(raw_probs[0..want_drafts])
-        else
-            want_drafts;
-        // Let Jaynes k* drive verify-bypass (k*==0) and upper cap, without starving high-acceptance chains.
-        const k_use: usize = if (k_star == 0) 1 else @min(want_drafts, @max(k_star, 4));
+        const k_star = r.dflash.jaynes.chooseK(raw_probs[0..want_drafts]);
+        const k_use: usize = if (jaynesTruncEnabled()) (if (k_star == 0) 1 else @min(want_drafts, @max(k_star, 4))) else want_drafts;
         r.dflash.last_drafted = k_use;
 
         const out_ids = try m.allocator.dupe(u32, chosen_ids[0 .. k_use + 1]);
@@ -361,10 +443,9 @@ fn draftImpl(
         const out_conf = try m.allocator.alloc(f32, k_use);
         errdefer m.allocator.free(out_conf);
         for (0..k_use) |i| {
-            const p_cal = r.dflash.jaynes.calibrate(raw_probs[i]);
-            out_conf[i] = probToLogit(p_cal);
+            out_conf[i] = probToLogit(raw_probs[i]);
         }
-        if (k_star == 0 and jaynesBypassEnabled()) out_conf[0] = @min(out_conf[0], -2.5);
+        if (jaynesTruncEnabled() and k_star == 0) out_conf[0] = @min(out_conf[0], -2.5);
         const out_logits = try m.allocator.dupe(f32, host_logits[0 .. k_use * vocab]);
         return .{
             .allocator = m.allocator,
@@ -374,7 +455,7 @@ fn draftImpl(
         };
     }
 
-    // 4b. Greedy path (T = 0): DFlash2 CandidateSelector pairwise path scoring + Jaynes k*.
+    // 4c. Full-vocab greedy path (`SUSHI_M5_DFLASH_HEAD=full`): CandidateSelector pairwise path scoring.
     if (df.selector) |*sel| {
         var prng = std.Random.DefaultPrng.init(0);
         var path = try dflash_mod.selectPath(
@@ -390,12 +471,8 @@ fn draftImpl(
         );
         defer path.deinit(m.allocator);
 
-        const k_star = if (jaynesBypassEnabled())
-            r.dflash.jaynes.chooseK(path.conf[0..want_drafts])
-        else
-            want_drafts;
-        // Let Jaynes k* drive verify-bypass (k*==0) while keeping wide candidates for high-confidence streaks.
-        const k_use: usize = if (k_star == 0) 1 else @min(want_drafts, @max(k_star, 4));
+        const k_star = r.dflash.jaynes.chooseK(path.conf[0..want_drafts]);
+        const k_use: usize = if (jaynesTruncEnabled()) (if (k_star == 0) 1 else @min(want_drafts, @max(k_star, 4))) else want_drafts;
         r.dflash.last_drafted = k_use;
 
         const out_ids = try m.allocator.alloc(u32, k_use + 1);
@@ -406,10 +483,9 @@ fn draftImpl(
         const out_conf = try m.allocator.alloc(f32, k_use);
         errdefer m.allocator.free(out_conf);
         for (0..k_use) |i| {
-            const p_cal = r.dflash.jaynes.calibrate(path.conf[i]);
-            out_conf[i] = probToLogit(p_cal);
+            out_conf[i] = probToLogit(path.conf[i]);
         }
-        if (k_star == 0 and jaynesBypassEnabled()) out_conf[0] = @min(out_conf[0], -2.5);
+        if (jaynesTruncEnabled() and k_star == 0) out_conf[0] = @min(out_conf[0], -2.5);
         return .{
             .allocator = m.allocator,
             .ids = out_ids,

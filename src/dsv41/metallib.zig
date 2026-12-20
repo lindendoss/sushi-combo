@@ -7,6 +7,7 @@ const custom = @import("../tensor/metallib_custom.zig");
 const metal_def = @import("../metal_def.zig");
 const hck = @import("../hc_kernels.zig");
 const qat = @import("dsv41_qat.zig");
+const ane_k = @import("dsv41_ane_kernels.zig");
 const k = @import("dsv41_kernels.zig");
 const mj = @import("dsv41_mla_joined.zig");
 const moe = @import("dsv41_moe.zig");
@@ -2847,6 +2848,25 @@ pub const specs: []const KernelSpec = &.{
             .{ .name = "T", .kind = .fc_dtype, .dtypes = &bf_f32 },
             .{ .name = "G", .kind = .fc_int },
             .{ .name = "MODE", .kind = .fc_int },
+        },
+    },
+    .{
+        .name = "dsv41_ane_pack_in",
+        .source = if (custom.is_codegen) ane_k.ANE_PACK_IN_SOURCE else "",
+        .inputs = &.{.{ .name = "x", .ty = fix(.bfloat16) }},
+        .outputs = &.{.{ .name = "dst", .ty = fix(.float16) }},
+    },
+    .{
+        .name = "dsv41_ane_add_out",
+        .source = if (custom.is_codegen) ane_k.ANE_ADD_OUT_SOURCE else "",
+        .inputs = &.{
+            .{ .name = "routed", .ty = par("IT") },
+            .{ .name = "ane_out", .ty = fix(.float16) },
+        },
+        .outputs = &.{.{ .name = "out", .ty = par("OT") }},
+        .params = &.{
+            .{ .name = "IT", .kind = .ct_dtype, .dtypes = &bf_f32 },
+            .{ .name = "OT", .kind = .ct_dtype, .dtypes = &bf_f32 },
         },
     },
 };

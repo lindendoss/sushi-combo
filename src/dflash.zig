@@ -1552,6 +1552,80 @@ pub fn selectPath(
         try mlx.check(mlx.mlx_astype(&unary_cast, unary, .float32, s));
         try mlx.check(mlx.mlx_contiguous(&unary_f32, unary_cast, false, s));
     }
+    return selectPathWithTopK(allocator, sel, m, k, blk_hidden, cands_i32, unary_f32, anchor_id, temperature, rand, s);
+}
+
+/// Fast shortlist-backed `CandidateSelector`: runs `argpartition` over `[1, m, G]` (`G = 1024`)
+/// instead of the full `[1, m, vocab]` (`262,144`), then maps top-K indices back through `cand_ids_3d`.
+pub fn selectPathFromCandidates(
+    allocator: std.mem.Allocator,
+    sel: *const Selector,
+    top_k: u32,
+    blk_hidden: mlx.mlx_array,
+    cand_ids_3d: mlx.mlx_array,
+    cand_scores_3d: mlx.mlx_array,
+    anchor_id: u32,
+    temperature: f32,
+    rand: std.Random,
+    s: mlx.mlx_stream,
+) !SelectedPath {
+    const cs_shape = mlx.getShape(cand_scores_3d);
+    const m: usize = @intCast(cs_shape[1]);
+    const g: c_int = cs_shape[2];
+    const k: usize = @min(@as(usize, top_k), @as(usize, @intCast(g)));
+    const hsh = mlx.getShape(blk_hidden);
+    std.debug.assert(hsh[1] == cs_shape[1] + 1);
+
+    var cands_i32 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(cands_i32);
+    var unary_f32 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(unary_f32);
+    {
+        var part = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(part);
+        try mlx.check(mlx.mlx_argpartition_axis(&part, cand_scores_3d, g - @as(c_int, @intCast(k)), 2, s));
+        var idx_raw = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(idx_raw);
+        const start = [_]c_int{ 0, 0, g - @as(c_int, @intCast(k)) };
+        const stop = [_]c_int{ 1, @intCast(m), g };
+        const strides = [_]c_int{ 1, 1, 1 };
+        try mlx.check(mlx.mlx_slice(&idx_raw, part, &start, 3, &stop, 3, &strides, 3, s));
+        var idx_i32 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(idx_i32);
+        try mlx.check(mlx.mlx_astype(&idx_i32, idx_raw, .int32, s));
+        var ids_taken = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(ids_taken);
+        try mlx.check(mlx.mlx_take_along_axis(&ids_taken, cand_ids_3d, idx_i32, 2, s));
+        var ids_cast = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(ids_cast);
+        try mlx.check(mlx.mlx_astype(&ids_cast, ids_taken, .int32, s));
+        try mlx.check(mlx.mlx_contiguous(&cands_i32, ids_cast, false, s));
+
+        var unary = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(unary);
+        try mlx.check(mlx.mlx_take_along_axis(&unary, cand_scores_3d, idx_i32, 2, s));
+        var unary_cast = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(unary_cast);
+        try mlx.check(mlx.mlx_astype(&unary_cast, unary, .float32, s));
+        try mlx.check(mlx.mlx_contiguous(&unary_f32, unary_cast, false, s));
+    }
+    return selectPathWithTopK(allocator, sel, m, k, blk_hidden, cands_i32, unary_f32, anchor_id, temperature, rand, s);
+}
+
+fn selectPathWithTopK(
+    allocator: std.mem.Allocator,
+    sel: *const Selector,
+    m: usize,
+    k: usize,
+    blk_hidden: mlx.mlx_array,
+    cands_i32: mlx.mlx_array,
+    unary_f32: mlx.mlx_array,
+    anchor_id: u32,
+    temperature: f32,
+    rand: std.Random,
+    s: mlx.mlx_stream,
+) !SelectedPath {
+    const hsh = mlx.getShape(blk_hidden);
 
     // ── Hidden projection over the draft rows ──
     var hidden_rows = mlx.mlx_array_new();

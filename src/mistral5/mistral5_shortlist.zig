@@ -556,6 +556,94 @@ fn pickRows(scores: A, ids: ?A, vocab: u32, out: []Pick) !void {
     for (out, tokens, conf) |*p, id, c| p.* = .{ .id = id, .conf = c };
 }
 
+pub const Candidates = struct {
+    ids: A,
+    scores: A,
+    groups: c_int,
+
+    pub fn deinit(self: *Candidates) void {
+        api.free(self.ids);
+        api.free(self.scores);
+    }
+};
+
+/// Fast draft-only `coarse2` + exact `rerankDraft` shortlist returning `[n, groups]` candidate vocab IDs
+/// (`uint32`) and their exact `lm_head` logits (`float32`), where `groups = 1024`. Returns `null` when
+/// the head codec does not support coarse2 or `SUSHI_LMHEAD_FULL=1` is set.
+pub fn shortlistCandidates(m: *Model, h: A) !?Candidates {
+    const o = m.weights.output;
+    const v: c_int = @intCast(m.config.vocab_size);
+    const d: c_int = @intCast(m.config.dim);
+    const n = try mlp.rows(h, d);
+    if (n <= 0) return error.TensorShape;
+    if (!supportsCoarse(o.mode, v, d) or @import("../io_util.zig").diagEnvOnCached(&full, "SUSHI_LMHEAD_FULL")) return null;
+    const pair = (try coarse(m, d, v)) orelse return null;
+    const groups = candidateCount(v);
+    const g1 = o.mode == .fast6_g1;
+    const promoted = if (g1) try api.astype(h, .float32) else api.none;
+    defer api.free(promoted);
+    const x = try fast8.rotateA16Rows(m.s, if (g1) promoted else h);
+    defer api.free(x);
+    const rounded = if (g1) try api.astype(x, .bfloat16) else api.none;
+    defer api.free(rounded);
+    const query = if (g1) rounded else x;
+    const rerank_x = if (o.mode == .bf16) h else x;
+    if (n <= max_slots) {
+        const ids_raw = if (n == 1) blk: {
+            var cfg: api.KernelConfig = .{ .grid = .{ 128 * groups, 1, 1 }, .group = .{ 128, 1, 1 } };
+            try cfg.addOutput(&.{groups}, .uint32);
+            break :blk try api.launch1(try mlp.kernel(specs[1]), &.{ query, pair[0], pair[1] }, &cfg);
+        } else try coarseBatch(query, pair, groups, n);
+        defer if (n == 1) api.free(ids_raw);
+        const ids_2d = if (n == 1) try api.reshape(ids_raw, &.{ 1, groups }) else ids_raw;
+        errdefer api.free(ids_2d);
+        const scores_raw = try rerankDraft(m, rerank_x, ids_raw, groups, n);
+        defer if (n == 1) api.free(scores_raw);
+        const scores_2d = if (n == 1) try api.reshape(scores_raw, &.{ 1, groups }) else scores_raw;
+        return .{ .ids = ids_2d, .scores = scores_2d, .groups = groups };
+    }
+    var ids_parts: [4]A = undefined;
+    var score_parts: [4]A = undefined;
+    var p_cnt: usize = 0;
+    errdefer for (0..p_cnt) |i| {
+        api.free(ids_parts[i]);
+        api.free(score_parts[i]);
+    };
+    var start: usize = 0;
+    const n_u: usize = @intCast(n);
+    while (start < n_u) {
+        const chunk: usize = @min(max_slots, n_u - start);
+        const q_sub = try @import("mistral5_model.zig").rows(query, start, start + chunk);
+        defer api.free(q_sub);
+        const rx_sub = try @import("mistral5_model.zig").rows(rerank_x, start, start + chunk);
+        defer api.free(rx_sub);
+        const cn: c_int = @intCast(chunk);
+        const ids_raw = if (cn == 1) blk: {
+            var cfg: api.KernelConfig = .{ .grid = .{ 128 * groups, 1, 1 }, .group = .{ 128, 1, 1 } };
+            try cfg.addOutput(&.{groups}, .uint32);
+            break :blk try api.launch1(try mlp.kernel(specs[1]), &.{ q_sub, pair[0], pair[1] }, &cfg);
+        } else try coarseBatch(q_sub, pair, groups, cn);
+        defer if (cn == 1) api.free(ids_raw);
+        const ids_2d = if (cn == 1) try api.reshape(ids_raw, &.{ 1, groups }) else ids_raw;
+        errdefer api.free(ids_2d);
+        const scores_raw = try rerankDraft(m, rx_sub, ids_raw, groups, cn);
+        defer if (cn == 1) api.free(scores_raw);
+        const scores_2d = if (cn == 1) try api.reshape(scores_raw, &.{ 1, groups }) else scores_raw;
+        ids_parts[p_cnt] = ids_2d;
+        score_parts[p_cnt] = scores_2d;
+        p_cnt += 1;
+        start += chunk;
+    }
+    const ids_cat = try api.concat(ids_parts[0..p_cnt], 0);
+    errdefer api.free(ids_cat);
+    const scores_cat = try api.concat(score_parts[0..p_cnt], 0);
+    for (0..p_cnt) |i| {
+        api.free(ids_parts[i]);
+        api.free(score_parts[i]);
+    }
+    return .{ .ids = ids_cat, .scores = scores_cat, .groups = groups };
+}
+
 pub fn pickDraftBatch(m: *Model, h: A, out: []Pick) !void {
     const o = m.weights.output;
     const v: c_int = @intCast(m.config.vocab_size);

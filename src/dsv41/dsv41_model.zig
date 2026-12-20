@@ -36,6 +36,8 @@ const tp = @import("../tp.zig");
 const w_mod = @import("dsv41_weights.zig");
 const mla = @import("dsv41_mla.zig");
 const moe_mod = @import("dsv41_moe.zig");
+const dsv41_ane = @import("dsv41_ane.zig");
+const dsv41_amx = @import("dsv41_amx.zig");
 
 const A = sc_mod.A;
 const S = sc_mod.S;
@@ -730,6 +732,8 @@ pub const Model = struct {
     }
 
     pub fn deinit(self: *Model) void {
+        dsv41_amx.deinitGlobal(self.gpa);
+        dsv41_ane.deinitGlobal(self.gpa);
         moe_mod.drainQuietly(self.pipeCtx(), null);
         if (self.adaptive_modes) |modes| modes.release(self);
         if (self.route_stats) |stats| {
@@ -1200,6 +1204,8 @@ pub fn init(gpa: std.mem.Allocator, cfg: Config, weights: *model_weights.Weights
     setWideArms(m);
     m.ced_split = c.cedSplit();
     if (opts.on_engine) _ = try m.ensurePlaceholder();
+    dsv41_ane.initForModel(gpa, c, m.layers, m.ced_split, s);
+    dsv41_amx.initForModel(gpa, c, m.layers, m.ced_split, s);
     return m;
 }
 

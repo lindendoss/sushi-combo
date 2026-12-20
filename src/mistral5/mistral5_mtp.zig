@@ -37,7 +37,7 @@ pub fn drafterDiag() @import("../drafter_rows.zig").Diag {
 pub fn soloCostPriors(xfm: *const Trunk) ?@import("../drafter_rows.zig").CostPriors {
     if (xfm.arch_state.mistral5.model) |m| {
         if (m.dflash != null) {
-            return .{ .plain_ms = 19.2, .step_ms = 3.0, .draft_ms = 3.8 };
+            return .{ .plain_ms = 18.2, .step_ms = 2.6, .draft_ms = 1.6 };
         }
     }
     if (!xfm.config.expert_resident) return null;

@@ -14,6 +14,7 @@ const stream_mod = @import("mistral5_stream.zig");
 const offload = @import("mistral5_offload.zig");
 const dflash_mod = @import("../dflash.zig");
 const m5_dflash = @import("mistral5_dflash.zig");
+const m5_ane = @import("mistral5_ane.zig");
 const expectError = @import("../test_expect.zig").expectError;
 const Arr = api.Arr;
 const Allocator = std.mem.Allocator;
@@ -481,10 +482,12 @@ pub const Model = struct {
             },
         };
         w.* = remaining;
+        m5_ane.initForModel(m.allocator, &m.config, m.weights.blocks, m.s);
         return m;
     }
 
     pub fn deinit(self: *Model) void {
+        m5_ane.deinitGlobal(self.allocator);
         self.own.deinit();
         if (self.dflash) |df| {
             df.deinit();
@@ -680,10 +683,10 @@ pub const Model = struct {
     fn updateHistory(self: *Model, r: *Request, emb: Arr, h: Arr, n: usize, rest: usize, comptime predict: anytype) !void {
         if (r.verify) |*v| {
             // Both forward outputs are immutable through finish or abort.
-            if (r.mtp_enabled) v.emb_seq = try api.retain(emb);
+            if (r.mtp_enabled and self.dflash == null) v.emb_seq = try api.retain(emb);
             v.hidden_seq = try api.retain(h);
             v.recorded = true;
-        } else if (r.mtp_enabled) {
+        } else if (r.mtp_enabled and self.dflash == null) {
             if (n == 1 and !(self.plain_keep_hidden and r.plain_keep_hidden)) {
                 return discardHandover(r);
             }
@@ -767,7 +770,9 @@ pub const Model = struct {
         const v = &r.verify.?;
         const pos = try v.commitPos(accepted);
         try m5_dflash.finishVerify(self, r, accepted, v.mark_pos);
-        try self.primeAt(r, v.mark_pos, v.emb_seq, v.hidden_seq, accepted + 1, 0, predict);
+        if (self.dflash == null) {
+            try self.primeAt(r, v.mark_pos, v.emb_seq, v.hidden_seq, accepted + 1, 0, predict);
+        }
         // Once a prefix has been replayed in place, abort cannot undo it.
         errdefer r.reset();
         for (r.cache.gdpSlice(), 0..) |*layer, slot| {

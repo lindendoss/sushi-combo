@@ -17,6 +17,7 @@ const mla = @import("dsv41_mla.zig");
 const moe = @import("dsv41_moe.zig");
 const exl3 = @import("sushi_exl3");
 const engram = @import("dsv41_engram.zig");
+const dsv41_amx = @import("dsv41_amx.zig");
 const sc_mod = @import("dsv41_scope.zig");
 const A = sc_mod.A;
 const ci = sc_mod.ci;
@@ -381,5 +382,6 @@ fn wideAttention(sc: *Scope, m: *const model.Model, li: usize, h: A, segs: []con
     const oa = ly.wo_a.stq.?;
     const side = try exl3.linear.linearGroupedRows(sc.s, heads, oa.p, oa.dec, .{ .rows = sc.rows, .decoded_billed = true, .decoded_max_weights = 1 << 26 });
     const mid = if (side) |sd| try sc.keep(sd) else try sc.reshape(try sc.transpose(try oa.applyGrouped(sc, heads), &.{ 1, 0, 2 }), &.{ ci(total), -1 });
+    if (try dsv41_amx.trySplitWoB(sc, li, ly.wo_b, mid)) |y| return y;
     return ly.wo_b.apply(sc, mid);
 }

@@ -20,6 +20,7 @@ fn packedWords(w: Arr) !Arr {
 
 const fast6 = @import("../fast6_dense.zig");
 const fast8 = @import("../fast8_dense.zig");
+const m5_ane = @import("mistral5_ane.zig");
 
 pub fn linear(o: *Ops, x: Arr, w: W.DenseLin) !Arr {
     return o.own(switch (w.mode) {
@@ -111,6 +112,7 @@ const Block = struct {
     streams: Arr,
     w: *const W.BlockW,
     slot: usize,
+    layer_i: usize = 0,
     mixer: ?Arr = null,
 
     fn reader(self: *Block, logits: Arr, weight: Arr) wide.Read {
@@ -204,6 +206,15 @@ const Block = struct {
 
     fn moe(self: *Block, shortcut: Arr, sink: anytype) !void {
         const w = self.w.ffn.moe;
+        const n_rows = api.getShape(self.streams)[0];
+        if (@TypeOf(sink) == @TypeOf(null) and m5_ane.canOffload(self.o.s, self.layer_i, n_rows, self.c.dim)) {
+            const shared_in = try self.ffnInput(false);
+            const ane_seq = try m5_ane.beginShared(self.o.s, self.layer_i, shared_in);
+            const routed = try expertsRoutedOnly(self.o, w, shortcut, self.c, self.stream);
+            const combined = try self.o.own(try m5_ane.finishAddShared(self.o.s, routed, ane_seq));
+            try self.write(self.w.ffn_connection.?, combined, null);
+            return;
+        }
         const shared_qa: ?fast6.QuantizedActivation = if (canFuseQuantStreams(self.streams, w.shared_experts.w1))
             try self.ffnInputQuantized()
         else
@@ -330,7 +341,7 @@ fn run(m: *model.Model, r: *model.Request, groups: ?[]const Group, embeddings: A
         var o: Ops = .{ .s = m.s };
         defer o.deinit();
         const cursor = if (spec.mixer == .gdp) &gdp_idx else &dsa_idx;
-        var b: Block = .{ .o = &o, .r = r, .batch = groups, .c = &m.config, .stream = m.stream, .streams = streams, .w = weights, .slot = cursor.* };
+        var b: Block = .{ .o = &o, .r = r, .batch = groups, .c = &m.config, .stream = m.stream, .streams = streams, .w = weights, .slot = cursor.*, .layer_i = layer_i };
         try block(&b, spec.ffn, sink);
         cursor.* += 1;
         if (tap) |t| {
@@ -638,6 +649,23 @@ pub fn experts(o: *Ops, w: W.LatentMoeW, shared: Arr, shortcut: Arr, c: *const c
 
 pub fn expertsRotated(o: *Ops, w: W.LatentMoeW, shared: Arr, shortcut: Arr, c: *const cfg.Config, stream: ?*stream_mod.StreamEngine, shared_rotated: bool) !moe_mod.Result {
     return expertsImpl(null, o, w, shared, null, shortcut, c, stream, shared_rotated);
+}
+
+fn expertsRoutedOnly(o: *Ops, w: W.LatentMoeW, shortcut: Arr, c: *const cfg.Config, stream: ?*stream_mod.StreamEngine) !Arr {
+    const logits = try o.own(try moe_mod.gateLogits(shortcut, w.gate.weight));
+    const latent = try linear(o, shortcut, w.routed_expert_down_proj);
+    const route_opts: moe_mod.RouteOpts = .{
+        .bias_on_score = c.moe.bias_on_score,
+        .routed_scale = c.moe.routed_scale,
+        .top_k = c.moe.top_k,
+        .clamp_scale = c.clamp_scale,
+    };
+    const rot_up = w.bank != .streamed and canFuseRotate(latent, w.routed_expert_up_proj);
+    const y = try o.own(switch (w.bank) {
+        .streamed => |moe_idx| try (stream orelse return error.MissingExpertStream).routedLatent(moe_idx, latent, logits, w.router_biases, w.routed_expert_norm, c.norm_eps, route_opts),
+        .dense, .ragged, .pair1 => try moe_mod.routedLatentRotated(latent, logits, w.router_biases, w.bank, w.routed_expert_norm, c.norm_eps, route_opts, rot_up),
+    });
+    return linearMaybeRotated(o, y, w.routed_expert_up_proj, rot_up);
 }
 
 fn expertsImpl(sink: anytype, o: *Ops, w: W.LatentMoeW, shared: Arr, shared_qa: ?fast6.QuantizedActivation, shortcut: Arr, c: *const cfg.Config, stream: ?*stream_mod.StreamEngine, shared_rotated: bool) !moe_mod.Result {
