@@ -273,23 +273,28 @@ test "cli: NemoChonk catalog defaults, recommendations and pull tiers" {
     if (comptime !@hasField(@import("arch/registry.zig").Tag, "mistral5")) return error.SkipZigTest;
     var buf: [256]u8 = undefined;
     try testing.expectEqualStrings("beamster/NemoChonk-Nano-95B-A7B-Preview-Sushi", resolveShortName("nemochonk-nano").?.repo);
-    try testing.expectEqualStrings("beamster/NemoChonk-Nano-95B-A7B-Preview-Sushi", resolveShortName("nemochonk-nano:fast6").?.repo);
+    try testing.expectEqualStrings("beamster/NemoChonk-Nano-95B-A7B-Preview-Sushi", resolveShortName("nemochonk-nano:lossless").?.repo);
     try testing.expectEqualStrings("beamster/NemoChonk-Nano-95B-A7B-Preview-Sushi-STQ-2bpw", resolveShortName("nemochonk-nano:2bpw").?.repo);
+    try testing.expectEqualStrings("beamster/NemoChonk-Nano-95B-A7B-Preview-Sushi-STQ-2.75bpw", resolveShortName("nemochonk-nano:2.75bpw").?.repo);
     try testing.expect(recommendedAlias("nemochonk-nano", 31) == null);
     try testing.expectEqualStrings("2bpw", recommendedAlias("nemochonk-nano", 32).?.tag);
-    try testing.expectEqualStrings("2bpw", recommendedAlias("nemochonk-nano", 48).?.tag);
-    try testing.expectEqualStrings("fast6", recommendedAlias("nemochonk-nano", 64).?.tag);
+    try testing.expectEqualStrings("2bpw", recommendedAlias("nemochonk-nano", 47).?.tag);
+    try testing.expectEqualStrings("2.75bpw", recommendedAlias("nemochonk-nano", 48).?.tag);
+    try testing.expectEqualStrings("2.75bpw", recommendedAlias("nemochonk-nano", 63).?.tag);
+    try testing.expectEqualStrings("lossless", recommendedAlias("nemochonk-nano", 64).?.tag);
     try testing.expect(tierWarning(&buf, "beamster/NemoChonk-Nano-95B-A7B-Preview-Sushi-STQ-2bpw", 31) != null);
     try testing.expect(tierWarning(&buf, "beamster/NemoChonk-Nano-95B-A7B-Preview-Sushi-STQ-2bpw", 32) == null);
+    try testing.expect(tierWarning(&buf, "beamster/NemoChonk-Nano-95B-A7B-Preview-Sushi-STQ-2.75bpw", 47) != null);
+    try testing.expect(tierWarning(&buf, "beamster/NemoChonk-Nano-95B-A7B-Preview-Sushi-STQ-2.75bpw", 48) == null);
     try testing.expect(tierWarning(&buf, "beamster/NemoChonk-Nano-95B-A7B-Preview-Sushi", 63) != null);
     try testing.expect(tierWarning(&buf, "beamster/NemoChonk-Nano-95B-A7B-Preview-Sushi", 64) == null);
     try testing.expectEqualStrings("beamster/NemoChonk-Flash-422B-A24B-Preview-Sushi", resolveShortName("nemochonk-flash").?.repo);
-    try testing.expectEqualStrings("beamster/NemoChonk-Flash-422B-A24B-Preview-Sushi", resolveShortName("nemochonk-flash:fast6").?.repo);
+    try testing.expectEqualStrings("beamster/NemoChonk-Flash-422B-A24B-Preview-Sushi", resolveShortName("nemochonk-flash:lossless").?.repo);
     try testing.expectEqualStrings("beamster/NemoChonk-Flash-422B-A24B-Preview-Sushi-STQ-2.4bpw", resolveShortName("nemochonk-flash:2.4bpw").?.repo);
     try testing.expect(recommendedAlias("nemochonk-flash", 127) == null);
     try testing.expectEqualStrings("2.4bpw", recommendedAlias("nemochonk-flash", 128).?.tag);
     try testing.expectEqualStrings("2.4bpw", recommendedAlias("nemochonk-flash", 192).?.tag);
-    try testing.expectEqualStrings("fast6", recommendedAlias("nemochonk-flash", 256).?.tag);
+    try testing.expectEqualStrings("lossless", recommendedAlias("nemochonk-flash", 256).?.tag);
     try testing.expect(tierWarning(&buf, "beamster/NemoChonk-Flash-422B-A24B-Preview-Sushi-STQ-2.4bpw", 127) != null);
     try testing.expect(tierWarning(&buf, "beamster/NemoChonk-Flash-422B-A24B-Preview-Sushi-STQ-2.4bpw", 128) == null);
     try testing.expect(tierWarning(&buf, "beamster/NemoChonk-Flash-422B-A24B-Preview-Sushi", 127) != null);
@@ -453,6 +458,41 @@ test "list: a pack the API does not return is listed as not yet published, witho
     try testing.expect(std.mem.indexOf(u8, w.buffered(), "(not yet published)") == std.mem.lastIndexOf(u8, w.buffered(), "(not yet published)"));
 }
 
+test "list and pull: deprecated packs carry [leaving in 2.0] and sushi@1 guidance while kept packs stay clean" {
+    var rows: [aliases.len]CatalogRow = undefined;
+    var any_dep = false;
+    var warn_buf: [384]u8 = undefined;
+    for (aliases, 0..) |a, i| {
+        rows[i] = .{ .alias = a, .size = (@as(u64, i) + 1) << 30, .downloaded = false };
+        if (a.deprecated_in_v2) {
+            any_dep = true;
+            const wmsg = cli.deprecationWarning(&warn_buf, a.repo).?;
+            try testing.expect(std.mem.indexOf(u8, wmsg, "Sushi 2.0") != null);
+            try testing.expect(std.mem.indexOf(u8, wmsg, "sushi@1") != null);
+            try testing.expect(std.mem.indexOf(u8, wmsg, "sushi1") != null);
+        } else {
+            try testing.expect(cli.deprecationWarning(&warn_buf, a.repo) == null);
+        }
+    }
+    var buf: [4096]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    try writeCatalog(&w, 96, &rows);
+    const out = w.buffered();
+    for (aliases) |a| {
+        var name_buf: [64]u8 = undefined;
+        const prefix = try std.fmt.bufPrint(&name_buf, "{s}:{s}", .{ a.name, a.tag });
+        var lines = std.mem.splitScalar(u8, out, '\n');
+        var matched = false;
+        while (lines.next()) |line| {
+            if (!std.mem.startsWith(u8, line, prefix)) continue;
+            matched = true;
+            try testing.expectEqual(a.deprecated_in_v2, std.mem.indexOf(u8, line, "[leaving in 2.0]") != null);
+        }
+        try testing.expect(matched);
+    }
+    try testing.expectEqual(any_dep, std.mem.indexOf(u8, out, "brew install beamivalice/tap/sushi@1") != null);
+}
+
 test "pull: Hugging Face's 401/403/404 mean a missing repo, other failures mean try later" {
     try testing.expect(statusKind(200) == .ok);
     try testing.expect(statusKind(401) == .not_found);
@@ -492,7 +532,7 @@ test "list on a 64 GB Mac: sizes, downloaded, verdicts, and one pack recommended
             dsv41 = true;
         } else if (std.mem.startsWith(u8, line, "hy4-flash:2.25bpw")) {
             hy4 = true;
-        } else if (std.mem.startsWith(u8, line, "nemochonk-nano:fast6")) nano = true;
+        } else if (std.mem.startsWith(u8, line, "nemochonk-nano:lossless")) nano = true;
     }
     try testing.expect(qwen and qwen4_35b and dsv41 and hy4);
     const has_nano = @hasField(@import("arch/registry.zig").Tag, "mistral5");
@@ -543,6 +583,7 @@ test "list on 16 GB, 24 GB and 32 GB Macs: recommends one pack per family indepe
         var recommended: usize = 0;
         var qwen38_2bpw = false;
         var qwen4_4bpw = false;
+        var nano_2bpw = false;
         while (lines.next()) |line| {
             if (std.mem.indexOf(u8, line, "<- recommended") == null) continue;
             recommended += 1;
@@ -552,10 +593,15 @@ test "list on 16 GB, 24 GB and 32 GB Macs: recommends one pack per family indepe
             } else if (std.mem.startsWith(u8, line, "qwen4-35b-a3b:4bpw")) {
                 qwen4_4bpw = true;
                 try testing.expect(std.mem.indexOf(u8, line, "fits") != null);
+            } else if (std.mem.startsWith(u8, line, "nemochonk-nano:2bpw")) {
+                nano_2bpw = true;
+                try testing.expect(std.mem.indexOf(u8, line, "fits") != null);
             }
         }
+        const has_nano = @hasField(@import("arch/registry.zig").Tag, "mistral5");
         try testing.expect(qwen38_2bpw and qwen4_4bpw);
-        try testing.expectEqual(@as(usize, 2), recommended);
+        try testing.expectEqual(has_nano, nano_2bpw);
+        try testing.expectEqual(@as(usize, if (has_nano) 3 else 2), recommended);
     }
 }
 
@@ -588,8 +634,8 @@ test "cli: every short name is a published Sushi pack" {
             std.mem.startsWith(u8, a.repo, "beamster/Qwen4-35B-A3B-Sushi-STQ-") or
             std.mem.startsWith(u8, a.repo, "beamster/GLM-5.3-Flash-Sushi-") or
             std.mem.startsWith(u8, a.repo, "beamster/DeepSeek-V4.1-Flash-1214-Sushi-STQ-") or
-            std.mem.eql(u8, a.repo, "beamster/NemoChonk-Nano-95B-A7B-Preview-Sushi") or
-            std.mem.eql(u8, a.repo, "beamster/NemoChonk-Flash-422B-A24B-Preview-Sushi") or
+            std.mem.startsWith(u8, a.repo, "beamster/NemoChonk-Nano-95B-A7B-Preview-Sushi") or
+            std.mem.startsWith(u8, a.repo, "beamster/NemoChonk-Flash-422B-A24B-Preview-Sushi") or
             std.mem.startsWith(u8, a.repo, "beamster/Hy4-Flash-Sushi-STQ-"));
     }
 }
@@ -1459,7 +1505,18 @@ test "list: a downloaded pack with a newer published revision gets an update lin
     var w = std.Io.Writer.fixed(&buf);
     try writeCatalog(&w, 96, &rows);
     const out = w.buffered();
-    try testing.expect(std.mem.endsWith(u8, out, "  update available: 2.0 (you have 1.0) — sushi pull example-pack\n"));
+    var name_buf: [64]u8 = undefined;
+    const last = aliases[aliases.len - 1];
+    const last_prefix = try std.fmt.bufPrint(&name_buf, "{s}:{s} ", .{ last.name, last.tag });
+    var lines = std.mem.splitScalar(u8, out, '\n');
+    var saw_row = false;
+    while (lines.next()) |line| {
+        if (!std.mem.startsWith(u8, line, last_prefix)) continue;
+        saw_row = true;
+        try testing.expectEqualStrings("  update available: 2.0 (you have 1.0) — sushi pull example-pack", lines.next().?);
+        break;
+    }
+    try testing.expect(saw_row);
     try testing.expectEqual(std.mem.indexOf(u8, out, "update available"), std.mem.lastIndexOf(u8, out, "update available"));
 }
 
@@ -2329,4 +2386,103 @@ test "R3A-04: parseReplLine guards out-of-range predicted_ms before u64 cast" {
     defer ok_delta.deinit(a);
     try testing.expectEqualStrings("ok", ok_delta.content);
     try testing.expectEqual(@as(u64, 12_500_000), ok_delta.stats.eval_duration_ns);
+}
+
+test "dual budget CLI: --weight-budget-gb parses, composes with --memory-budget-gb, rejects duplicate ssd and W > M, and decouples launch locks" {
+    const cli_flags = @import("cli_flags.zig");
+    const streaming_budget = @import("billing/budget.zig");
+    const a = testing.allocator;
+    const io = testing.io;
+    const saved_locks = model_settings.launch_locks;
+    defer model_settings.launch_locks = saved_locks;
+    const base_ctx: cli_flags.ValidationContext = .{ .in_process = false, .has_run_model_dir = false, .use_default_models_root = false };
+
+    // 1. Valid --weight-budget-gb parses cleanly.
+    for ([_]struct { text: []const u8, want: u32 }{
+        .{ .text = "0.1", .want = 1 },
+        .{ .text = "40", .want = 400 },
+        .{ .text = "40.5", .want = 405 },
+        .{ .text = "512.0", .want = 5120 },
+    }) |c| {
+        const parsed = cli_flags.tryParseLaunchArgs(a, io, &.{ "sushi", "--weight-budget-gb", c.text }, 1).ok;
+        try testing.expectEqual(c.want, parsed.weight_budget_tenths);
+        try testing.expect(parsed.weight_budget_given);
+    }
+
+    // 2. Invalid/missing --weight-budget-gb refused.
+    for ([_][]const u8{ "0", "512.1", "40.25", "abc", "-1", "40." }) |bad| {
+        const r = cli_flags.tryParseLaunchArgs(a, io, &.{ "sushi", "--weight-budget-gb", bad }, 1);
+        try testing.expect(r == .refused);
+        try testing.expectEqual(cli_flags.ParseDiagnostic.Kind.bad_value, r.refused.kind);
+        try testing.expect(std.mem.indexOf(u8, r.refused.message(), "--weight-budget-gb") != null);
+    }
+    try testing.expect(cli_flags.tryParseLaunchArgs(a, io, &.{ "sushi", "--weight-budget-gb" }, 1) == .refused);
+
+    // 3. Composable M + W succeeds when W <= M (including equality and legacy --ssd-budget-gb).
+    {
+        model_settings.launch_locks = .{};
+        var p = cli_flags.tryParseLaunchArgs(a, io, &.{ "sushi", "--model", "/m", "--serve", "--memory-budget-gb", "53", "--weight-budget-gb", "40.5" }, 1).ok;
+        try testing.expect(cli_flags.tryValidateAndFinalize(a, io, &p, base_ctx) == .ok);
+        try testing.expectEqualStrings("53", model_settings.launch_locks.model("memory_budget_gb").?.text());
+        try testing.expectEqualStrings("40.5", model_settings.launch_locks.model("weight_budget_gb").?.text());
+        try testing.expectEqualStrings("--weight-budget-gb 40.5", model_settings.launch_locks.model("ssd_budget_gb").?.text());
+    }
+    {
+        model_settings.launch_locks = .{};
+        var p = cli_flags.tryParseLaunchArgs(a, io, &.{ "sushi", "--model", "/m", "--serve", "--memory-budget-gb", "45", "--weight-budget-gb", "45" }, 1).ok;
+        try testing.expect(cli_flags.tryValidateAndFinalize(a, io, &p, base_ctx) == .ok);
+    }
+    {
+        model_settings.launch_locks = .{};
+        var p = cli_flags.tryParseLaunchArgs(a, io, &.{ "sushi", "--model", "/m", "--serve", "--memory-budget-gb", "53", "--ssd-budget-gb", "40" }, 1).ok;
+        try testing.expect(cli_flags.tryValidateAndFinalize(a, io, &p, base_ctx) == .ok);
+        try testing.expectEqualStrings("53", model_settings.launch_locks.model("memory_budget_gb").?.text());
+        try testing.expectEqualStrings("40", model_settings.launch_locks.model("ssd_budget_gb").?.text());
+        try testing.expectEqualStrings("--ssd-budget-gb 40", model_settings.launch_locks.model("weight_budget_gb").?.text());
+    }
+
+    // 4. --weight-budget-gb + --ssd-budget-gb is refused as duplicate.
+    {
+        var p = cli_flags.tryParseLaunchArgs(a, io, &.{ "sushi", "--model", "/m", "--serve", "--weight-budget-gb", "40.5", "--ssd-budget-gb", "40" }, 1).ok;
+        const v = cli_flags.tryValidateAndFinalize(a, io, &p, base_ctx);
+        try testing.expect(v == .refused);
+        try testing.expectEqual(cli_flags.ParseDiagnostic.Kind.conflict, v.refused.kind);
+        try testing.expectEqualStrings(streaming_budget.budget_flags_conflict_msg, v.refused.message());
+    }
+
+    // 5. W > M is refused for both --weight-budget-gb and legacy --ssd-budget-gb.
+    {
+        var p = cli_flags.tryParseLaunchArgs(a, io, &.{ "sushi", "--model", "/m", "--serve", "--memory-budget-gb", "40", "--weight-budget-gb", "42.5" }, 1).ok;
+        const v = cli_flags.tryValidateAndFinalize(a, io, &p, base_ctx);
+        try testing.expect(v == .refused);
+        try testing.expectEqual(cli_flags.ParseDiagnostic.Kind.conflict, v.refused.kind);
+        try testing.expectEqualStrings("--weight-budget-gb (42.5) cannot exceed --memory-budget-gb (40)", v.refused.message());
+    }
+    {
+        var p = cli_flags.tryParseLaunchArgs(a, io, &.{ "sushi", "--model", "/m", "--serve", "--memory-budget-gb", "40", "--ssd-budget-gb", "42" }, 1).ok;
+        const v = cli_flags.tryValidateAndFinalize(a, io, &p, base_ctx);
+        try testing.expect(v == .refused);
+        try testing.expectEqual(cli_flags.ParseDiagnostic.Kind.conflict, v.refused.kind);
+        try testing.expectEqualStrings("--ssd-budget-gb (42) cannot exceed --memory-budget-gb (40)", v.refused.message());
+    }
+
+    // 6. Launch locks decouple memory_budget_gb from weight_budget_gb / ssd_budget_gb.
+    model_settings.launch_locks = .{};
+    cli_flags.pinLaunchFlags(.{ .ctx_size = 0, .kv_quant = null, .mtp = null, .vision = null, .models_dir = null, .no_update_check = false, .memory_budget_tenths = 530 });
+    try testing.expect(model_settings.launch_locks.model("memory_budget_gb").?.set);
+    try testing.expectEqualStrings("53", model_settings.launch_locks.model("memory_budget_gb").?.text());
+    try testing.expect(!model_settings.launch_locks.model("weight_budget_gb").?.set);
+    try testing.expect(!model_settings.launch_locks.model("ssd_budget_gb").?.set);
+
+    model_settings.launch_locks = .{};
+    cli_flags.pinLaunchFlags(.{ .ctx_size = 0, .kv_quant = null, .mtp = null, .vision = null, .models_dir = null, .no_update_check = false, .weight_budget_tenths = 405 });
+    try testing.expect(!model_settings.launch_locks.model("memory_budget_gb").?.set);
+    try testing.expectEqualStrings("40.5", model_settings.launch_locks.model("weight_budget_gb").?.text());
+    try testing.expectEqualStrings("--weight-budget-gb 40.5", model_settings.launch_locks.model("ssd_budget_gb").?.text());
+
+    model_settings.launch_locks = .{};
+    cli_flags.pinLaunchFlags(.{ .ctx_size = 0, .kv_quant = null, .mtp = null, .vision = null, .models_dir = null, .no_update_check = false, .ssd_budget_bytes = 40 << 30 });
+    try testing.expect(!model_settings.launch_locks.model("memory_budget_gb").?.set);
+    try testing.expectEqualStrings("40", model_settings.launch_locks.model("ssd_budget_gb").?.text());
+    try testing.expectEqualStrings("--ssd-budget-gb 40", model_settings.launch_locks.model("weight_budget_gb").?.text());
 }

@@ -226,8 +226,9 @@ pub fn prepareMeshReceives(peers: []const MeshPeer, rank: usize, chunks: usize, 
     }
 }
 
-/// One padded payload to each of three peers, then a rank-ordered BF16 sum or a gather.
+/// One padded payload to each peer (TP3 or TP4), then a rank-ordered BF16 sum or a gather.
 pub fn exchangeFour(comptime op: enum { bf16_sum, gather }, host: FourExchangeHost, w: usize, input: []const u8, out: [*]u8) !void {
+    std.debug.assert(host.peers.len == 3 or host.peers.len == 4);
     try host.drain_wire_sends_fn(host.ctx, w);
     const local = host.send_buf_slice_fn(host.ctx, w, 0);
     if (!fitsFourExchange(input.len, local.len)) return error.JacclSendTooLarge;
@@ -244,8 +245,12 @@ pub fn exchangeFour(comptime op: enum { bf16_sum, gather }, host: FourExchangeHo
         parts[p] = conn.recv_data_fn(conn.ctx, conn.popArrived().?.slot);
     }
     switch (op) {
-        .bf16_sum => c.ibv_shim_bf16_sum4(@ptrCast(@alignCast(parts[0])), @ptrCast(@alignCast(parts[1])), @ptrCast(@alignCast(parts[2])), @ptrCast(@alignCast(parts[3])), @ptrCast(@alignCast(out)), input.len / 2),
-        .gather => for (parts, 0..) |part, rank| @memcpy(out[rank * input.len ..][0..input.len], part[0..input.len]),
+        .bf16_sum => if (host.peers.len == 4) {
+            c.ibv_shim_bf16_sum4(@ptrCast(@alignCast(parts[0])), @ptrCast(@alignCast(parts[1])), @ptrCast(@alignCast(parts[2])), @ptrCast(@alignCast(parts[3])), @ptrCast(@alignCast(out)), input.len / 2);
+        } else {
+            c.ibv_shim_bf16_sum3(@ptrCast(@alignCast(parts[0])), @ptrCast(@alignCast(parts[1])), @ptrCast(@alignCast(parts[2])), @ptrCast(@alignCast(out)), input.len / 2);
+        },
+        .gather => for (0..host.peers.len) |rank| @memcpy(out[rank * input.len ..][0..input.len], parts[rank][0..input.len]),
     }
 }
 
@@ -424,7 +429,7 @@ pub fn sumFixed(
     input: []const u8,
     out: [*]u8,
 ) !void {
-    std.debug.assert(peers.len == 2 or peers.len == 4);
+    std.debug.assert(peers.len >= 2 and peers.len <= 4);
     std.debug.assert(tx_slot < PIPELINE);
     std.debug.assert(wire_bytes <= tx.num_bytes);
     std.debug.assert(input.len > 0 and (input.len & 1) == 0 and input.len <= wire_bytes);
@@ -476,6 +481,8 @@ pub fn sumFixed(
 
     if (peers.len == 4) {
         c.ibv_shim_bf16_sum4(parts[0], parts[1], parts[2], parts[3], @ptrCast(@alignCast(out)), input.len / 2);
+    } else if (peers.len == 3) {
+        c.ibv_shim_bf16_sum3(parts[0], parts[1], parts[2], @ptrCast(@alignCast(out)), input.len / 2);
     } else {
         const p0: [*]const u8 = @ptrCast(parts[0]);
         const p1: [*]const u8 = @ptrCast(parts[1]);
@@ -500,7 +507,7 @@ pub fn gatherFixed(
     input: []const u8,
     out: [*]u8,
 ) !void {
-    std.debug.assert(peers.len == 2 or peers.len == 4);
+    std.debug.assert(peers.len >= 2 and peers.len <= 4);
     std.debug.assert(tx_slot < PIPELINE);
     std.debug.assert(wire_bytes <= tx.num_bytes);
     std.debug.assert(input.len > 0 and input.len <= wire_bytes);

@@ -133,7 +133,7 @@ const JsonScanState = enum { normal, in_string, escape };
 /// Whether the JSON value `text` starts (`{` or `[`) is still open where the text ends: no bracket of it is left
 /// unclosed by a mismatch, and no closer of a call's own markup stands outside a string. A value the model ended with
 /// a closer after it is finished, however malformed; only one that runs to the end of the generation is cut.
-fn jsonValueOpenAtEnd(text: []const u8) bool {
+pub fn jsonValueOpenAtEnd(text: []const u8) bool {
     const v_quote: Vec16 = @splat('"');
     const v_bslash: Vec16 = @splat('\\');
     const v_lbrace: Vec16 = @splat('{');
@@ -241,24 +241,33 @@ pub fn appendBareJsonCalls(allocator: std.mem.Allocator, effective_text: []const
             array_probe = std.mem.trim(u8, array_probe[nl + 1 ..], " \t\n\r");
         }
     }
-    // Prose before the array: an array of objects starts at the `[` that leads the first `{`.
-    if (array_probe.len == 0 or array_probe[0] != '[') {
-        if (std.mem.indexOfScalar(u8, trimmed, '{')) |brace| {
-            var lead = brace;
-            while (lead > 0 and std.ascii.isWhitespace(trimmed[lead - 1])) lead -= 1;
-            if (lead > 0 and trimmed[lead - 1] == '[') array_probe = trimmed[lead - 1 ..];
+    // A numeric citation can label a separate array or object.
+    if (std.mem.startsWith(u8, array_probe, "[")) {
+        var end: usize = 1;
+        while (end < array_probe.len and std.ascii.isDigit(array_probe[end])) end += 1;
+        if (end > 1 and end < array_probe.len and array_probe[end] == ']') {
+            const rest = std.mem.trimStart(u8, array_probe[end + 1 ..], " \t\n\r");
+            if (rest.len > 0 and (rest[0] == '[' or rest[0] == '{')) array_probe = rest;
         }
     }
-    var array_cut: ?[]const u8 = null;
-    if (array_probe.len > 0 and array_probe[0] == '[') {
-        if (balancedJsonArray(array_probe)) |arr_body| {
-            try appendJsonToolCallArray(allocator, arr_body, calls, sink);
-        } else if (jsonValueOpenAtEnd(array_probe)) {
-            array_cut = try appendCompleteArrayElements(allocator, array_probe, calls, sink);
+    const brace_pos = std.mem.indexOfScalar(u8, trimmed, '{') orelse return null;
+    // Skip prose and bracketed labels, but let an enclosing array own the first
+    // object even when strings, scalars or nested arrays precede it.
+    var pos = @intFromPtr(array_probe.ptr) - @intFromPtr(trimmed.ptr);
+    while (pos < brace_pos) {
+        const start = std.mem.indexOfScalarPos(u8, trimmed[0..brace_pos], pos, '[') orelse break;
+        const tail = trimmed[start..];
+        if (balancedJsonArray(tail)) |arr_body| {
+            pos = start + arr_body.len;
+            if (pos <= brace_pos and tail.ptr != array_probe.ptr) continue;
+            switch (try appendJsonToolCallArray(allocator, arr_body, calls, sink)) {
+                .appended, .rejected_mixed => return null,
+                .not_json_array => continue,
+            }
         }
+        if (jsonValueOpenAtEnd(tail)) return appendCompleteArrayElements(allocator, tail, calls, sink);
+        break;
     }
-    if (calls.items.len > 0) return array_cut;
-    const brace_pos = std.mem.indexOf(u8, trimmed, "{") orelse return null;
     const json_start = trimmed[brace_pos..];
     // Snap the first balanced object so trailing garbage can't poison
     // the parse — models without a trained tool format (Gemma 3) emit
@@ -278,7 +287,7 @@ pub fn appendBareJsonCalls(allocator: std.mem.Allocator, effective_text: []const
 
 /// The elements of an array that never closed, up to the one the text cut: the complete ones are appended (as
 /// `appendJsonToolCallArray` does, all or none), and the cut one's text from its `{` on is returned.
-fn appendCompleteArrayElements(allocator: std.mem.Allocator, array: []const u8, calls: *std.ArrayList(ParsedToolCall), sink: NoteSink) !?[]const u8 {
+pub fn appendCompleteArrayElements(allocator: std.mem.Allocator, array: []const u8, calls: *std.ArrayList(ParsedToolCall), sink: NoteSink) !?[]const u8 {
     var i: usize = 1;
     var complete_end: usize = 1;
     var cut: ?[]const u8 = null;
@@ -296,9 +305,7 @@ fn appendCompleteArrayElements(allocator: std.mem.Allocator, array: []const u8, 
     if (complete_end > 1) {
         const closed = try std.mem.concat(allocator, u8, &.{ array[0..complete_end], "]" });
         defer allocator.free(closed);
-        const before = calls.items.len;
-        try appendJsonToolCallArray(allocator, closed, calls, sink);
-        if (calls.items.len == before) return null;
+        if (try appendJsonToolCallArray(allocator, closed, calls, sink) != .appended) return null;
     }
     return cut;
 }
@@ -407,7 +414,7 @@ fn completeUnbalancedJsonObject(allocator: std.mem.Allocator, content: []const u
 /// Snap a balanced JSON array starting at the first `[`. Mirrors
 /// balancedJsonObject: string/escape aware, tracks BOTH bracket kinds so
 /// objects nested in the array can't fool the depth count.
-fn balancedJsonArray(content: []const u8) ?[]const u8 {
+pub fn balancedJsonArray(content: []const u8) ?[]const u8 {
     const trimmed = std.mem.trim(u8, content, " \t\n\r");
     const start = std.mem.indexOfScalar(u8, trimmed, '[') orelse return null;
     const v_quote: Vec16 = @splat('"');
@@ -482,21 +489,29 @@ fn balancedJsonArray(content: []const u8) ?[]const u8 {
     }
 }
 
+/// A tool name is one identifier: a client cannot execute or repair a nameless placeholder, and a name that spans a
+/// line or holds a tag is another family's markup read as a name.
+pub fn isToolName(name: []const u8) bool {
+    return std.mem.trim(u8, name, " \t\r\n").len > 0 and std.mem.indexOfAny(u8, name, "\r\n<>") == null;
+}
+
+pub const ArrayParseOutcome = enum { not_json_array, rejected_mixed, appended };
+
 /// Parse a JSON array of tool-call objects (`[{"name":…,"arguments":…}, …]`)
 /// and append EVERY call. All-or-nothing: if any element fails to parse as a
 /// tool call, nothing is appended — a prose-ish array must pass through as
 /// text rather than half-execute.
-fn appendJsonToolCallArray(
+pub fn appendJsonToolCallArray(
     allocator: std.mem.Allocator,
     arr_text: []const u8,
     calls: *std.ArrayList(ParsedToolCall),
     sink: NoteSink,
-) !void {
-    const parsed = tool_syntax.parseArgs(allocator, arr_text) catch return;
+) !ArrayParseOutcome {
+    const parsed = tool_syntax.parseArgs(allocator, arr_text) catch return .not_json_array;
     defer parsed.deinit();
-    if (parsed.value != .array) return;
+    if (parsed.value != .array) return .not_json_array;
     const items = parsed.value.array.items;
-    if (items.len == 0) return;
+    if (items.len == 0) return .not_json_array;
 
     var pending = std.ArrayList(ParsedToolCall).empty;
     var ok = true;
@@ -528,10 +543,12 @@ fn appendJsonToolCallArray(
             break;
         };
         try appendOwnedCall(allocator, &pending, tc);
+        if (!isToolName(tc.name)) return .rejected_mixed;
     }
-    if (!ok) return;
+    if (!ok) return .rejected_mixed;
     try calls.appendSlice(allocator, pending.items);
     pending.clearRetainingCapacity();
+    return .appended;
 }
 
 /// Lenient recovery for tool-call argument JSON that small models mangle when
@@ -1115,29 +1132,46 @@ test "looseEmitString: the 16-byte ordinary-run copy matches the per-byte walk" 
         }
     }.emit;
 
+    var want: std.ArrayList(u8) = .empty;
+    defer want.deinit(a);
+    var got: std.ArrayList(u8) = .empty;
+    defer got.deinit(a);
     const check = struct {
-        fn run(allocator: std.mem.Allocator, body: []const u8, ctx: LooseStringCtx) !void {
-            var want: std.ArrayList(u8) = .empty;
-            defer want.deinit(allocator);
-            var got: std.ArrayList(u8) = .empty;
-            defer got.deinit(allocator);
-            const want_end = try Scalar(allocator, &want, body, 0, ctx);
-            const got_end = try looseEmitString(allocator, &got, body, 0, ctx);
+        fn run(allocator: std.mem.Allocator, want_buf: *std.ArrayList(u8), got_buf: *std.ArrayList(u8), body: []const u8, ctx: LooseStringCtx) !void {
+            want_buf.clearRetainingCapacity();
+            got_buf.clearRetainingCapacity();
+            const want_end = try Scalar(allocator, want_buf, body, 0, ctx);
+            const got_end = try looseEmitString(allocator, got_buf, body, 0, ctx);
             try testing.expectEqual(want_end, got_end);
-            try testing.expectEqualSlices(u8, want.items, got.items);
+            try testing.expectEqualSlices(u8, want_buf.items, got_buf.items);
         }
     }.run;
 
-    // 1. Every 1-byte body in every context, and every 2-byte payload in every context: the
-    //    opening quote is `body[0]`, so `body[1..]` sweeps both payload bytes.
+    // 1. Every 1-byte payload in every context, plus every 2-byte pair touching any special
+    //    escape/quote/control/delimiter/hex/non-ASCII boundary byte.
+    const special_bytes = [_]u8{
+        0x00, 0x01, 0x08, 0x09, 0x0a, 0x0c, 0x0d, 0x1f,
+        ' ',  '"',  '/',  '0',  '9',  ':',  'A',  'F',
+        '\\', ']',  'a',  'b',  'f',  'n',  'q',  'r',
+        't',  'u',  '{',  ',',  '}',  0x7f, 0x80, 0xc3,
+        0xff,
+    };
     var triple: [3]u8 = undefined;
     for (0..256) |b0| {
         triple[0] = '"';
         triple[1] = @intCast(b0);
-        for ([_]LooseStringCtx{ .key, .object_value, .array_value }) |ctx| try check(a, triple[0..2], ctx);
+        for ([_]LooseStringCtx{ .key, .object_value, .array_value }) |ctx| try check(a, &want, &got, triple[0..2], ctx);
+        for (special_bytes) |b1| {
+            triple[2] = b1;
+            for ([_]LooseStringCtx{ .key, .object_value, .array_value }) |ctx| try check(a, &want, &got, triple[0..3], ctx);
+        }
+    }
+    for (special_bytes) |b0| {
+        triple[0] = '"';
+        triple[1] = b0;
         for (0..256) |b1| {
             triple[2] = @intCast(b1);
-            for ([_]LooseStringCtx{ .key, .object_value, .array_value }) |ctx| try check(a, triple[0..3], ctx);
+            for ([_]LooseStringCtx{ .key, .object_value, .array_value }) |ctx| try check(a, &want, &got, triple[0..3], ctx);
         }
     }
 
@@ -1150,7 +1184,7 @@ test "looseEmitString: the 16-byte ordinary-run copy matches the per-byte walk" 
             const body = try a.alloc(u8, n);
             defer a.free(body);
             for (body) |*c| c.* = alphabet[rnd.uintLessThan(usize, alphabet.len)];
-            for ([_]LooseStringCtx{ .key, .object_value, .array_value }) |ctx| try check(a, body, ctx);
+            for ([_]LooseStringCtx{ .key, .object_value, .array_value }) |ctx| try check(a, &want, &got, body, ctx);
         }
     }
 
@@ -1160,11 +1194,11 @@ test "looseEmitString: the 16-byte ordinary-run copy matches the per-byte walk" 
         const body = try a.alloc(u8, n);
         defer a.free(body);
         @memset(body, 'q');
-        for ([_]LooseStringCtx{ .key, .object_value, .array_value }) |ctx| try check(a, body, ctx);
+        for ([_]LooseStringCtx{ .key, .object_value, .array_value }) |ctx| try check(a, &want, &got, body, ctx);
         for ([_]u8{ '"', '\\', 0x01, 0x7f, 0xc3 }) |tail| {
             @memset(body, 'q');
             body[n - 1] = tail;
-            for ([_]LooseStringCtx{ .key, .object_value, .array_value }) |ctx| try check(a, body, ctx);
+            for ([_]LooseStringCtx{ .key, .object_value, .array_value }) |ctx| try check(a, &want, &got, body, ctx);
         }
     }
 }

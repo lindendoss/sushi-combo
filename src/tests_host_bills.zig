@@ -31,9 +31,10 @@ test {
     if (comptime @hasField(registry.Tag, "qwen4")) refHostTests(@import("qwen4/arch_tests.zig").host_tests); // arch:qwen4
     if (comptime @hasField(registry.Tag, "step5")) refHostTests(@import("step5/arch_tests.zig").host_tests); // arch:step5
     if (comptime @hasField(registry.Tag, "mistral5")) refHostTests(@import("mistral5/arch_tests.zig").host_tests); // arch:mistral5
-    _ = @import("encoder/mistral5_lossless_pack.zig");
-    _ = @import("encoder/mistral5_stq_plan.zig");
-    _ = @import("encoder/mistral5_mxfp8.zig");
+    _ = @import("bento/arch/mistral5_lossless_pack.zig");
+    _ = @import("bento/arch/mistral5_stq_plan.zig");
+    _ = @import("bento/codecs/fast_dense.zig");
+    _ = @import("bento/core/safetensors_dir.zig");
     _ = @import("metallib_path.zig");
     _ = @import("tensor/metallib_shared.zig");
     _ = @import("round_cost.zig");
@@ -57,6 +58,7 @@ test {
     _ = @import("expert_drop.zig");
     _ = @import("expert_plan.zig");
     _ = @import("expert_stream/cache.zig");
+    _ = @import("expert_stream/bias_auto.zig");
     _ = @import("expert_stream/metrics.zig");
     _ = @import("engram_store.zig");
     _ = @import("pipeline_manifest.zig");
@@ -68,6 +70,7 @@ test {
     _ = @import("mtp_lookup.zig");
     _ = @import("spec_kind.zig");
     _ = @import("spec_cost_gate.zig");
+    _ = @import("spec/planner.zig");
     _ = @import("group_spec_policy.zig");
     _ = @import("drafter_rows.zig");
     _ = @import("dflash_policy.zig");

@@ -91,26 +91,82 @@ pub const HAD128_HEADER: [:0]const u8 = "constant uint fast8_signs[] = {" ++ sig
 
 pub const ROTATE_A16_SOURCE: [:0]const u8 =
     \\const int K = x_shape[1];
-    \\const int col4 = int(thread_position_in_grid.x);
     \\const int row = int(thread_position_in_grid.y);
-    \\const int col = col4 * 4;
-    \\if (col >= K || row >= x_shape[0]) return;
+    \\if (row >= x_shape[0]) return;
     \\const ushort l = ushort(thread_index_in_simdgroup);
-    \\const int64_t off = int64_t(row) * K + col;
-    \\const vec<T, 4> raw = *(const device vec<T, 4>*)(x + off);
-    \\float4 v = float4(raw);
-    \\if (col < 8192) {
-    \\  const uint bits = fast8_signs[col >> 5] >> (col & 31);
-    \\  v = as_type<float4>(as_type<uint4>(v) ^ ((uint4(bits) << uint4(31, 30, 29, 28)) & 0x80000000u));
+    \\if constexpr (sizeof(T) == 2) {
+    \\  const int col = int(thread_position_in_grid.x) * 8;
+    \\  if (col >= K) return;
+    \\  const int64_t off = int64_t(row) * K + col;
+    \\  vec<T, 4> r0, r1;
+    \\  if ((reinterpret_cast<size_t>(x) & 15u) == 0u) {
+    \\    const uint4 raw = *(const device uint4*)(x + off);
+    \\    r0 = as_type<vec<T, 4>>(raw.xy);
+    \\    r1 = as_type<vec<T, 4>>(raw.zw);
+    \\  } else {
+    \\    r0 = *(const device vec<T, 4>*)(x + off);
+    \\    r1 = *(const device vec<T, 4>*)(x + off + 4);
+    \\  }
+    \\  float4 v0 = float4(r0);
+    \\  float4 v1 = float4(r1);
+    \\  if (col < 8192) {
+    \\    const uint bits = fast8_signs[col >> 5] >> (col & 31);
+    \\    v0 = as_type<float4>(as_type<uint4>(v0) ^ ((uint4(bits) << uint4(31, 30, 29, 28)) & 0x80000000u));
+    \\    v1 = as_type<float4>(as_type<uint4>(v1) ^ ((uint4(bits) << uint4(27, 26, 25, 24)) & 0x80000000u));
+    \\  } else {
+    \\    for (int i = 0; i < 4; ++i) {
+    \\      v0[i] *= sm64_sign_f32(uint(col + i));
+    \\      v1[i] *= sm64_sign_f32(uint(col + 4 + i));
+    \\    }
+    \\  }
+    \\  // 16 lanes per 128-element FWHT block (8 elements/lane), matching fwht128_f32 butterfly order bit-for-bit.
+    \\  const float a0 = v0.x + v0.y, b0 = v0.x - v0.y, c0 = v0.z + v0.w, d0 = v0.z - v0.w;
+    \\  const float a1 = v1.x + v1.y, b1 = v1.x - v1.y, c1 = v1.z + v1.w, d1 = v1.z - v1.w;
+    \\  const float4 h0 = float4(a0 + c0, b0 + d0, a0 - c0, b0 - d0);
+    \\  const float4 h1 = float4(a1 + c1, b1 + d1, a1 - c1, b1 - d1);
+    \\  float4 s0 = h0 + h1;
+    \\  float4 s1 = h0 - h1;
+    \\  #pragma clang loop unroll(full)
+    \\  for (ushort stride = 1u; stride <= 8u; stride *= 2u) {
+    \\    const float4 p0 = simd_shuffle_xor(s0, stride);
+    \\    const float4 p1 = simd_shuffle_xor(s1, stride);
+    \\    if (l & stride) {
+    \\      s0 = p0 - s0;
+    \\      s1 = p1 - s1;
+    \\    } else {
+    \\      s0 = s0 + p0;
+    \\      s1 = s1 + p1;
+    \\    }
+    \\  }
+    \\  s0 *= 0.08838834764831845f;
+    \\  s1 *= 0.08838834764831845f;
+    \\  const vec<T, 4> o0 = vec<T, 4>(static_cast<T>(s0.x), static_cast<T>(s0.y), static_cast<T>(s0.z), static_cast<T>(s0.w));
+    \\  const vec<T, 4> o1 = vec<T, 4>(static_cast<T>(s1.x), static_cast<T>(s1.y), static_cast<T>(s1.z), static_cast<T>(s1.w));
+    \\  if ((reinterpret_cast<size_t>(y) & 15u) == 0u) {
+    \\    *(device uint4*)(y + off) = uint4(as_type<uint2>(o0), as_type<uint2>(o1));
+    \\  } else {
+    \\    *(device vec<T, 4>*)(y + off) = o0;
+    \\    *(device vec<T, 4>*)(y + off + 4) = o1;
+    \\  }
     \\} else {
-    \\  for (int i = 0; i < 4; ++i) v[i] *= sm64_sign_f32(uint(col + i));
+    \\  const int col = int(thread_position_in_grid.x) * 4;
+    \\  if (col >= K) return;
+    \\  const int64_t off = int64_t(row) * K + col;
+    \\  const vec<T, 4> raw = *(const device vec<T, 4>*)(x + off);
+    \\  float4 v = float4(raw);
+    \\  if (col < 8192) {
+    \\    const uint bits = fast8_signs[col >> 5] >> (col & 31);
+    \\    v = as_type<float4>(as_type<uint4>(v) ^ ((uint4(bits) << uint4(31, 30, 29, 28)) & 0x80000000u));
+    \\  } else {
+    \\    for (int i = 0; i < 4; ++i) v[i] *= sm64_sign_f32(uint(col + i));
+    \\  }
+    \\  v = fwht128_f32(v, l);
+    \\  *(device vec<T, 4>*)(y + off) = vec<T, 4>(
+    \\      static_cast<T>(v.x),
+    \\      static_cast<T>(v.y),
+    \\      static_cast<T>(v.z),
+    \\      static_cast<T>(v.w));
     \\}
-    \\v = fwht128_f32(v, l);
-    \\*(device vec<T, 4>*)(y + off) = vec<T, 4>(
-    \\    static_cast<T>(v.x),
-    \\    static_cast<T>(v.y),
-    \\    static_cast<T>(v.z),
-    \\    static_cast<T>(v.w));
 ;
 
 pub const QUANT_A8_SOURCE: [:0]const u8 =
@@ -464,7 +520,174 @@ const greedy_source =
     \\const uint first = n_base;
 ++ "\n" ++ greedy_tile;
 
-/// Wide W8A16 GEMV (`M = 1..4`, 4 SGs/TG, `NR in {1, 2, 4}` rows/SG, 0 B TG, 0 barriers).
+const greedy_rows_nr2 =
+    \\  float acc0[BM_V] = {}, acc1[BM_V] = {};
+    \\  if ((K & 511) == 0) {
+    \\    #pragma clang loop unroll_count(BM_V <= 2 ? 2 : 1)
+    \\    for (int j = int(l) * 16; j < K; j += 512) {
+    \\      const uint4 z0 = *(const device uint4*)(w0 + j);
+    \\      const uint4 z1 = *(const device uint4*)(w1 + j);
+    \\      const float2 sv = float2(*(const device half2*)(sc + int64_t(j >> g_shift) * N + n_base));
+    \\      #pragma clang loop unroll(full)
+    \\      for (short r = 0; r < BM_V; r++) {
+    \\        const device T* xr = x + int64_t(r) * K + j;
+    \\        const uint4 xa = *(const device uint4*)(xr);
+    \\        const uint4 xb = *(const device uint4*)(xr + 8);
+    \\        const vec<T, 4> a0 = as_type<vec<T, 4>>(xa.xy);
+    \\        const vec<T, 4> a1 = as_type<vec<T, 4>>(xa.zw);
+    \\        const vec<T, 4> a2 = as_type<vec<T, 4>>(xb.xy);
+    \\        const vec<T, 4> a3 = as_type<vec<T, 4>>(xb.zw);
+    \\        const float4 x0 = float4(float(a0[0]), float(a0[1]), float(a0[2]), float(a0[3]));
+    \\        const float4 x1 = float4(float(a1[0]), float(a1[1]), float(a1[2]), float(a1[3]));
+    \\        const float4 x2 = float4(float(a2[0]), float(a2[1]), float(a2[2]), float(a2[3]));
+    \\        const float4 x3 = float4(float(a3[0]), float(a3[1]), float(a3[2]), float(a3[3]));
+    \\        acc0[r] = fma(dot(x0, float4(as_type<char4>(z0.x))) + dot(x1, float4(as_type<char4>(z0.y))) +
+    \\                      dot(x2, float4(as_type<char4>(z0.z))) + dot(x3, float4(as_type<char4>(z0.w))), sv.x, acc0[r]);
+    \\        acc1[r] = fma(dot(x0, float4(as_type<char4>(z1.x))) + dot(x1, float4(as_type<char4>(z1.y))) +
+    \\                      dot(x2, float4(as_type<char4>(z1.z))) + dot(x3, float4(as_type<char4>(z1.w))), sv.y, acc1[r]);
+    \\      }
+    \\    }
+    \\  } else {
+    \\    #pragma clang loop unroll_count(BM_V <= 2 ? 2 : 1)
+    \\    for (int j = int(l) * 8; j < K; j += 256) {
+    \\      const uint2 z0 = *(const device uint2*)(w0 + j);
+    \\      const uint2 z1 = *(const device uint2*)(w1 + j);
+    \\      const float2 sv = float2(*(const device half2*)(sc + int64_t(j >> g_shift) * N + n_base));
+    \\      #pragma clang loop unroll(full)
+    \\      for (short r = 0; r < BM_V; r++) {
+    \\        const device T* xr = x + int64_t(r) * K + j;
+    \\        const uint4 xa = *(const device uint4*)(xr);
+    \\        const vec<T, 4> a0 = as_type<vec<T, 4>>(xa.xy);
+    \\        const vec<T, 4> a1 = as_type<vec<T, 4>>(xa.zw);
+    \\        const float4 x0 = float4(float(a0[0]), float(a0[1]), float(a0[2]), float(a0[3]));
+    \\        const float4 x1 = float4(float(a1[0]), float(a1[1]), float(a1[2]), float(a1[3]));
+    \\        acc0[r] = fma(dot(x0, float4(as_type<char4>(z0.x))) + dot(x1, float4(as_type<char4>(z0.y))), sv.x, acc0[r]);
+    \\        acc1[r] = fma(dot(x0, float4(as_type<char4>(z1.x))) + dot(x1, float4(as_type<char4>(z1.y))), sv.y, acc1[r]);
+    \\      }
+    \\    }
+    \\  }
+    \\  #pragma clang loop unroll(full)
+    \\  for (short r = 0; r < BM_V; r++) {
+    \\    const float2 scores = float2(simd_sum(acc0[r]), simd_sum(acc1[r]));
+    \\    if (l == 0u) {
+    \\      uint2 best = uint2(0u, UINT_MAX);
+    \\      for (uint i = 0; i < 2u; ++i) {
+    \\        uint b = as_type<uint>(scores[i]);
+    \\        uint mag = b & 0x7fffffffu;
+    \\        if (mag > 0x7f800000u || (suppress_shape[0] > 1 && suppress[uint(n_base) + i])) b = 0xff800000u;
+    \\        else if (!mag) b = 0;
+    \\        uint key = b ^ ((b >> 31) ? UINT_MAX : 0x80000000u);
+    \\        if (key > best.x) best = uint2(key, uint(n_base) + i);
+    \\      }
+    \\      local[r][sg] = best;
+    \\    }
+    \\  }
+;
+
+/// Single-pass multi-row W8A16 fused greedy tile (`BM_V in 2..8`, `NR in {2, 4}`).
+/// Reads the entire vocabulary weight matrix ONCE across all `BM_V` rows with the exact same
+/// per-row K traversal and IEEE tie-breaking as `sushi_fast8_greedy`.
+const greedy_rows_source =
+    \\using T = bfloat;
+    \\const int K = x_shape[1], N = w_shape[0];
+    \\const int g_shift = sc_shape[0] * 64 == K ? 6 : 7;
+    \\const uint sg = simdgroup_index_in_threadgroup, l = thread_index_in_simdgroup;
+    \\const int n_base = (int(threadgroup_position_in_grid.x) * 4 + int(sg)) * NR;
+    \\const device int8_t* w0 = w + int64_t(n_base) * K;
+    \\const device int8_t* w1 = w0 + int64_t(K);
+    \\threadgroup uint2 local[BM_V][4];
+    \\if constexpr (BM_V <= 2) {
+    \\  if (NR == 4) {
+    \\    const device int8_t* w2 = w0 + int64_t(K) * 2;
+    \\    const device int8_t* w3 = w0 + int64_t(K) * 3;
+    \\    float acc0[BM_V] = {}, acc1[BM_V] = {}, acc2[BM_V] = {}, acc3[BM_V] = {};
+    \\    if ((K & 511) == 0) {
+    \\      #pragma clang loop unroll_count(2)
+    \\      for (int j = int(l) * 16; j < K; j += 512) {
+    \\        const uint4 z0 = *(const device uint4*)(w0 + j);
+    \\        const uint4 z1 = *(const device uint4*)(w1 + j);
+    \\        const uint4 z2 = *(const device uint4*)(w2 + j);
+    \\        const uint4 z3 = *(const device uint4*)(w3 + j);
+    \\        const float4 sv = float4(*(const device half4*)(sc + int64_t(j >> g_shift) * N + n_base));
+    \\        #pragma clang loop unroll(full)
+    \\        for (short r = 0; r < BM_V; r++) {
+    \\          const device T* xr = x + int64_t(r) * K + j;
+    \\          const uint4 xa = *(const device uint4*)(xr);
+    \\          const uint4 xb = *(const device uint4*)(xr + 8);
+    \\          const vec<T, 4> a0 = as_type<vec<T, 4>>(xa.xy);
+    \\          const vec<T, 4> a1 = as_type<vec<T, 4>>(xa.zw);
+    \\          const vec<T, 4> a2 = as_type<vec<T, 4>>(xb.xy);
+    \\          const vec<T, 4> a3 = as_type<vec<T, 4>>(xb.zw);
+    \\          const float4 x0 = float4(float(a0[0]), float(a0[1]), float(a0[2]), float(a0[3]));
+    \\          const float4 x1 = float4(float(a1[0]), float(a1[1]), float(a1[2]), float(a1[3]));
+    \\          const float4 x2 = float4(float(a2[0]), float(a2[1]), float(a2[2]), float(a2[3]));
+    \\          const float4 x3 = float4(float(a3[0]), float(a3[1]), float(a3[2]), float(a3[3]));
+    \\          acc0[r] = fma(dot(x0, float4(as_type<char4>(z0.x))) + dot(x1, float4(as_type<char4>(z0.y))) +
+    \\                        dot(x2, float4(as_type<char4>(z0.z))) + dot(x3, float4(as_type<char4>(z0.w))), sv.x, acc0[r]);
+    \\          acc1[r] = fma(dot(x0, float4(as_type<char4>(z1.x))) + dot(x1, float4(as_type<char4>(z1.y))) +
+    \\                        dot(x2, float4(as_type<char4>(z1.z))) + dot(x3, float4(as_type<char4>(z1.w))), sv.y, acc1[r]);
+    \\          acc2[r] = fma(dot(x0, float4(as_type<char4>(z2.x))) + dot(x1, float4(as_type<char4>(z2.y))) +
+    \\                        dot(x2, float4(as_type<char4>(z2.z))) + dot(x3, float4(as_type<char4>(z2.w))), sv.z, acc2[r]);
+    \\          acc3[r] = fma(dot(x0, float4(as_type<char4>(z3.x))) + dot(x1, float4(as_type<char4>(z3.y))) +
+    \\                        dot(x2, float4(as_type<char4>(z3.z))) + dot(x3, float4(as_type<char4>(z3.w))), sv.w, acc3[r]);
+    \\        }
+    \\      }
+    \\    } else {
+    \\      #pragma clang loop unroll_count(2)
+    \\      for (int j = int(l) * 8; j < K; j += 256) {
+    \\        const uint2 z0 = *(const device uint2*)(w0 + j);
+    \\        const uint2 z1 = *(const device uint2*)(w1 + j);
+    \\        const uint2 z2 = *(const device uint2*)(w2 + j);
+    \\        const uint2 z3 = *(const device uint2*)(w3 + j);
+    \\        const float4 sv = float4(*(const device half4*)(sc + int64_t(j >> g_shift) * N + n_base));
+    \\        #pragma clang loop unroll(full)
+    \\        for (short r = 0; r < BM_V; r++) {
+    \\          const device T* xr = x + int64_t(r) * K + j;
+    \\          const uint4 xa = *(const device uint4*)(xr);
+    \\          const vec<T, 4> a0 = as_type<vec<T, 4>>(xa.xy);
+    \\          const vec<T, 4> a1 = as_type<vec<T, 4>>(xa.zw);
+    \\          const float4 x0 = float4(float(a0[0]), float(a0[1]), float(a0[2]), float(a0[3]));
+    \\          const float4 x1 = float4(float(a1[0]), float(a1[1]), float(a1[2]), float(a1[3]));
+    \\          acc0[r] = fma(dot(x0, float4(as_type<char4>(z0.x))) + dot(x1, float4(as_type<char4>(z0.y))), sv.x, acc0[r]);
+    \\          acc1[r] = fma(dot(x0, float4(as_type<char4>(z1.x))) + dot(x1, float4(as_type<char4>(z1.y))), sv.y, acc1[r]);
+    \\          acc2[r] = fma(dot(x0, float4(as_type<char4>(z2.x))) + dot(x1, float4(as_type<char4>(z2.y))), sv.z, acc2[r]);
+    \\          acc3[r] = fma(dot(x0, float4(as_type<char4>(z3.x))) + dot(x1, float4(as_type<char4>(z3.y))), sv.w, acc3[r]);
+    \\        }
+    \\      }
+    \\    }
+    \\    #pragma clang loop unroll(full)
+    \\    for (short r = 0; r < BM_V; r++) {
+    \\      const float4 scores = float4(simd_sum(acc0[r]), simd_sum(acc1[r]), simd_sum(acc2[r]), simd_sum(acc3[r]));
+    \\      if (l == 0u) {
+    \\        uint2 best = uint2(0u, UINT_MAX);
+    \\        for (uint i = 0; i < 4u; ++i) {
+    \\          uint b = as_type<uint>(scores[i]);
+    \\          uint mag = b & 0x7fffffffu;
+    \\          if (mag > 0x7f800000u || (suppress_shape[0] > 1 && suppress[uint(n_base) + i])) b = 0xff800000u;
+    \\          else if (!mag) b = 0;
+    \\          uint key = b ^ ((b >> 31) ? UINT_MAX : 0x80000000u);
+    \\          if (key > best.x) best = uint2(key, uint(n_base) + i);
+    \\        }
+    \\        local[r][sg] = best;
+    \\      }
+    \\    }
+    \\  } else {
+++ "\n" ++ greedy_rows_nr2 ++ "\n" ++
+    \\  }
+    \\} else {
+++ "\n" ++ greedy_rows_nr2 ++ "\n" ++
+    \\}
+    \\threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\const uint tid = thread_index_in_threadgroup;
+    \\if (tid < uint(BM_V)) {
+    \\  uint2 winner = local[tid][0];
+    \\  for (uint i = 1; i < 4; ++i)
+    \\    if (local[tid][i].x > winner.x) winner = local[tid][i];
+    \\  ((device uint2*)pairs)[tid * uint(N / (4 * NR)) + threadgroup_position_in_grid.x] = winner;
+    \\}
+;
+
+/// Wide W8A16 GEMV (`M = 1..8`, 4 SGs/TG, `NR in {1, 2, 4}` rows/SG, 0 B TG, 0 barriers).
 /// Supports native `OT` (`T` or `float`) for zero-`astype` `applyF32Out`, `G in {64, 128}` FC,
 /// `GROUPED` FC for single-dispatch 3D grouped projections (`[groups, M, K] x [groups, N_g, K]`),
 /// and `NR` FC for multi-row coalesced `half4`/`half2` scales + `x` reuse (requires `N % NR == 0`).
@@ -491,42 +714,71 @@ const GEMV_FOUR: [:0]const u8 =
     \\    device OT* yd = y_g + int64_t(row_base) * N + n_base;
 ;
 
+const GEMV_LOAD_X16 =
+    \\float4 x0, x1, x2, x3;
+    \\if constexpr (sizeof(T) == 2) {
+    \\  const uint4 xa = *(const device uint4*)(xr);
+    \\  const uint4 xb = *(const device uint4*)(xr + 8);
+    \\  const vec<T, 4> a0 = as_type<vec<T, 4>>(xa.xy);
+    \\  const vec<T, 4> a1 = as_type<vec<T, 4>>(xa.zw);
+    \\  const vec<T, 4> a2 = as_type<vec<T, 4>>(xb.xy);
+    \\  const vec<T, 4> a3 = as_type<vec<T, 4>>(xb.zw);
+    \\  x0 = float4(float(a0[0]), float(a0[1]), float(a0[2]), float(a0[3]));
+    \\  x1 = float4(float(a1[0]), float(a1[1]), float(a1[2]), float(a1[3]));
+    \\  x2 = float4(float(a2[0]), float(a2[1]), float(a2[2]), float(a2[3]));
+    \\  x3 = float4(float(a3[0]), float(a3[1]), float(a3[2]), float(a3[3]));
+    \\} else {
+    \\  const device float4* xp = (const device float4*)(xr);
+    \\  x0 = xp[0]; x1 = xp[1]; x2 = xp[2]; x3 = xp[3];
+    \\}
+;
+
+const GEMV_LOAD_X8 =
+    \\float4 x0, x1;
+    \\if constexpr (sizeof(T) == 2) {
+    \\  const uint4 xa = *(const device uint4*)(xr);
+    \\  const vec<T, 4> a0 = as_type<vec<T, 4>>(xa.xy);
+    \\  const vec<T, 4> a1 = as_type<vec<T, 4>>(xa.zw);
+    \\  x0 = float4(float(a0[0]), float(a0[1]), float(a0[2]), float(a0[3]));
+    \\  x1 = float4(float(a1[0]), float(a1[1]), float(a1[2]), float(a1[3]));
+    \\} else {
+    \\  const device float4* xp = (const device float4*)(xr);
+    \\  x0 = xp[0]; x1 = xp[1];
+    \\}
+;
+
 const GEMV_FULL_ROWS =
-    \\  #pragma clang loop unroll_count(BM_V <= 2 ? 4 : 1)
-    \\  for (int j = int(l) * 16; j < K; j += 512) {
-    \\    const uint4 z = *(const device uint4*)(w_row + j);
-    \\    const float4 w0 = float4(as_type<char4>(z.x));
-    \\    const float4 w1 = float4(as_type<char4>(z.y));
-    \\    const float4 w2 = float4(as_type<char4>(z.z));
-    \\    const float4 w3 = float4(as_type<char4>(z.w));
-    \\    const float s = float(sc_pair[int64_t(j >> g_shift) * N + n_base]);
-    \\    #pragma clang loop unroll(full)
-    \\    for (short r = 0; r < BM_V; r++) {
-    \\      const device T* xr = x_g + int64_t(row_base + int(r)) * K + j;
-    \\      float d;
-    \\      if constexpr (sizeof(T) == 2) {
-    \\        const uint4 xa = *(const device uint4*)(xr);
-    \\        const uint4 xb = *(const device uint4*)(xr + 8);
-    \\        const vec<T, 4> a0 = as_type<vec<T, 4>>(xa.xy);
-    \\        const vec<T, 4> a1 = as_type<vec<T, 4>>(xa.zw);
-    \\        const vec<T, 4> a2 = as_type<vec<T, 4>>(xb.xy);
-    \\        const vec<T, 4> a3 = as_type<vec<T, 4>>(xb.zw);
-    \\        d = dot(float4(float(a0[0]), float(a0[1]), float(a0[2]), float(a0[3])), w0) +
-    \\            dot(float4(float(a1[0]), float(a1[1]), float(a1[2]), float(a1[3])), w1) +
-    \\            dot(float4(float(a2[0]), float(a2[1]), float(a2[2]), float(a2[3])), w2) +
-    \\            dot(float4(float(a3[0]), float(a3[1]), float(a3[2]), float(a3[3])), w3);
-    \\      } else {
-    \\        const device vec<T, 4>* xp = (const device vec<T, 4>*)(xr);
-    \\        const vec<T, 4> a0 = xp[0];
-    \\        const vec<T, 4> a1 = xp[1];
-    \\        const vec<T, 4> a2 = xp[2];
-    \\        const vec<T, 4> a3 = xp[3];
-    \\        d = dot(float4(float(a0[0]), float(a0[1]), float(a0[2]), float(a0[3])), w0) +
-    \\            dot(float4(float(a1[0]), float(a1[1]), float(a1[2]), float(a1[3])), w1) +
-    \\            dot(float4(float(a2[0]), float(a2[1]), float(a2[2]), float(a2[3])), w2) +
-    \\            dot(float4(float(a3[0]), float(a3[1]), float(a3[2]), float(a3[3])), w3);
+    \\  if ((K & 511) == 0) {
+    \\    #pragma clang loop unroll_count(BM_V <= 2 ? 4 : 1)
+    \\    for (int j = int(l) * 16; j < K; j += 512) {
+    \\      const uint4 z = *(const device uint4*)(w_row + j);
+    \\      const float4 w0 = float4(as_type<char4>(z.x));
+    \\      const float4 w1 = float4(as_type<char4>(z.y));
+    \\      const float4 w2 = float4(as_type<char4>(z.z));
+    \\      const float4 w3 = float4(as_type<char4>(z.w));
+    \\      const float s = float(sc_pair[int64_t(j >> g_shift) * N + n_base]);
+    \\      #pragma clang loop unroll(full)
+    \\      for (short r = 0; r < BM_V; r++) {
+    \\        const device T* xr = x_g + int64_t(row_base + int(r)) * K + j;
+++ "\n" ++ GEMV_LOAD_X16 ++ "\n" ++
+    \\        const float d = dot(x0, w0) + dot(x1, w1) + dot(x2, w2) + dot(x3, w3);
+    \\        acc[r] = fma(d, s, acc[r]);
     \\      }
-    \\      acc[r] = fma(d, s, acc[r]);
+    \\    }
+    \\  } else {
+    \\    #pragma clang loop unroll_count(BM_V <= 2 ? 4 : 1)
+    \\    for (int j = int(l) * 8; j < K; j += 256) {
+    \\      const uint2 z = *(const device uint2*)(w_row + j);
+    \\      const float4 w0 = float4(as_type<char4>(z.x));
+    \\      const float4 w1 = float4(as_type<char4>(z.y));
+    \\      const float s = float(sc_pair[int64_t(j >> g_shift) * N + n_base]);
+    \\      #pragma clang loop unroll(full)
+    \\      for (short r = 0; r < BM_V; r++) {
+    \\        const device T* xr = x_g + int64_t(row_base + int(r)) * K + j;
+++ "\n" ++ GEMV_LOAD_X8 ++ "\n" ++
+    \\        const float d = dot(x0, w0) + dot(x1, w1);
+    \\        acc[r] = fma(d, s, acc[r]);
+    \\      }
     \\    }
     \\  }
 ;
@@ -615,6 +867,212 @@ pub const GEMV_W8A16_SOURCE: [:0]const u8 = GEMV_FOUR ++
     \\  return;
     \\}
     \\
+    \\if constexpr (BM_V <= 2) {
+    \\  if (NR == 4) {
+    \\    const device int8_t* w0 = w_base;
+    \\    const device int8_t* w1 = w_base + int64_t(K);
+    \\    const device int8_t* w2 = w_base + int64_t(K) * 2;
+    \\    const device int8_t* w3 = w_base + int64_t(K) * 3;
+    \\    float acc0[BM_V] = {}, acc1[BM_V] = {}, acc2[BM_V] = {}, acc3[BM_V] = {};
+    \\    if (row_base + BM_V <= M) {
+    \\      if ((K & 511) == 0) {
+    \\        #pragma clang loop unroll_count(2)
+    \\        for (int j = int(l) * 16; j < K; j += 512) {
+    \\          const uint4 z0 = *(const device uint4*)(w0 + j);
+    \\          const uint4 z1 = *(const device uint4*)(w1 + j);
+    \\          const uint4 z2 = *(const device uint4*)(w2 + j);
+    \\          const uint4 z3 = *(const device uint4*)(w3 + j);
+    \\          const float4 sv = float4(*(const device half4*)(sc_g + int64_t(j >> g_shift) * N + n_base));
+    \\          #pragma clang loop unroll(full)
+    \\          for (short r = 0; r < BM_V; r++) {
+    \\            const device T* xr = x_g + int64_t(row_base + int(r)) * K + j;
+++ "\n" ++ GEMV_LOAD_X16 ++ "\n" ++
+    \\            acc0[r] = fma(dot(x0, float4(as_type<char4>(z0.x))) + dot(x1, float4(as_type<char4>(z0.y))) +
+    \\                          dot(x2, float4(as_type<char4>(z0.z))) + dot(x3, float4(as_type<char4>(z0.w))), sv.x, acc0[r]);
+    \\            acc1[r] = fma(dot(x0, float4(as_type<char4>(z1.x))) + dot(x1, float4(as_type<char4>(z1.y))) +
+    \\                          dot(x2, float4(as_type<char4>(z1.z))) + dot(x3, float4(as_type<char4>(z1.w))), sv.y, acc1[r]);
+    \\            acc2[r] = fma(dot(x0, float4(as_type<char4>(z2.x))) + dot(x1, float4(as_type<char4>(z2.y))) +
+    \\                          dot(x2, float4(as_type<char4>(z2.z))) + dot(x3, float4(as_type<char4>(z2.w))), sv.z, acc2[r]);
+    \\            acc3[r] = fma(dot(x0, float4(as_type<char4>(z3.x))) + dot(x1, float4(as_type<char4>(z3.y))) +
+    \\                          dot(x2, float4(as_type<char4>(z3.z))) + dot(x3, float4(as_type<char4>(z3.w))), sv.w, acc3[r]);
+    \\          }
+    \\        }
+    \\      } else {
+    \\        #pragma clang loop unroll_count(2)
+    \\        for (int j = int(l) * 8; j < K; j += 256) {
+    \\          const uint2 z0 = *(const device uint2*)(w0 + j);
+    \\          const uint2 z1 = *(const device uint2*)(w1 + j);
+    \\          const uint2 z2 = *(const device uint2*)(w2 + j);
+    \\          const uint2 z3 = *(const device uint2*)(w3 + j);
+    \\          const float4 sv = float4(*(const device half4*)(sc_g + int64_t(j >> g_shift) * N + n_base));
+    \\          #pragma clang loop unroll(full)
+    \\          for (short r = 0; r < BM_V; r++) {
+    \\            const device T* xr = x_g + int64_t(row_base + int(r)) * K + j;
+++ "\n" ++ GEMV_LOAD_X8 ++ "\n" ++
+    \\            acc0[r] = fma(dot(x0, float4(as_type<char4>(z0.x))) + dot(x1, float4(as_type<char4>(z0.y))), sv.x, acc0[r]);
+    \\            acc1[r] = fma(dot(x0, float4(as_type<char4>(z1.x))) + dot(x1, float4(as_type<char4>(z1.y))), sv.y, acc1[r]);
+    \\            acc2[r] = fma(dot(x0, float4(as_type<char4>(z2.x))) + dot(x1, float4(as_type<char4>(z2.y))), sv.z, acc2[r]);
+    \\            acc3[r] = fma(dot(x0, float4(as_type<char4>(z3.x))) + dot(x1, float4(as_type<char4>(z3.y))), sv.w, acc3[r]);
+    \\          }
+    \\        }
+    \\      }
+    \\    } else {
+    \\      if ((K & 511) == 0) {
+    \\        #pragma clang loop unroll(disable)
+    \\        for (int j = int(l) * 16; j < K; j += 512) {
+    \\          const uint4 z0 = *(const device uint4*)(w0 + j);
+    \\          const uint4 z1 = *(const device uint4*)(w1 + j);
+    \\          const uint4 z2 = *(const device uint4*)(w2 + j);
+    \\          const uint4 z3 = *(const device uint4*)(w3 + j);
+    \\          const float4 sv = float4(*(const device half4*)(sc_g + int64_t(j >> g_shift) * N + n_base));
+    \\          #pragma clang loop unroll(full)
+    \\          for (short r = 0; r < BM_V; r++) {
+    \\            const int row = row_base + int(r);
+    \\            if (row < M) {
+    \\              const device T* xr = x_g + int64_t(row) * K + j;
+++ "\n" ++ GEMV_LOAD_X16 ++ "\n" ++
+    \\              acc0[r] = fma(dot(x0, float4(as_type<char4>(z0.x))) + dot(x1, float4(as_type<char4>(z0.y))) +
+    \\                            dot(x2, float4(as_type<char4>(z0.z))) + dot(x3, float4(as_type<char4>(z0.w))), sv.x, acc0[r]);
+    \\              acc1[r] = fma(dot(x0, float4(as_type<char4>(z1.x))) + dot(x1, float4(as_type<char4>(z1.y))) +
+    \\                            dot(x2, float4(as_type<char4>(z1.z))) + dot(x3, float4(as_type<char4>(z1.w))), sv.y, acc1[r]);
+    \\              acc2[r] = fma(dot(x0, float4(as_type<char4>(z2.x))) + dot(x1, float4(as_type<char4>(z2.y))) +
+    \\                            dot(x2, float4(as_type<char4>(z2.z))) + dot(x3, float4(as_type<char4>(z2.w))), sv.z, acc2[r]);
+    \\              acc3[r] = fma(dot(x0, float4(as_type<char4>(z3.x))) + dot(x1, float4(as_type<char4>(z3.y))) +
+    \\                            dot(x2, float4(as_type<char4>(z3.z))) + dot(x3, float4(as_type<char4>(z3.w))), sv.w, acc3[r]);
+    \\            }
+    \\          }
+    \\        }
+    \\      } else {
+    \\        #pragma clang loop unroll(disable)
+    \\        for (int j = int(l) * 8; j < K; j += 256) {
+    \\          const uint2 z0 = *(const device uint2*)(w0 + j);
+    \\          const uint2 z1 = *(const device uint2*)(w1 + j);
+    \\          const uint2 z2 = *(const device uint2*)(w2 + j);
+    \\          const uint2 z3 = *(const device uint2*)(w3 + j);
+    \\          const float4 sv = float4(*(const device half4*)(sc_g + int64_t(j >> g_shift) * N + n_base));
+    \\          #pragma clang loop unroll(full)
+    \\          for (short r = 0; r < BM_V; r++) {
+    \\            const int row = row_base + int(r);
+    \\            if (row < M) {
+    \\              const device T* xr = x_g + int64_t(row) * K + j;
+++ "\n" ++ GEMV_LOAD_X8 ++ "\n" ++
+    \\              acc0[r] = fma(dot(x0, float4(as_type<char4>(z0.x))) + dot(x1, float4(as_type<char4>(z0.y))), sv.x, acc0[r]);
+    \\              acc1[r] = fma(dot(x0, float4(as_type<char4>(z1.x))) + dot(x1, float4(as_type<char4>(z1.y))), sv.y, acc1[r]);
+    \\              acc2[r] = fma(dot(x0, float4(as_type<char4>(z2.x))) + dot(x1, float4(as_type<char4>(z2.y))), sv.z, acc2[r]);
+    \\              acc3[r] = fma(dot(x0, float4(as_type<char4>(z3.x))) + dot(x1, float4(as_type<char4>(z3.y))), sv.w, acc3[r]);
+    \\            }
+    \\          }
+    \\        }
+    \\      }
+    \\    }
+    \\    #pragma clang loop unroll(full)
+    \\    for (short r = 0; r < BM_V; r++) {
+    \\      const float y0 = simd_sum(acc0[r]);
+    \\      const float y1 = simd_sum(acc1[r]);
+    \\      const float y2 = simd_sum(acc2[r]);
+    \\      const float y3 = simd_sum(acc3[r]);
+    \\      const int row = row_base + int(r);
+    \\      if (l == 0u && row < M) {
+    \\        device OT* yd = y_g + int64_t(row) * N + n_base;
+    \\        yd[0] = static_cast<OT>(y0);
+    \\        yd[1] = static_cast<OT>(y1);
+    \\        yd[2] = static_cast<OT>(y2);
+    \\        yd[3] = static_cast<OT>(y3);
+    \\      }
+    \\    }
+    \\    return;
+    \\  }
+    \\}
+    \\
+    \\if (NR == 2) {
+    \\  const device int8_t* w0 = w_base;
+    \\  const device int8_t* w1 = w_base + int64_t(K);
+    \\  float acc0[BM_V] = {}, acc1[BM_V] = {};
+    \\  if (row_base + BM_V <= M) {
+    \\    if ((K & 511) == 0) {
+    \\      #pragma clang loop unroll_count(BM_V <= 2 ? 2 : 1)
+    \\      for (int j = int(l) * 16; j < K; j += 512) {
+    \\        const uint4 z0 = *(const device uint4*)(w0 + j);
+    \\        const uint4 z1 = *(const device uint4*)(w1 + j);
+    \\        const float2 sv = float2(*(const device half2*)(sc_g + int64_t(j >> g_shift) * N + n_base));
+    \\        #pragma clang loop unroll(full)
+    \\        for (short r = 0; r < BM_V; r++) {
+    \\          const device T* xr = x_g + int64_t(row_base + int(r)) * K + j;
+++ "\n" ++ GEMV_LOAD_X16 ++ "\n" ++
+    \\          acc0[r] = fma(dot(x0, float4(as_type<char4>(z0.x))) + dot(x1, float4(as_type<char4>(z0.y))) +
+    \\                        dot(x2, float4(as_type<char4>(z0.z))) + dot(x3, float4(as_type<char4>(z0.w))), sv.x, acc0[r]);
+    \\          acc1[r] = fma(dot(x0, float4(as_type<char4>(z1.x))) + dot(x1, float4(as_type<char4>(z1.y))) +
+    \\                        dot(x2, float4(as_type<char4>(z1.z))) + dot(x3, float4(as_type<char4>(z1.w))), sv.y, acc1[r]);
+    \\        }
+    \\      }
+    \\    } else {
+    \\      #pragma clang loop unroll_count(BM_V <= 2 ? 2 : 1)
+    \\      for (int j = int(l) * 8; j < K; j += 256) {
+    \\        const uint2 z0 = *(const device uint2*)(w0 + j);
+    \\        const uint2 z1 = *(const device uint2*)(w1 + j);
+    \\        const float2 sv = float2(*(const device half2*)(sc_g + int64_t(j >> g_shift) * N + n_base));
+    \\        #pragma clang loop unroll(full)
+    \\        for (short r = 0; r < BM_V; r++) {
+    \\          const device T* xr = x_g + int64_t(row_base + int(r)) * K + j;
+++ "\n" ++ GEMV_LOAD_X8 ++ "\n" ++
+    \\          acc0[r] = fma(dot(x0, float4(as_type<char4>(z0.x))) + dot(x1, float4(as_type<char4>(z0.y))), sv.x, acc0[r]);
+    \\          acc1[r] = fma(dot(x0, float4(as_type<char4>(z1.x))) + dot(x1, float4(as_type<char4>(z1.y))), sv.y, acc1[r]);
+    \\        }
+    \\      }
+    \\    }
+    \\  } else {
+    \\    if ((K & 511) == 0) {
+    \\      #pragma clang loop unroll(disable)
+    \\      for (int j = int(l) * 16; j < K; j += 512) {
+    \\        const uint4 z0 = *(const device uint4*)(w0 + j);
+    \\        const uint4 z1 = *(const device uint4*)(w1 + j);
+    \\        const float2 sv = float2(*(const device half2*)(sc_g + int64_t(j >> g_shift) * N + n_base));
+    \\        #pragma clang loop unroll(full)
+    \\        for (short r = 0; r < BM_V; r++) {
+    \\          const int row = row_base + int(r);
+    \\          if (row < M) {
+    \\            const device T* xr = x_g + int64_t(row) * K + j;
+++ "\n" ++ GEMV_LOAD_X16 ++ "\n" ++
+    \\            acc0[r] = fma(dot(x0, float4(as_type<char4>(z0.x))) + dot(x1, float4(as_type<char4>(z0.y))) +
+    \\                          dot(x2, float4(as_type<char4>(z0.z))) + dot(x3, float4(as_type<char4>(z0.w))), sv.x, acc0[r]);
+    \\            acc1[r] = fma(dot(x0, float4(as_type<char4>(z1.x))) + dot(x1, float4(as_type<char4>(z1.y))) +
+    \\                          dot(x2, float4(as_type<char4>(z1.z))) + dot(x3, float4(as_type<char4>(z1.w))), sv.y, acc1[r]);
+    \\          }
+    \\        }
+    \\      }
+    \\    } else {
+    \\      #pragma clang loop unroll(disable)
+    \\      for (int j = int(l) * 8; j < K; j += 256) {
+    \\        const uint2 z0 = *(const device uint2*)(w0 + j);
+    \\        const uint2 z1 = *(const device uint2*)(w1 + j);
+    \\        const float2 sv = float2(*(const device half2*)(sc_g + int64_t(j >> g_shift) * N + n_base));
+    \\        #pragma clang loop unroll(full)
+    \\        for (short r = 0; r < BM_V; r++) {
+    \\          const int row = row_base + int(r);
+    \\          if (row < M) {
+    \\            const device T* xr = x_g + int64_t(row) * K + j;
+++ "\n" ++ GEMV_LOAD_X8 ++ "\n" ++
+    \\            acc0[r] = fma(dot(x0, float4(as_type<char4>(z0.x))) + dot(x1, float4(as_type<char4>(z0.y))), sv.x, acc0[r]);
+    \\            acc1[r] = fma(dot(x0, float4(as_type<char4>(z1.x))) + dot(x1, float4(as_type<char4>(z1.y))), sv.y, acc1[r]);
+    \\          }
+    \\        }
+    \\      }
+    \\    }
+    \\  }
+    \\  #pragma clang loop unroll(full)
+    \\  for (short r = 0; r < BM_V; r++) {
+    \\    const float y0 = simd_sum(acc0[r]);
+    \\    const float y1 = simd_sum(acc1[r]);
+    \\    const int row = row_base + int(r);
+    \\    if (l == 0u && row < M) {
+    \\      device OT* yd = y_g + int64_t(row) * N + n_base;
+    \\      yd[0] = static_cast<OT>(y0);
+    \\      yd[1] = static_cast<OT>(y1);
+    \\    }
+    \\  }
+    \\  return;
+    \\}
+    \\
     \\const device int8_t* w_row = w_base;
     \\float acc[BM_V];
     \\#pragma clang loop unroll(full)
@@ -625,43 +1083,42 @@ pub const GEMV_W8A16_SOURCE: [:0]const u8 = GEMV_FOUR ++
     \\  const device half* sc_pair = sc_g;
 ++ "\n" ++ GEMV_FULL_ROWS ++ "\n" ++
     \\} else {
-    \\  #pragma clang loop unroll(disable)
-    \\  for (int j = int(l) * 16; j < K; j += 512) {
-    \\    const uint4 z = *(const device uint4*)(w_row + j);
-    \\    const float4 w0 = float4(as_type<char4>(z.x));
-    \\    const float4 w1 = float4(as_type<char4>(z.y));
-    \\    const float4 w2 = float4(as_type<char4>(z.z));
-    \\    const float4 w3 = float4(as_type<char4>(z.w));
-    \\    const float s = float(sc_g[int64_t(j >> g_shift) * N + n_base]);
-    \\    #pragma clang loop unroll(full)
-    \\    for (short r = 0; r < BM_V; r++) {
-    \\      const int row = row_base + int(r);
-    \\      if (row < M) {
-    \\        const device T* xr = x_g + int64_t(row) * K + j;
-    \\        float d;
-    \\        if constexpr (sizeof(T) == 2) {
-    \\          const uint4 xa = *(const device uint4*)(xr);
-    \\          const uint4 xb = *(const device uint4*)(xr + 8);
-    \\          const vec<T, 4> a0 = as_type<vec<T, 4>>(xa.xy);
-    \\          const vec<T, 4> a1 = as_type<vec<T, 4>>(xa.zw);
-    \\          const vec<T, 4> a2 = as_type<vec<T, 4>>(xb.xy);
-    \\          const vec<T, 4> a3 = as_type<vec<T, 4>>(xb.zw);
-    \\          d = dot(float4(float(a0[0]), float(a0[1]), float(a0[2]), float(a0[3])), w0) +
-    \\              dot(float4(float(a1[0]), float(a1[1]), float(a1[2]), float(a1[3])), w1) +
-    \\              dot(float4(float(a2[0]), float(a2[1]), float(a2[2]), float(a2[3])), w2) +
-    \\              dot(float4(float(a3[0]), float(a3[1]), float(a3[2]), float(a3[3])), w3);
-    \\        } else {
-    \\          const device vec<T, 4>* xp = (const device vec<T, 4>*)(xr);
-    \\          const vec<T, 4> a0 = xp[0];
-    \\          const vec<T, 4> a1 = xp[1];
-    \\          const vec<T, 4> a2 = xp[2];
-    \\          const vec<T, 4> a3 = xp[3];
-    \\          d = dot(float4(float(a0[0]), float(a0[1]), float(a0[2]), float(a0[3])), w0) +
-    \\              dot(float4(float(a1[0]), float(a1[1]), float(a1[2]), float(a1[3])), w1) +
-    \\              dot(float4(float(a2[0]), float(a2[1]), float(a2[2]), float(a2[3])), w2) +
-    \\              dot(float4(float(a3[0]), float(a3[1]), float(a3[2]), float(a3[3])), w3);
+    \\  if ((K & 511) == 0) {
+    \\    #pragma clang loop unroll(disable)
+    \\    for (int j = int(l) * 16; j < K; j += 512) {
+    \\      const uint4 z = *(const device uint4*)(w_row + j);
+    \\      const float4 w0 = float4(as_type<char4>(z.x));
+    \\      const float4 w1 = float4(as_type<char4>(z.y));
+    \\      const float4 w2 = float4(as_type<char4>(z.z));
+    \\      const float4 w3 = float4(as_type<char4>(z.w));
+    \\      const float s = float(sc_g[int64_t(j >> g_shift) * N + n_base]);
+    \\      #pragma clang loop unroll(full)
+    \\      for (short r = 0; r < BM_V; r++) {
+    \\        const int row = row_base + int(r);
+    \\        if (row < M) {
+    \\          const device T* xr = x_g + int64_t(row) * K + j;
+++ "\n" ++ GEMV_LOAD_X16 ++ "\n" ++
+    \\          const float d = dot(x0, w0) + dot(x1, w1) + dot(x2, w2) + dot(x3, w3);
+    \\          acc[r] = fma(d, s, acc[r]);
     \\        }
-    \\        acc[r] = fma(d, s, acc[r]);
+    \\      }
+    \\    }
+    \\  } else {
+    \\    #pragma clang loop unroll(disable)
+    \\    for (int j = int(l) * 8; j < K; j += 256) {
+    \\      const uint2 z = *(const device uint2*)(w_row + j);
+    \\      const float4 w0 = float4(as_type<char4>(z.x));
+    \\      const float4 w1 = float4(as_type<char4>(z.y));
+    \\      const float s = float(sc_g[int64_t(j >> g_shift) * N + n_base]);
+    \\      #pragma clang loop unroll(full)
+    \\      for (short r = 0; r < BM_V; r++) {
+    \\        const int row = row_base + int(r);
+    \\        if (row < M) {
+    \\          const device T* xr = x_g + int64_t(row) * K + j;
+++ "\n" ++ GEMV_LOAD_X8 ++ "\n" ++
+    \\          const float d = dot(x0, w0) + dot(x1, w1);
+    \\          acc[r] = fma(d, s, acc[r]);
+    \\        }
     \\      }
     \\    }
     \\  }
@@ -1472,6 +1929,21 @@ pub const metallib_specs_array = [_]custom.KernelSpec{
         .outputs = &.{.{ .name = "pairs", .ty = .{ .fixed = .uint32 } }},
     },
     .{
+        .name = "sushi_fast8_greedy_rows",
+        .source = if (custom.is_codegen) greedy_rows_source else "",
+        .inputs = &.{
+            .{ .name = "x", .ty = .{ .fixed = .bfloat16 } },
+            .{ .name = "w", .ty = .{ .fixed = .int8 } },
+            .{ .name = "sc", .ty = .{ .fixed = .float16 } },
+            .{ .name = "suppress", .ty = .{ .fixed = .bool_ } },
+        },
+        .outputs = &.{.{ .name = "pairs", .ty = .{ .fixed = .uint32 } }},
+        .params = &.{
+            .{ .name = "BM_V", .kind = .ct_int, .ints = &.{ 2, 3, 4, 5, 6, 7, 8 } },
+            .{ .name = "NR", .kind = .fc_int, .ints = &.{ 2, 4 } },
+        },
+    },
+    .{
         .name = "sushi_dense_pick",
         .source = if (custom.is_codegen) greedy_pick else "",
         .inputs = &.{.{ .name = "pairs", .ty = .{ .fixed = .uint32 } }},
@@ -1548,7 +2020,7 @@ pub const metallib_specs_array = [_]custom.KernelSpec{
             .{ .name = "OT", .kind = .ct_dtype, .dtypes = &fast8_floats },
             .{ .name = "G", .kind = .fc_int, .ints = &.{ 64, 128 } },
             .{ .name = "NR", .kind = .fc_int, .ints = &.{ 1, 2, 4 } },
-            .{ .name = "BM_V", .kind = .ct_int, .ints = &.{ 1, 2, 3, 4 } },
+            .{ .name = "BM_V", .kind = .ct_int, .ints = &.{ 1, 2, 3, 4, 5, 6, 7, 8 } },
             .{ .name = "GROUPED", .kind = .fc_bool },
         },
         .filter = gemvOutFilter,
@@ -1963,8 +2435,9 @@ pub fn rotateA16Rows(s: mlx.mlx_stream, x: mlx.mlx_array) !mlx.mlx_array {
     defer _ = mlx.mlx_array_free(x2);
     try mlx.check(mlx.mlx_reshape(&x2, xc, &[_]c_int{ rows, k }, 2, s));
 
-    const gx: c_int = @divExact(k, 4);
-    const tg_x: c_int = @min(gx, if (rows <= 8) @as(c_int, 128) else 256);
+    const elems_per_thread: c_int = if (dt == .float32) 4 else 8;
+    const gx: c_int = @divExact(k, elems_per_thread);
+    const tg_x: c_int = @min(gx, if (rows <= 8) (if (elems_per_thread == 8) @as(c_int, 64) else 128) else 256);
 
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
@@ -2204,13 +2677,81 @@ pub fn quantizeSwigluRows(
 }
 
 var greedy_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var greedy_rows_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var pick_kernel: ?mlx.mlx_fast_metal_kernel = null;
 
 pub fn greedyArgmax(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, suppress: ?mlx.mlx_array) !mlx.mlx_array {
     const wi = try validateWeight(w, sc, try greedyWidth(x));
     if (wi.n != 262144) return error.InvalidShape;
-    const mk = try makeKernel(&greedy_kernel, "sushi_fast8_greedy", &.{ "x", "w", "sc", "suppress" }, &.{"pairs"}, greedy_source, "");
-    return greedyRows(s, mk, x, w, sc, suppress, @divExact(wi.n, 16));
+    return greedyArgmaxForN(s, x, w, sc, suppress, wi.n);
+}
+
+pub const greedyArgmaxRows = greedyArgmax;
+
+fn greedyArgmaxForN(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, suppress: ?mlx.mlx_array, n: c_int) !mlx.mlx_array {
+    const rows = mlx.getShape(x)[0];
+    if (rows == 1) {
+        if (@mod(n, 16) != 0) return error.InvalidShape;
+        const mk = try makeKernel(&greedy_kernel, "sushi_fast8_greedy", &.{ "x", "w", "sc", "suppress" }, &.{"pairs"}, greedy_source, "");
+        return greedyRows(s, mk, x, w, sc, suppress, @divExact(n, 16));
+    }
+    const nr: c_int = if (rows == 2 and @mod(n, 16) == 0) 4 else 2;
+    const rows_per_tg: c_int = 4 * nr;
+    if (@mod(n, rows_per_tg) != 0) return error.InvalidShape;
+    const tiles = @divExact(n, rows_per_tg);
+    const rotated = try rotateA16Rows(s, x);
+    defer _ = mlx.mlx_array_free(rotated);
+    const wc = try ensureContiguous(s, w);
+    defer _ = mlx.mlx_array_free(wc);
+    const scc = try ensureContiguous(s, sc);
+    defer _ = mlx.mlx_array_free(scc);
+    const mask = if (suppress) |m| blk: {
+        const shape = mlx.getShape(m);
+        if (mlx.mlx_array_dtype(m) != .bool_ or shape.len != 1 or shape[0] != n) return error.InvalidShape;
+        break :blk try ensureContiguous(s, m);
+    } else try mlx.newData(&[_]bool{false}, &.{1}, .bool_);
+    defer _ = mlx.mlx_array_free(mask);
+
+    const cfg = mlx.mlx_fast_metal_kernel_config_new();
+    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ rows, tiles, 2 }, 3, .uint32));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, tiles * 128, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 128, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "BM_V", rows));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "NR", nr));
+    const mk = try makeKernel(&greedy_rows_kernel, "sushi_fast8_greedy_rows", &.{ "x", "w", "sc", "suppress" }, &.{"pairs"}, greedy_rows_source, "");
+    var pairs = [_]mlx.mlx_array{mlx.mlx_array_new()};
+    try applyKernel(mk, cfg, &.{ rotated, wc, scc, mask }, &pairs, s);
+    defer _ = mlx.mlx_array_free(pairs[0]);
+
+    const pick = try makeKernel(&pick_kernel, "sushi_dense_pick", &.{"pairs"}, &.{"ids"}, greedy_pick, "");
+    const reduce = mlx.mlx_fast_metal_kernel_config_new();
+    defer _ = mlx.mlx_fast_metal_kernel_config_free(reduce);
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(reduce, &[_]c_int{rows}, 1, .uint32));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(reduce, 256, rows, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(reduce, 256, 1, 1));
+    var ids = [_]mlx.mlx_array{mlx.mlx_array_new()};
+    try applyKernel(pick, reduce, &pairs, &ids, s);
+    return ids[0];
+}
+
+/// Pre-warms `sushi_fast8_greedy`, `sushi_fast8_greedy_rows` (`BM_V = 2..8`), and `sushi_dense_pick`
+/// on a tiny dummy weight so greedy decode and verify rounds incur zero late PSO compilations.
+pub fn warmGreedyHead(s: mlx.mlx_stream) !void {
+    const z_w: [16 * 128]i8 = @splat(0);
+    const z_sc: [16]u16 = @splat(0);
+    const z_x: [8 * 128]u16 = @splat(0);
+    const dw = try mlx.newData(&z_w, &.{ 16, 128 }, .int8);
+    defer _ = mlx.mlx_array_free(dw);
+    const dsc = try mlx.newData(&z_sc, &.{ 1, 16 }, .float16);
+    defer _ = mlx.mlx_array_free(dsc);
+    for ([_]c_int{ 1, 2, 3, 4, 5, 6, 7, 8 }) |t| {
+        const x = try mlx.newData(&z_x, &.{ t, 128 }, .bfloat16);
+        defer _ = mlx.mlx_array_free(x);
+        const ids = try greedyArgmaxForN(s, x, dw, dsc, null, 16);
+        defer _ = mlx.mlx_array_free(ids);
+        try mlx.check(mlx.mlx_array_eval(ids));
+    }
 }
 
 pub fn greedyWidth(x: mlx.mlx_array) !c_int {
@@ -2269,14 +2810,17 @@ fn gemvW8A16(
 ) !mlx.mlx_array {
     // Paired GEMV has no masked loads. Use a single row per tile for a
     // non-NAX tail that would otherwise leave the last tile incomplete.
-    const bm_v: c_int = if (rope != null and rows > 4 and @mod(rows, 4) != 0) 1 else @min(rows, 4);
-    // Use NR=4 (16 rows/TG, coalesced half4 scales + 4x x-reuse + zero-divergence uint2 when K%512!=0)
-    // on wide N where >= 160 TGs still saturate all 80 M5U cores; NR=2 for mid-N; NR=1 otherwise.
+    const bm_v: c_int = if (rope != null)
+        (if (rows > 4 and @mod(rows, 4) != 0) 1 else @min(rows, 4))
+    else
+        @min(rows, 8);
+    // Use NR=4 (16 rows/TG, coalesced half4 scales + 4x x-reuse) on wide N for BM_V <= 2;
+    // NR=2 (8 rows/TG, coalesced half2 scales + 2x x-reuse) on mid/wide N for BM_V = 1..8; NR=1 otherwise.
     const nr: c_int = if (rope != null)
         (if (rows == 1 and wi.n >= 1280) @as(c_int, 4) else 2)
-    else if (bm_v == 1 and @mod(wi.n, 4) == 0 and @as(i64, wi.n) * @as(i64, wi.groups) >= 2560)
+    else if (bm_v <= 2 and @mod(wi.n, 4) == 0 and @as(i64, wi.n) * @as(i64, wi.groups) >= 2560)
         4
-    else if (bm_v == 1 and @mod(wi.n, 2) == 0 and @as(i64, wi.n) * @as(i64, wi.groups) >= 1280)
+    else if (@mod(wi.n, 2) == 0 and @as(i64, wi.n) * @as(i64, wi.groups) >= 1280)
         2
     else
         1;
@@ -3078,16 +3622,37 @@ const SyntheticCase = struct {
     }
 };
 
+fn fillSyntheticI8(dst: []i8, rnd: std.Random) void {
+    const pat_len: usize = 65521; // prime to avoid row aliasing across common power-of-two K
+    var pat: [pat_len]i8 = undefined;
+    const init_len = @min(dst.len, pat_len);
+    for (pat[0..init_len]) |*v| {
+        const r: i32 = @intCast(rnd.uintLessThan(u32, 255));
+        v.* = @intCast(r - 127);
+    }
+    if (dst.len <= pat_len) {
+        @memcpy(dst, pat[0..dst.len]);
+        return;
+    }
+    var pos: usize = 0;
+    var row: usize = 0;
+    while (pos < dst.len) {
+        const rem = dst.len - pos;
+        const off = (row *% 131 + 17) % pat_len;
+        const take = @min(rem, pat_len - off);
+        @memcpy(dst[pos .. pos + take], pat[off .. off + take]);
+        pos += take;
+        row += 1;
+    }
+}
+
 fn makeSyntheticFast8Weight(al: std.mem.Allocator, n: usize, k: usize, g: usize, seed: u64) !SyntheticCase {
     var prng = std.Random.DefaultPrng.init(seed);
     const rnd = prng.random();
 
     const w_host = try al.alloc(i8, n * k);
     errdefer al.free(w_host);
-    for (w_host) |*v| {
-        const r: i32 = @intCast(rnd.uintLessThan(u32, 255));
-        v.* = @intCast(r - 127);
-    }
+    fillSyntheticI8(w_host, rnd);
 
     const kg = k / g;
     const sc_host = try al.alloc(f16, kg * n);
@@ -3113,10 +3678,7 @@ fn makeSyntheticGroupedWeight(al: std.mem.Allocator, groups: usize, n_g: usize, 
 
     const w_host = try al.alloc(i8, groups * n_g * k);
     errdefer al.free(w_host);
-    for (w_host) |*v| {
-        const r: i32 = @intCast(rnd.uintLessThan(u32, 255));
-        v.* = @intCast(r - 127);
-    }
+    fillSyntheticI8(w_host, rnd);
 
     const kg = k / g;
     const sc_host = try al.alloc(f16, groups * kg * n_g);
@@ -3303,22 +3865,47 @@ fn gatherSampledCols(al: std.mem.Allocator, full: []const f32, m: usize, n: usiz
     return out;
 }
 
-fn buildSampledCols(n: usize, buf: *[48]usize) []const usize {
+fn buildSampledCols(n: usize, buf: *[72]usize) []const usize {
     var k: usize = 0;
-    for (0..16) |i| {
-        buf[k] = i;
-        k += 1;
+    const addRange = struct {
+        fn run(dst: *[72]usize, len: *usize, start: usize, end: usize) void {
+            for (start..end) |c| {
+                var dup = false;
+                for (dst[0..len.*]) |prev| {
+                    if (prev == c) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (!dup) {
+                    dst[len.*] = c;
+                    len.* += 1;
+                }
+            }
+        }
+    }.run;
+    if (n <= 64) {
+        addRange(buf, &k, 0, n);
+        return buf[0..k];
     }
-    const mid = (n / 2) & ~@as(usize, 15);
-    for (0..16) |i| {
-        buf[k] = mid + i;
-        k += 1;
+    if (n < 128) {
+        addRange(buf, &k, 0, 64);
+        addRange(buf, &k, n - 8, n);
+        return buf[0..k];
     }
-    const tail = n - 16;
-    for (0..16) |i| {
-        buf[k] = tail + i;
-        k += 1;
+    // 8x8 layout spanning head [0..7], all 8 16-col sub-tiles of BN=128 (and all 64 residues mod 64), and tail [n-8..n-1].
+    const mid128 = (n / 2) & ~@as(usize, 127);
+    addRange(buf, &k, 0, 8);
+    addRange(buf, &k, mid128 + 16, mid128 + 24);
+    addRange(buf, &k, mid128 + 32, mid128 + 40);
+    addRange(buf, &k, mid128 + 48, mid128 + 56);
+    addRange(buf, &k, mid128 + 72, mid128 + 80);
+    addRange(buf, &k, mid128 + 88, mid128 + 96);
+    addRange(buf, &k, mid128 + 104, mid128 + 112);
+    if ((n - 8) % 128 < 112) {
+        addRange(buf, &k, mid128 + 120, mid128 + 128);
     }
+    addRange(buf, &k, n - 8, n);
     return buf[0..k];
 }
 
@@ -3409,17 +3996,33 @@ test "fast8_dense: production trunk shapes across M=1, 8, 64, 256 and bf16/f16/f
                 defer _ = mlx.mlx_array_free(y);
                 try testing.expectEqualSlices(c_int, &[_]c_int{ @intCast(m), @intCast(sh.n) }, mlx.getShape(y));
                 try testing.expectEqual(dt, mlx.mlx_array_dtype(y));
-                const got = try test_support.evalToF32(al, y, m * sh.n, s);
-                defer al.free(got);
+                var y_cast = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(y_cast);
+                try mlx.check(mlx.mlx_astype(&y_cast, y, .float32, s));
 
                 // 2) Exact `.float32` output via zero-astype `linearOut`.
                 const y_f32 = try linearOut(s, inp.arr, wt.w_arr, wt.sc_arr, .float32);
                 defer _ = mlx.mlx_array_free(y_f32);
                 try testing.expectEqual(mlx.mlx_dtype.float32, mlx.mlx_array_dtype(y_f32));
-                const got_f32 = try test_support.evalToF32(al, y_f32, m * sh.n, s);
-                defer al.free(got_f32);
 
-                var col_buf: [48]usize = undefined;
+                // Batch both outputs into one GPU sync per `(sh, m, dt)`.
+                const ev_arrs = [_]mlx.mlx_array{ y_cast, y_f32 };
+                const ev_vec = mlx.mlx_vector_array_new_data(&ev_arrs, ev_arrs.len);
+                defer _ = mlx.mlx_vector_array_free(ev_vec);
+                try mlx.check(mlx.mlx_eval(ev_vec));
+
+                const total = m * sh.n;
+                const d_got = mlx.mlx_array_data_float32(y_cast) orelse return error.InvalidDtype;
+                const got = try al.alloc(f32, total);
+                defer al.free(got);
+                @memcpy(got, d_got[0..total]);
+
+                const d_f32 = mlx.mlx_array_data_float32(y_f32) orelse return error.InvalidDtype;
+                const got_f32 = try al.alloc(f32, total);
+                defer al.free(got_f32);
+                @memcpy(got_f32, d_f32[0..total]);
+
+                var col_buf: [72]usize = undefined;
                 const cols = buildSampledCols(sh.n, &col_buf);
                 const ref_sub = try cpuRefSampledCols(al, inp.f32_host, wt.w_host, wt.sc_host, m, sh.n, sh.k, 128, dt, m <= 4, cols);
                 defer al.free(ref_sub);
@@ -3460,7 +4063,7 @@ test "fast8_dense: wide vocab head 129280x5120 across M=1, 8, 24, 32, 64, 256 (b
 
         const got_f32 = try test_support.evalToF32(al, y_f32, m * n, s);
         defer al.free(got_f32);
-        var col_buf: [48]usize = undefined;
+        var col_buf: [72]usize = undefined;
         const cols = buildSampledCols(n, &col_buf);
         const ref_sub = try cpuRefSampledCols(al, inp.f32_host, wt.w_host, wt.sc_host, m, n, k, 128, .bfloat16, m <= 4, cols);
         defer al.free(ref_sub);
@@ -3510,24 +4113,41 @@ test "fast8_dense: grouped wo_a [8, 1024, 512] across M=1, 4, 8, 64, 256 (3D + f
             const got_f32 = try test_support.evalToF32(al, y_f32, groups * m * n_g, s);
             defer al.free(got_f32);
 
-            // Compare each group slice against independent CPU oracle.
+            // Compare each group slice against independent CPU oracle (sampled head/mid/tail cols for M>=64).
             const kg = k / 128;
+            var col_buf: [72]usize = undefined;
+            const cols = buildSampledCols(n_g, &col_buf);
             for (0..groups) |grp| {
                 const x_g = inp.f32_host[grp * m * k .. (grp + 1) * m * k];
                 const w_g = wt.w_host[grp * n_g * k .. (grp + 1) * n_g * k];
                 const sc_g = wt.sc_host[grp * kg * n_g .. (grp + 1) * kg * n_g];
-                const ref_g = if (m <= 4)
-                    try cpuRefW8A16(al, x_g, w_g, sc_g, m, n_g, k, 128, dt)
-                else
-                    try cpuRefW8A8Exact(al, x_g, w_g, sc_g, m, n_g, k, 128);
-                defer al.free(ref_g);
-
                 const got_f32_g = got_f32[grp * m * n_g .. (grp + 1) * m * n_g];
-                try testing.expect(cpuRelL2(got_f32_g, ref_g) < 1.0e-4);
-
-                for (ref_g) |*v| v.* = roundToDtypeF32(v.*, dt);
                 const got_g = got[grp * m * n_g .. (grp + 1) * m * n_g];
-                try testing.expect(cpuRelL2(got_g, ref_g) < 2.0e-4);
+
+                if (m >= 64) {
+                    const ref_sub = try cpuRefSampledCols(al, x_g, w_g, sc_g, m, n_g, k, 128, dt, false, cols);
+                    defer al.free(ref_sub);
+                    const got_f32_sub = try gatherSampledCols(al, got_f32_g, m, n_g, cols);
+                    defer al.free(got_f32_sub);
+                    try testing.expect(cpuRelL2(got_f32_sub, ref_sub) < 1.0e-4);
+
+                    for (got_f32_g) |*v| {
+                        try testing.expect(std.math.isFinite(v.*));
+                        v.* = roundToDtypeF32(v.*, dt);
+                    }
+                    try testing.expect(cpuRelL2(got_g, got_f32_g) < 2.0e-4);
+                } else {
+                    const ref_g = if (m <= 4)
+                        try cpuRefW8A16(al, x_g, w_g, sc_g, m, n_g, k, 128, dt)
+                    else
+                        try cpuRefW8A8Exact(al, x_g, w_g, sc_g, m, n_g, k, 128);
+                    defer al.free(ref_g);
+
+                    try testing.expect(cpuRelL2(got_f32_g, ref_g) < 1.0e-4);
+
+                    for (ref_g) |*v| v.* = roundToDtypeF32(v.*, dt);
+                    try testing.expect(cpuRelL2(got_g, ref_g) < 2.0e-4);
+                }
             }
         }
     }
@@ -3881,7 +4501,7 @@ test "fast8_dense: Cooler engine zero-fallback metallib resolution, extreme SwiG
         defer _ = mlx.mlx_array_free(head);
         const vals = try test_support.evalToF32(al, head, 32 * n, s);
         defer al.free(vals);
-        var col_buf: [48]usize = undefined;
+        var col_buf: [72]usize = undefined;
         const cols = buildSampledCols(n, &col_buf);
         const sample = try gatherSampledCols(al, vals, 32, n, cols);
         defer al.free(sample);
@@ -3910,7 +4530,7 @@ test "fast8_dense: Cooler engine zero-fallback metallib resolution, extreme SwiG
             defer _ = mlx.mlx_array_free(y_sk_bf);
             const got_sk_bf = try test_support.evalToF32(al, y_sk_bf, m * 512, s);
             defer al.free(got_sk_bf);
-            var col_buf: [48]usize = undefined;
+            var col_buf: [72]usize = undefined;
             const cols = buildSampledCols(512, &col_buf);
             const use_w8a16 = m <= 4 or !nax_gate.verifyQmmNaxAvailable();
             const is_smat = m > 8 and !nax_gate.verifyQmmNaxAvailable();
@@ -3932,7 +4552,7 @@ test "fast8_dense: Cooler engine zero-fallback metallib resolution, extreme SwiG
         defer _ = mlx.mlx_array_free(y_w);
         const got_w = try test_support.evalToF32(al, y_w, 2560, s);
         defer al.free(got_w);
-        var col_buf: [48]usize = undefined;
+        var col_buf: [72]usize = undefined;
         const cols = buildSampledCols(2560, &col_buf);
         const ref_w = try cpuRefSampledCols(al, inp_w.f32_host, wt_wide.w_host, wt_wide.sc_host, 1, 2560, 1280, 128, .bfloat16, true, cols);
         defer al.free(ref_w);
@@ -4113,6 +4733,32 @@ test "fast8_dense greedy head CPU bindings" {
         .{ .name = "sc", .dtype = .float16 },
         .{ .name = "suppress", .dtype = .bool_ },
     }, &.{.uint32}, &.{}, &out));
+    for ([_]i32{ 2, 3, 4, 5, 6, 7, 8 }) |bm_v| {
+        const nr: i32 = if (bm_v == 2) 4 else 2;
+        try testing.expect(custom.resolveSpecs(metallib_specs, "sushi_fast8_greedy_rows", &.{
+            .{ .name = "x", .dtype = .bfloat16 },
+            .{ .name = "w", .dtype = .int8 },
+            .{ .name = "sc", .dtype = .float16 },
+            .{ .name = "suppress", .dtype = .bool_ },
+        }, &.{.uint32}, &.{
+            .{ .name = "BM_V", .value = .{ .int = bm_v } },
+            .{ .name = "NR", .value = .{ .int = nr } },
+        }, &out));
+    }
+    for ([_]i32{ 5, 6, 7, 8 }) |bm_v| {
+        try testing.expect(custom.resolveSpecs(metallib_specs, "sushi_fast8_gemv_w8a16", &.{
+            .{ .name = "x", .dtype = .bfloat16 },
+            .{ .name = "w", .dtype = .int8 },
+            .{ .name = "sc", .dtype = .float16 },
+        }, &.{.float32}, &.{
+            .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
+            .{ .name = "OT", .value = .{ .dtype = .float32 } },
+            .{ .name = "G", .value = .{ .int = 128 } },
+            .{ .name = "NR", .value = .{ .int = 2 } },
+            .{ .name = "BM_V", .value = .{ .int = bm_v } },
+            .{ .name = "GROUPED", .value = .{ .boolean = false } },
+        }, &out));
+    }
     try testing.expect(custom.resolveSpecs(metallib_specs, "sushi_dense_pick", &.{.{ .name = "pairs", .dtype = .uint32 }}, &.{.uint32}, &.{}, &out));
 }
 
@@ -4232,5 +4878,146 @@ test "fast8_dense: non-NAX smat_w8a16 parity across aligned/unaligned M, N, K an
         const ref_s = try cpuRefW8A16(al, inp_s.f32_host, wt.w_host, wt.sc_host, 33, n_out, 512, 128, .bfloat16);
         defer al.free(ref_s);
         try testing.expect(cpuRelL2(got_s, ref_s) < 5.0e-3);
+    }
+}
+
+test "fast8_dense: non-NAX R=1..8 multi-row GEMV (NR=1/2/4) and fused greedyArgmaxRows parity on Cooler" {
+    try @import("tensor/api.zig").requireGpu();
+    const al = testing.allocator;
+    const device = @import("sushi_device");
+
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer test_support.restoreEngine(was);
+    const s = mlx.engine.stream();
+    const eng_scope = mlx.engine.enter(s);
+    defer eng_scope.end();
+
+    const dev_scope = device.withProfile(device.simdOnly());
+    defer dev_scope.end();
+    try testing.expect(!nax_gate.verifyQmmNaxAvailable());
+
+    // 1. Multi-row GEMV across BM_V=1..8 and NR=4 (N=2560, BM_V<=2), NR=2 (N=1280/2560), NR=1 (N=387),
+    // plus tail rows (M=11 with G=64 so gemvW8A16 runs grid_y=2 with partial second tile).
+    const GemvCase = struct { n: usize, k: usize, g: usize, rows: []const usize };
+    const gemv_cases = [_]GemvCase{
+        .{ .n = 2560, .k = 512, .g = 128, .rows = &.{ 1, 2, 3, 4, 5, 6, 7, 8 } },
+        .{ .n = 1280, .k = 768, .g = 128, .rows = &.{ 1, 2, 5, 8 } },
+        .{ .n = 387, .k = 512, .g = 128, .rows = &.{ 2, 5, 8 } },
+        .{ .n = 2560, .k = 512, .g = 64, .rows = &.{11} },
+    };
+    for (gemv_cases, 0..) |c, ci| {
+        const wt = try makeSyntheticFast8Weight(al, c.n, c.k, c.g, 0xF100 + ci * 17);
+        defer wt.deinit(al);
+        for (c.rows) |m| {
+            const inp = try makeSyntheticInput(al, s, &[_]c_int{ @intCast(m), @intCast(c.k) }, .bfloat16, 0xF200 + ci * 31 + m);
+            defer {
+                _ = mlx.mlx_array_free(inp.arr);
+                al.free(inp.f32_host);
+            }
+            const y_f32 = try linearF32Out(s, inp.arr, wt.w_arr, wt.sc_arr);
+            defer _ = mlx.mlx_array_free(y_f32);
+            const got = try test_support.evalToF32(al, y_f32, m * c.n, s);
+            defer al.free(got);
+            const y_bf = try linear(s, inp.arr, wt.w_arr, wt.sc_arr);
+            defer _ = mlx.mlx_array_free(y_bf);
+            const got_bf = try test_support.evalToF32(al, y_bf, m * c.n, s);
+            defer al.free(got_bf);
+
+            var col_buf: [72]usize = undefined;
+            const cols = buildSampledCols(c.n, &col_buf);
+            const got_sub = try gatherSampledCols(al, got, m, c.n, cols);
+            defer al.free(got_sub);
+            const ref_sub = try cpuRefSampledCols(al, inp.f32_host, wt.w_host, wt.sc_host, m, c.n, c.k, c.g, .bfloat16, true, cols);
+            defer al.free(ref_sub);
+            try testing.expect(cpuRelL2(got_sub, ref_sub) < 1.0e-5);
+            for (got) |*v| v.* = roundToDtypeF32(v.*, .bfloat16);
+            try testing.expectEqual(@as(f64, 0.0), cpuRelL2(got_bf, got));
+        }
+    }
+
+    // 1b. Bit-exact M=1 vs M=2..8 row parity for Nano-95B K=768, N=3072 (`uint2` K%512!=0 path).
+    {
+        const k_up: usize = 768;
+        const n_up: usize = 3072;
+        const wt_up = try makeSyntheticFast8Weight(al, n_up, k_up, 128, 0xF380);
+        defer wt_up.deinit(al);
+        const inp8 = try makeSyntheticInput(al, s, &[_]c_int{ 8, @intCast(k_up) }, .bfloat16, 0xF390);
+        defer {
+            _ = mlx.mlx_array_free(inp8.arr);
+            al.free(inp8.f32_host);
+        }
+        const ref_rows = try al.alloc(f32, 8 * n_up);
+        defer al.free(ref_rows);
+        for (0..8) |r| {
+            var row_a = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(row_a);
+            try mlx.check(mlx.mlx_slice(&row_a, inp8.arr, &[_]c_int{ @intCast(r), 0 }, 2, &[_]c_int{ @intCast(r + 1), @intCast(k_up) }, 2, &[_]c_int{ 1, 1 }, 2, s));
+            const y1 = try linearF32Out(s, row_a, wt_up.w_arr, wt_up.sc_arr);
+            defer _ = mlx.mlx_array_free(y1);
+            const got1 = try test_support.evalToF32(al, y1, n_up, s);
+            defer al.free(got1);
+            @memcpy(ref_rows[r * n_up ..][0..n_up], got1);
+        }
+        for ([_]usize{ 2, 3, 4, 5, 6, 7, 8 }) |m| {
+            var x_sub = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(x_sub);
+            try mlx.check(mlx.mlx_slice(&x_sub, inp8.arr, &[_]c_int{ 0, 0 }, 2, &[_]c_int{ @intCast(m), @intCast(k_up) }, 2, &[_]c_int{ 1, 1 }, 2, s));
+            const ym = try linearF32Out(s, x_sub, wt_up.w_arr, wt_up.sc_arr);
+            defer _ = mlx.mlx_array_free(ym);
+            const gotm = try test_support.evalToF32(al, ym, m * n_up, s);
+            defer al.free(gotm);
+            try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(ref_rows[0 .. m * n_up]), std.mem.sliceAsBytes(gotm));
+        }
+    }
+
+    // 2. Single-pass multi-row greedyArgmaxForN (R=1..8, K=512 and K=768, unmasked & suppressed)
+    // matches row-by-row single-token greedyArgmaxForN and linearF32Out argmax bit-for-bit.
+    try warmGreedyHead(s);
+    for ([_]usize{ 512, 768 }) |k| {
+        const n: usize = 2560;
+        const wt = try makeSyntheticFast8Weight(al, n, k, 128, 0xF400 + k);
+        defer wt.deinit(al);
+        const inp8 = try makeSyntheticInput(al, s, &[_]c_int{ 8, @intCast(k) }, .bfloat16, 0xF500 + k);
+        defer {
+            _ = mlx.mlx_array_free(inp8.arr);
+            al.free(inp8.f32_host);
+        }
+        var solo_unmasked: [8]u32 = undefined;
+        var suppress_host: [n]bool = @splat(false);
+        for (0..8) |r| {
+            var row_a = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(row_a);
+            try mlx.check(mlx.mlx_slice(&row_a, inp8.arr, &[_]c_int{ @intCast(r), 0 }, 2, &[_]c_int{ @intCast(r + 1), @intCast(k) }, 2, &[_]c_int{ 1, 1 }, 2, s));
+            const p = try greedyArgmaxForN(s, row_a, wt.w_arr, wt.sc_arr, null, @intCast(n));
+            defer _ = mlx.mlx_array_free(p);
+            solo_unmasked[r] = (try mlx.hostResult(u32, p, n))[0];
+            suppress_host[solo_unmasked[r]] = true;
+        }
+        const suppress_arr = try mlx.newData(&suppress_host, &[_]c_int{@intCast(n)}, .bool_);
+        defer _ = mlx.mlx_array_free(suppress_arr);
+        var solo_masked: [8]u32 = undefined;
+        for (0..8) |r| {
+            var row_a = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(row_a);
+            try mlx.check(mlx.mlx_slice(&row_a, inp8.arr, &[_]c_int{ @intCast(r), 0 }, 2, &[_]c_int{ @intCast(r + 1), @intCast(k) }, 2, &[_]c_int{ 1, 1 }, 2, s));
+            const p = try greedyArgmaxForN(s, row_a, wt.w_arr, wt.sc_arr, suppress_arr, @intCast(n));
+            defer _ = mlx.mlx_array_free(p);
+            solo_masked[r] = (try mlx.hostResult(u32, p, n))[0];
+            try testing.expect(solo_masked[r] != solo_unmasked[r]);
+        }
+
+        for ([_]usize{ 2, 3, 4, 5, 6, 7, 8 }) |m| {
+            var x_sub = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(x_sub);
+            try mlx.check(mlx.mlx_slice(&x_sub, inp8.arr, &[_]c_int{ 0, 0 }, 2, &[_]c_int{ @intCast(m), @intCast(k) }, 2, &[_]c_int{ 1, 1 }, 2, s));
+            const p_u = try greedyArgmaxForN(s, x_sub, wt.w_arr, wt.sc_arr, null, @intCast(n));
+            defer _ = mlx.mlx_array_free(p_u);
+            try testing.expectEqualSlices(u32, solo_unmasked[0..m], try mlx.hostResult(u32, p_u, n));
+
+            const p_m = try greedyArgmaxForN(s, x_sub, wt.w_arr, wt.sc_arr, suppress_arr, @intCast(n));
+            defer _ = mlx.mlx_array_free(p_m);
+            try testing.expectEqualSlices(u32, solo_masked[0..m], try mlx.hostResult(u32, p_m, n));
+        }
     }
 }

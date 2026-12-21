@@ -34,21 +34,57 @@ pub fn drafterDiag() @import("../drafter_rows.zig").Diag {
     return @import("../drafter_rows.zig").parseDiag(std.mem.span(value), max_rows);
 }
 
+pub fn soloCostPriorsFor(hidden_size: usize, expert_resident: bool, has_g17: bool) ?@import("../drafter_rows.zig").CostPriors {
+    if (!expert_resident) return null;
+    if (has_g17) {
+        return if (hidden_size <= 4096)
+            .{ .plain_ms = 7.8, .step_ms = 0.7, .draft_ms = 0.8 }
+        else
+            .{ .plain_ms = 20.5, .step_ms = 2.2, .draft_ms = 1.0 };
+    }
+    return if (hidden_size <= 4096)
+        .{ .plain_ms = 16.0, .step_ms = 3.0, .draft_ms = 3.5 }
+    else
+        .{ .plain_ms = 42.0, .step_ms = 7.5, .draft_ms = 4.5 };
+}
+
 pub fn soloCostPriors(xfm: *const Trunk) ?@import("../drafter_rows.zig").CostPriors {
     if (xfm.arch_state.mistral5.model) |m| {
         if (m.dflash != null) {
             return .{ .plain_ms = 18.2, .step_ms = 2.6, .draft_ms = 1.6 };
         }
     }
-    if (!xfm.config.expert_resident) return null;
-    return if (xfm.config.hidden_size <= 4096)
-        .{ .plain_ms = 7.8, .step_ms = 0.7, .draft_ms = 0.8 }
-    else
-        .{ .plain_ms = 20.5, .step_ms = 2.2, .draft_ms = 1.0 };
+    const has_g17 = @import("sushi_device").current().has(.matrix_g17);
+    return soloCostPriorsFor(xfm.config.hidden_size, xfm.config.expert_resident, has_g17);
 }
 
-pub fn stageBlock(_: *const Trunk) u32 {
-    return depth;
+pub fn exactVerifyRowsFor(is_pair1: bool, has_g17: bool, max_h: usize) usize {
+    if (is_pair1 and has_g17) {
+        const limit: usize = @intCast(@max(0, @import("mistral5_pair1_moe.zig").decodeTokensG17(max_h)));
+        return @min(@as(usize, max_rows), limit);
+    }
+    return max_rows;
+}
+
+// G17 uses INT8 for sorted ragged routes. Stay below both triggers in needsSort.
+pub fn exactLosslessRowsG17(nax_min_rows: usize, top_k: usize) usize {
+    return @min(max_rows, nax_min_rows -| 1, 512 / @max(top_k, 1));
+}
+
+pub fn exactVerifyRows(xfm: *const Trunk) usize {
+    const c = if (xfm.config.mistral5) |*cfg| cfg else return max_rows;
+    const is_pair1 = @import("mistral5_bill.zig").isPair1(c);
+    const has_g17 = @import("sushi_device").current().has(.matrix_g17);
+    var limit = exactVerifyRowsFor(is_pair1, has_g17, c.moe.expert_hidden_dim);
+    if (has_g17 and c.pack != null and (!is_pair1 or c.hybridProbe())) {
+        const lossless = @import("mistral5_lossless_kernels.zig");
+        limit = @min(limit, exactLosslessRowsG17(@intCast(lossless.naxMinRows()), c.moe.top_k));
+    }
+    return limit;
+}
+
+pub fn stageBlock(xfm: *const Trunk) u32 {
+    return @intCast(@min(@as(usize, depth), exactVerifyRows(xfm) -| 1));
 }
 
 const shortlist = @import("mistral5_shortlist.zig");
@@ -56,6 +92,9 @@ const Pick = shortlist.Pick;
 const sampler = @import("../sampler.zig");
 const spec = @import("../spec_commit.zig");
 pub const early_stop_cum_p: f32 = 0.20;
+pub const non_nax_early_stop_cum_p: f32 = 0.30;
+pub const early_stop_step_p: f32 = 0.28;
+pub const non_nax_early_stop_step_p: f32 = 0.38;
 
 const Sample = struct {
     sampling: sampler.SamplingParams,
@@ -71,6 +110,23 @@ const Sample = struct {
         const p = std.math.clamp(q.probOf(row, self.suppress, id), 1e-12, 1 - 1e-12);
         return .{ .id = id, .conf = @floatCast(std.math.clamp(@log(p / (1 - p)), -12, 12)) };
     }
+
+    fn pickShortlist(self: *const Sample, allocator: std.mem.Allocator, cand_ids: []const u32, cand_scores: []const f32, i: usize) !Pick {
+        var local_sup_buf: [2048]bool = undefined;
+        const local_sup: ?[]const bool = if (self.suppress) |sup| blk: {
+            if (cand_ids.len > local_sup_buf.len) return error.TensorShape;
+            for (cand_ids, 0..) |vid, idx| {
+                local_sup_buf[idx] = vid < sup.len and sup[vid];
+            }
+            break :blk local_sup_buf[0..cand_ids.len];
+        } else null;
+        var q = try spec.FilteredRow.init(allocator, cand_scores, local_sup, self.sampling);
+        defer q.deinit(allocator);
+        const u = spec.drawUniform(self.root, self.base +% i, spec.DRAFT_DRAW_SALT);
+        const local_idx = q.sample(cand_scores, local_sup, u);
+        const p = std.math.clamp(q.probOf(cand_scores, local_sup, local_idx), 1e-12, 1 - 1e-12);
+        return .{ .id = cand_ids[local_idx], .conf = @floatCast(std.math.clamp(@log(p / (1 - p)), -12, 12)) };
+    }
 };
 
 pub const Draft = struct {
@@ -78,18 +134,28 @@ pub const Draft = struct {
     ids: []u32,
     conf: []f32,
     logits: []f32 = &.{},
+    logits_gpu: Arr = api.none,
 
     pub fn deinit(self: *Draft) void {
         self.allocator.free(self.ids);
         self.allocator.free(self.conf);
         self.allocator.free(self.logits);
+        api.free(self.logits_gpu);
     }
 };
 
+fn earlyStopThresholds() struct { cum_p: f32, step_p: f32 } {
+    return if (@import("sushi_device").current().has(.matrix_g17))
+        .{ .cum_p = early_stop_cum_p, .step_p = early_stop_step_p }
+    else
+        .{ .cum_p = non_nax_early_stop_cum_p, .step_p = non_nax_early_stop_step_p };
+}
+
 fn shouldStop(cum_p: *f32, conf: f32, i: usize) bool {
     const p = 1 / (1 + @exp(-conf));
+    const thr = earlyStopThresholds();
     cum_p.* *= p;
-    return cum_p.* < early_stop_cum_p or (i >= 1 and p < 0.28);
+    return cum_p.* < thr.cum_p or (i >= 1 and p < thr.step_p);
 }
 
 fn chain(allocator: std.mem.Allocator, session: anytype, pending: u32, limit: usize, vocab: usize, early_stop: bool) !Draft {
@@ -174,8 +240,6 @@ fn predictRows(m: *Model, reqs: []const *Request, pos_or_step: usize, embedding:
     else
         try o.concat(&.{ try o.rms(embedding, w.norm_e, eps), try o.rms(hidden, w.norm_h, eps) }, 1);
     const x = try fwd.linear(&o, joined, w.linear);
-    // Start the projection while the CPU encodes attention, experts and selection.
-    if (!prime_only) try api.asyncEval(&.{x});
     const attn_in = try o.rms(x, w.attention_norm, eps);
     if (prime_only) {
         const mtp_slot = m.config.num_dsa_blocks;
@@ -195,15 +259,25 @@ fn predictRows(m: *Model, reqs: []const *Request, pos_or_step: usize, embedding:
         }
         return api.none;
     }
+    // Overlap shortcut routed MoE with DSA attention in Cooler's concurrent pass:
+    // `routed` depends only on pre-attention `x`, zero dependency on `attn`!
+    const routed_pre: ?Arr = if (w.moe.shortcut_moe_pre_norm) |pre| blk: {
+        const routed_in = try o.rms(x, pre, eps);
+        break :blk try fwd.expertsRoutedOnly(&o, w.moe, routed_in, &m.config, null);
+    } else null;
     const attn = if (batched)
         try attentionBatch(&o, m, reqs, pos_or_step, attn_in)
     else
         try fwd.attention(&o, reqs[0], m.config.num_dsa_blocks, pos_or_step, attn_in, w.attention, head_cfg.dsa);
     const residual = try o.binary(.add, x, attn);
     const shared = try o.rms(residual, w.ffn_norm, eps);
-    const routed = if (w.moe.shortcut_moe_pre_norm) |pre| try o.rms(x, pre, eps) else shared;
-    const branches = try fwd.experts(&o, w.moe, shared, routed, &m.config, null);
-    const update = try o.binary(.add, branches.routed, branches.shared);
+    const update = if (routed_pre) |routed_out| blk: {
+        const shared_out = try fwd.sharedExpertOnly(&o, w.moe, shared, &m.config);
+        break :blk try o.binary(.add, routed_out, shared_out);
+    } else blk: {
+        const branches = try fwd.experts(&o, w.moe, shared, shared, &m.config, null);
+        break :blk try o.binary(.add, branches.routed, branches.shared);
+    };
     return api.retain(try o.rms(try o.binary(.add, residual, update), w.norm, eps));
 }
 
@@ -331,6 +405,17 @@ const Session = struct {
     pos: usize,
     hidden: Arr,
     sample: ?Sample,
+    gpu_rows: [depth]Arr = @splat(api.none),
+    n_gpu: usize = 0,
+    use_shortlist_gpu: bool = false,
+
+    fn deinitGpuRows(self: *Session) void {
+        for (self.gpu_rows[0..self.n_gpu]) |*a| {
+            api.free(a.*);
+            a.* = api.none;
+        }
+        self.n_gpu = 0;
+    }
 
     fn step(self: *Session, id: u32, row: []f32, i: usize) !Pick {
         const emb = try self.m.embed(&.{id});
@@ -340,6 +425,24 @@ const Session = struct {
         self.hidden = h;
         self.pos += 1;
         if (self.sample) |sample| {
+            if (self.use_shortlist_gpu) {
+                if (try shortlist.shortlistCandidates(self.m, h)) |*cands_val| {
+                    var cands = cands_val.*;
+                    defer cands.deinit();
+                    const v: c_int = @intCast(self.m.config.vocab_size);
+                    // Scatter exact 1024 shortlisted scores into [1, V] GPU row (-INFINITY elsewhere)
+                    // BEFORE host sync so GPU scatter overlaps with CPU sampling of the 1024 candidates!
+                    const gpu_row = try shortlist.scatterShortlistRow(cands.ids, cands.scores, v);
+                    errdefer api.free(gpu_row);
+                    try api.evalAll(&.{ cands.ids, cands.scores });
+                    const host_ids = try api.hostResult(u32, cands.ids, self.m.config.vocab_size);
+                    const host_scores = try api.hostResult(f32, cands.scores, null);
+                    const picked = try sample.pickShortlist(self.m.allocator, host_ids, host_scores, i);
+                    self.gpu_rows[self.n_gpu] = gpu_row;
+                    self.n_gpu += 1;
+                    return picked;
+                }
+            }
             const scores = try self.m.lmHead(h);
             defer api.free(scores);
             @memcpy(row, try api.hostResult(f32, scores, null));
@@ -354,8 +457,10 @@ pub fn draft(m: *Model, req: *Request, pending: u32, limit: usize) !Draft {
     return run(m, req, pending, limit, null);
 }
 
+/// Off: a draft here keeps no GPU logits, so a sampled draft pays the full head, a host copy and a host verdict
+/// per token. Unseeded sampled requests take the shortlist draft and the position-keyed draw check instead.
 pub fn stochasticDraftEnabled() bool {
-    return true;
+    return false;
 }
 
 pub fn draftSampled(m: *Model, req: *Request, pending: u32, limit: usize, sampling: sampler.SamplingParams, round_root: u64, draw_base: u64) !Draft {
@@ -379,6 +484,15 @@ fn earlyStopEnabled() bool {
         .rows, .sweep => false,
         .off, .log => true,
     };
+}
+
+fn isContiguousRange(indices: []const usize) bool {
+    if (indices.len <= 1) return true;
+    const base = indices[0];
+    for (indices[1..], 1..) |idx, offset| {
+        if (idx != base + offset) return false;
+    }
+    return true;
 }
 
 /// Each live row advances by one position. Only the uncommitted head cache is written.
@@ -418,13 +532,21 @@ pub fn draftBatch(m: *Model, reqs: []const *Request, pendings: []const u32, limi
         var tmp: Ops = .{ .s = m.s };
         defer tmp.deinit();
         const reuse = step != 0 and api.getShape(hidden)[0] == n;
+        const contiguous = !reuse and step != 0 and isContiguousRange(source[0..n]);
         for (active[0..n], 0..) |i, b| {
             live[b] = reqs[i];
             ids[b] = slots[i].ids[step];
-            if (!reuse) rows[b] = if (step == 0) reqs[i].hidden else try tmp.own(try model_mod.rows(hidden, source[b], source[b] + 1));
+            if (!reuse and !contiguous) rows[b] = if (step == 0) reqs[i].hidden else try tmp.own(try model_mod.rows(hidden, source[b], source[b] + 1));
         }
         const emb = try tmp.own(try m.embed(ids[0..n]));
-        const h = if (reuse) hidden else if (n == 1) rows[0] else try tmp.own(try api.concat(rows[0..n], 0));
+        const h = if (reuse)
+            hidden
+        else if (contiguous)
+            try tmp.own(try model_mod.rows(hidden, source[0], source[0] + n))
+        else if (n == 1)
+            rows[0]
+        else
+            try tmp.own(try api.concat(rows[0..n], 0));
         const next = try predictBatch(m, live[0..n], step, emb, h);
         api.free(hidden);
         hidden = next;
@@ -453,11 +575,116 @@ pub fn draftBatch(m: *Model, reqs: []const *Request, pendings: []const u32, limi
     }
 }
 
+/// GPU-chained single-command-buffer MTP drafting (single-cb-post-verify-replayssm-draft):
+/// Chains `finishRecorded` (GDP replays + MTP prime) and a burst of MTP draft steps on GPU via
+/// `embedIndices(prev_tok_gpu)` + `pickDraftGpu` before reading back `(ids, conf)` in one sync!
+fn chainGpuBurst(m: *Model, req: *Request, pending: u32, limit: usize, early_stop: bool) !Draft {
+    const n: usize = @min(limit, depth);
+    var ids: [max_rows]u32 = undefined;
+    var conf: [depth]f32 = undefined;
+    ids[0] = pending;
+    var pos: usize = req.cache.pos - 1;
+    var hidden = try api.retain(req.hidden);
+    defer api.free(hidden);
+    var prev_tok_gpu = api.none;
+    defer api.free(prev_tok_gpu);
+
+    var cum_p: f32 = 1;
+    var k: usize = 0;
+    while (k < n) {
+        const rem = n - k;
+        const burst: usize = if (!early_stop) rem else if (k == 0) @min(rem, 3) else @min(rem, 2);
+        var tok_arrs: [depth]Arr = @splat(api.none);
+        var conf_arrs: [depth]Arr = @splat(api.none);
+        var built: usize = 0;
+        defer {
+            for (tok_arrs[0..built]) |a| api.free(a);
+            for (conf_arrs[0..built]) |a| api.free(a);
+        }
+        var cur_tok_gpu = prev_tok_gpu;
+        for (0..burst) |j| {
+            const emb = if (k == 0 and j == 0)
+                try m.embed(&.{pending})
+            else
+                try m.embedIndices(cur_tok_gpu);
+            defer api.free(emb);
+            const h = try predict(m, req, pos, emb, hidden, false);
+            api.free(hidden);
+            hidden = h;
+            pos += 1;
+            const picked = try shortlist.pickDraftGpu(m, h);
+            tok_arrs[j] = picked[0];
+            conf_arrs[j] = picked[1];
+            built = j + 1;
+            cur_tok_gpu = picked[0];
+        }
+        var eval_list: [2 * depth]Arr = undefined;
+        for (0..burst) |j| {
+            eval_list[2 * j] = tok_arrs[j];
+            eval_list[2 * j + 1] = conf_arrs[j];
+        }
+        try api.evalAll(eval_list[0 .. 2 * burst]);
+        var stopped = false;
+        for (0..burst) |j| {
+            const tid = (try api.hostResult(u32, tok_arrs[j], m.config.vocab_size))[0];
+            const c = (try api.hostResult(f32, conf_arrs[j], null))[0];
+            ids[k + 1] = tid;
+            conf[k] = c;
+            const step_idx = k;
+            k += 1;
+            if (early_stop and k < n and shouldStop(&cum_p, c, step_idx)) {
+                stopped = true;
+                break;
+            }
+        }
+        if (stopped or k >= n) break;
+        const next_prev = try api.retain(tok_arrs[burst - 1]);
+        api.free(prev_tok_gpu);
+        prev_tok_gpu = next_prev;
+    }
+    const tokens = try m.allocator.dupe(u32, ids[0 .. k + 1]);
+    errdefer m.allocator.free(tokens);
+    return .{ .allocator = m.allocator, .ids = tokens, .conf = try m.allocator.dupe(f32, conf[0..k]) };
+}
+
 fn run(m: *Model, req: *Request, pending: u32, limit: usize, sample: ?Sample) !Draft {
     const cap = try draftCapacity(m, req, limit);
-    var session: Session = .{ .m = m, .req = req, .pos = req.cache.pos - 1, .hidden = try api.retain(req.hidden), .sample = sample };
+    if (sample == null and api.streamIsGpu(m.s) and cap > 0) {
+        return chainGpuBurst(m, req, pending, cap, earlyStopEnabled());
+    }
+    const v: c_int = @intCast(m.config.vocab_size);
+    const d: c_int = @intCast(m.config.dim);
+    const shortlist_gpu = sample != null and
+        api.streamIsGpu(m.s) and
+        @rem(v, 4) == 0 and
+        shortlist.supportsCoarse(m.weights.output.mode, v, d) and
+        (std.c.getenv("SUSHI_LMHEAD_FULL") == null or std.c.getenv("SUSHI_LMHEAD_FULL").?[0] == '0');
+    var session: Session = .{
+        .m = m,
+        .req = req,
+        .pos = req.cache.pos - 1,
+        .hidden = try api.retain(req.hidden),
+        .sample = sample,
+        .use_shortlist_gpu = shortlist_gpu,
+    };
     defer api.free(session.hidden);
-    return chain(m.allocator, &session, pending, cap, if (sample != null) m.config.vocab_size else 0, earlyStopEnabled());
+    defer session.deinitGpuRows();
+    var out = try chain(
+        m.allocator,
+        &session,
+        pending,
+        cap,
+        if (sample != null and !shortlist_gpu) m.config.vocab_size else 0,
+        earlyStopEnabled(),
+    );
+    errdefer out.deinit();
+    if (session.n_gpu > 0) {
+        out.logits_gpu = if (session.n_gpu == 1)
+            try api.retain(session.gpu_rows[0])
+        else
+            try api.concat(session.gpu_rows[0..session.n_gpu], 0);
+    }
+    return out;
 }
 
 test "mistral5 draft feeds each chosen token and the previous hidden back through one layer" {
@@ -501,7 +728,18 @@ test "mistral5 draft Gaussian 4096 x 3072 coarse2 bucket recall exceeds 99 perce
     try shortlist.checkRecall();
 }
 
+test "mistral5 draft contiguous range check detects edge-compacted batches" {
+    try std.testing.expect(isContiguousRange(&.{}));
+    try std.testing.expect(isContiguousRange(&.{3}));
+    try std.testing.expect(isContiguousRange(&.{ 0, 1, 2, 3 }));
+    try std.testing.expect(isContiguousRange(&.{ 2, 3, 4 }));
+    try std.testing.expect(!isContiguousRange(&.{ 0, 2 }));
+    try std.testing.expect(!isContiguousRange(&.{ 0, 1, 3, 4 }));
+    try std.testing.expect(!isContiguousRange(&.{ 2, 1 }));
+}
+
 test "mistral5 draft chain stops on cumulative confidence and preserves confident depth" {
+    const device = @import("sushi_device");
     const Probe = struct {
         p: f32,
         first: ?f32 = null,
@@ -512,20 +750,42 @@ test "mistral5 draft chain stops on cumulative confidence and preserves confiden
             return .{ .id = id + 1, .conf = @log(p / (1 - p)) };
         }
     };
-    for ([_]f32{ 0.85, 0.55, 0.45, 0.25, 0.19 }, [_]usize{ 7, 3, 3, 2, 1 }) |p, k| {
-        var probe: Probe = .{ .p = p };
-        var d = try chain(std.testing.allocator, &probe, 7, depth, 0, true);
-        defer d.deinit();
-        try std.testing.expectEqual(k, probe.calls);
-        try std.testing.expectEqual(k, d.conf.len);
-        try std.testing.expectEqual(k + 1, d.ids.len);
-        try std.testing.expectEqual(7 + k, d.ids[k]);
+    {
+        const nax_scope = device.withProfile(device.Profile.from("applegpu_g17s", .{ .major = 26, .minor = 4 }, false));
+        defer nax_scope.end();
+        for ([_]f32{ 0.85, 0.55, 0.45, 0.25, 0.19 }, [_]usize{ 7, 3, 3, 2, 1 }) |p, k| {
+            var probe: Probe = .{ .p = p };
+            var d = try chain(std.testing.allocator, &probe, 7, depth, 0, true);
+            defer d.deinit();
+            try std.testing.expectEqual(k, probe.calls);
+            try std.testing.expectEqual(k, d.conf.len);
+            try std.testing.expectEqual(k + 1, d.ids.len);
+            try std.testing.expectEqual(7 + k, d.ids[k]);
+        }
+        for ([_]f32{ 0.27, 0.29 }, [_]usize{ 2, 3 }) |p, k| {
+            var probe: Probe = .{ .first = 0.95, .p = p };
+            var d = try chain(std.testing.allocator, &probe, 7, depth, 0, true);
+            defer d.deinit();
+            try std.testing.expectEqual(k, probe.calls);
+        }
     }
-    for ([_]f32{ 0.27, 0.29 }, [_]usize{ 2, 3 }) |p, k| {
-        var probe: Probe = .{ .first = 0.95, .p = p };
-        var d = try chain(std.testing.allocator, &probe, 7, depth, 0, true);
-        defer d.deinit();
-        try std.testing.expectEqual(k, probe.calls);
+    // Non-NAX tightens early-stop (cum_p < 0.30 or i >= 1 and p < 0.38) while keeping high-confidence depth.
+    {
+        const non_nax_scope = device.withProfile(device.simdOnly());
+        defer non_nax_scope.end();
+        for ([_]f32{ 0.85, 0.55, 0.45, 0.29, 0.19 }, [_]usize{ 7, 3, 2, 1, 1 }) |p, k| {
+            var probe: Probe = .{ .p = p };
+            var d = try chain(std.testing.allocator, &probe, 7, depth, 0, true);
+            defer d.deinit();
+            try std.testing.expectEqual(k, probe.calls);
+            try std.testing.expectEqual(k, d.conf.len);
+        }
+        for ([_]f32{ 0.37, 0.39 }, [_]usize{ 2, 3 }) |p, k| {
+            var probe: Probe = .{ .first = 0.95, .p = p };
+            var d = try chain(std.testing.allocator, &probe, 7, depth, 0, true);
+            defer d.deinit();
+            try std.testing.expectEqual(k, probe.calls);
+        }
     }
 }
 
@@ -558,17 +818,32 @@ test "mistral5 draft chain keeps sampled rows paired through a stop and forced w
     }
 }
 
-test "mistral5 draft solo priors split at Nano width" {
+test "mistral5 draft solo priors split at Nano width and adapt to NAX vs non-NAX" {
     const Priors = @import("../drafter_rows.zig").CostPriors;
+    const device = @import("sushi_device");
     var xfm: Trunk = undefined;
     xfm.config = .{ .hidden_size = 4096, .expert_resident = false };
     try std.testing.expectEqual(null, soloCostPriors(&xfm));
-    xfm.config.expert_resident = true;
-    try std.testing.expectEqual(Priors{ .plain_ms = 7.8, .step_ms = 0.7, .draft_ms = 0.8 }, soloCostPriors(&xfm).?);
-    xfm.config.hidden_size = 4097;
-    try std.testing.expectEqual(Priors{ .plain_ms = 20.5, .step_ms = 2.2, .draft_ms = 1.0 }, soloCostPriors(&xfm).?);
-    xfm.config.expert_resident = false;
-    try std.testing.expectEqual(null, soloCostPriors(&xfm));
+    {
+        const nax_scope = device.withProfile(device.Profile.from("applegpu_g17s", .{ .major = 26, .minor = 4 }, false));
+        defer nax_scope.end();
+        xfm.config.expert_resident = true;
+        xfm.config.hidden_size = 4096;
+        try std.testing.expectEqual(Priors{ .plain_ms = 7.8, .step_ms = 0.7, .draft_ms = 0.8 }, soloCostPriors(&xfm).?);
+        xfm.config.hidden_size = 4097;
+        try std.testing.expectEqual(Priors{ .plain_ms = 20.5, .step_ms = 2.2, .draft_ms = 1.0 }, soloCostPriors(&xfm).?);
+    }
+    {
+        const non_nax_scope = device.withProfile(device.simdOnly());
+        defer non_nax_scope.end();
+        xfm.config.expert_resident = true;
+        xfm.config.hidden_size = 4096;
+        try std.testing.expectEqual(Priors{ .plain_ms = 16.0, .step_ms = 3.0, .draft_ms = 3.5 }, soloCostPriors(&xfm).?);
+        xfm.config.hidden_size = 4097;
+        try std.testing.expectEqual(Priors{ .plain_ms = 42.0, .step_ms = 7.5, .draft_ms = 4.5 }, soloCostPriors(&xfm).?);
+        xfm.config.expert_resident = false;
+        try std.testing.expectEqual(null, soloCostPriors(&xfm));
+    }
 }
 
 test "mistral5 draft paired norms preserve BF16 rounding and row order" {

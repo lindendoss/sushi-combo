@@ -1354,10 +1354,13 @@ test "parseConfigFromJson: a wrong-typed or out-of-range field is a named error,
             fx.goodJson(",\"rope_theta\":\"10000\""),
             fx.goodJson(",\"rope_theta\":[10000.0]"),
             fx.goodJson(",\"rope_parameters\":{\"rope_type\":\"yarn\",\"original_max_position_embeddings\":-1}"),
-            fx.goodJson(",\"rope_parameters\":{\"rope_type\":\"yarn\",\"original_max_position_embeddings\":262144,\"factor\":\"4\"}"),
         }) |doc| {
             try expectError(error.InvalidConfigField, parseConfigFromJson(t.allocator, doc));
         }
+        try expectError(
+            error.InvalidRopeScalingFactor,
+            parseConfigFromJson(t.allocator, fx.goodJson(",\"rope_parameters\":{\"rope_type\":\"yarn\",\"original_max_position_embeddings\":262144,\"factor\":\"4\"}")),
+        );
     }
     if (comptime @hasField(registry.Tag, "step5")) {
         // Step-5 admits array `rope_theta`, never string/bool/object.
@@ -1466,12 +1469,21 @@ test "--ssd-prefetch is an integer 0..100, the flag outranks the model setting a
     for ([_][]const u8{ "0", "65", "100", "065" }) |ok| try t.expect(parseSsdPrefetch(ok) != null);
     try t.expectEqual(@as(?u8, 65), parseSsdPrefetch("65"));
     for ([_][]const u8{ "101", "-1", "abc", "", "6.5", "+5", " 5", "1000", "256" }) |bad| try t.expectEqual(@as(?u8, null), parseSsdPrefetch(bad));
+    try t.expectEqual(model.SsdPrefetchMode.auto, model.parseSsdPrefetchMode("auto").?);
+    try t.expectEqual(@as(u8, 65), model.parseSsdPrefetchMode("65").?.pct);
+    try t.expect(model.parseSsdPrefetchMode("auto65") == null);
     var c = ModelConfig{};
     try t.expectEqual(@as(u8, 0), c.ssdPrefetchPct());
+    try t.expect(!c.ssdPrefetchAuto());
     c.overrides.ssd_prefetch = 30;
     try t.expectEqual(@as(u8, 30), c.ssdPrefetchPct());
-    c.ssd_prefetch = 0;
+    c.ssd_prefetch = .{ .pct = 0 };
     try t.expectEqual(@as(u8, 0), c.ssdPrefetchPct());
+    // `auto` outranks the model setting: the adaptive credit starts at the plan's 65%.
+    c.ssd_prefetch = .auto;
+    try t.expectEqual(@as(u8, 65), c.ssdPrefetchPct());
+    try t.expect(c.ssdPrefetchAuto());
+    try t.expect(c.ssdPrefetchOn());
 }
 
 test "--drop-expert reaches the geometry as a count of experts the bill leaves out" {
@@ -2662,9 +2674,15 @@ test "ModelConfig.expertCacheBias: the launch flag, else the model setting, else
         try t.expect(!dsv_stq.expertCacheBiasAuto());
         try t.expect(dsv_stq.expertCacheBiasLayoutKey() > 0);
         try t.expect(dsv_stq.expertCacheBiasLayoutKey() != keys[1]);
+        // `auto` parses directly to `.auto` and parks strictly below `-4`: disjoint from every fixed bracket,
+        // every raw float, and `off`.
         model_settings_mod.expert_cache_bias_flag = try model_settings_mod.ExpertCacheBias.parse("auto");
-        try t.expectEqual(model_settings_mod.ExpertCacheBias{ .preset = .medium }, model_settings_mod.expert_cache_bias_flag.?);
-        try t.expectEqual(keys[1], dsv_stq.expertCacheBiasLayoutKey());
+        try t.expectEqual(model_settings_mod.ExpertCacheBias{ .preset = .auto }, model_settings_mod.expert_cache_bias_flag.?);
+        try t.expect(dsv_stq.expertCacheBiasAdaptive());
+        const ad_key = dsv_stq.expertCacheBiasLayoutKey();
+        try t.expectEqual(@as(f32, -(0.70 + 4.0)), ad_key);
+        try t.expect(ad_key < -4.0);
+        for (keys) |k| try t.expect(ad_key != k);
     }
     model_settings_mod.expert_cache_bias_flag = .{ .preset = .medium };
     if (registry.ofModelType("qwen4_exp") != null) {

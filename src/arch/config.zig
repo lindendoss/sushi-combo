@@ -672,7 +672,35 @@ pub const Alias = struct {
     streams_experts: bool = false,
     /// The flags of the pack's recommended `sushi serve --model <pack>` in docs/usage.md.
     serve_flags: []const u8 = "",
+    /// Derived from `registry.deprecatedInV2(t)`: true for packs whose architecture is removed in Sushi 2.0.
+    deprecated_in_v2: bool = false,
 };
+
+pub const v2_sushi1_install = "brew install beamivalice/tap/sushi@1 (run as sushi1)";
+pub const v2_arch_deprecation_notice = "Leaving in Sushi 2.0. To keep running this model after upgrading, install Sushi 1 side-by-side: " ++ v2_sushi1_install ++ ".";
+
+/// Whether the enabled arch `tag` is retiring in Sushi 2.0.
+pub fn deprecatedInV2(comptime tag: Tag) bool {
+    return registry.deprecatedInV2(tag);
+}
+
+/// Whether `model_type` (served or text-only config type) belongs to an architecture retiring in Sushi 2.0.
+pub fn isDeprecatedArchType(model_type: []const u8) bool {
+    if (tagOfType(model_type)) |tag| {
+        return switch (tag) {
+            inline else => |t| comptime registry.deprecatedInV2(t),
+        };
+    }
+    return registry.isDeprecatedModelType(model_type);
+}
+
+/// Whether `model_type` belongs to an enabled architecture that exposes a Sushi Cooler opt-out setting.
+pub fn hasCoolerOptOutType(model_type: []const u8) bool {
+    const tag = tagOfType(model_type) orelse return false;
+    return switch (tag) {
+        inline else => |t| comptime coolerOptOut(t) != null,
+    };
+}
 
 /// The enabled archs in the order the arch gate lists them (`gate_rank`), which is the order `sushi list` shows packs in.
 pub const gate_order = blk: {
@@ -693,7 +721,14 @@ pub const gate_order = blk: {
 /// Every enabled arch's packs, in gate order.
 pub const aliases = blk: {
     var out: []const Alias = &.{};
-    for (gate_order) |t| out = out ++ @as([]const Alias, &registry.Mod(t).packs.aliases);
+    for (gate_order) |t| {
+        const dep = registry.deprecatedInV2(t);
+        for (registry.Mod(t).packs.aliases) |a| {
+            var copy = a;
+            copy.deprecated_in_v2 = dep;
+            out = out ++ &[_]Alias{copy};
+        }
+    }
     const final = out[0..out.len].*;
     break :blk final;
 };
@@ -734,9 +769,9 @@ pub fn smallerPack(dir: []const u8) ?bool {
     return false;
 }
 
-/// The bits per weight a pack's tag names ("2.7bpw", or "fast6" for lossless MXFP4+FAST6): its size, which its RAM tier is not once its experts stream.
+/// The bits per weight a pack's tag names ("2.7bpw", or "lossless" for lossless MXFP4+FAST6): its size, which its RAM tier is not once its experts stream.
 fn bitsPerWeight(a: Alias) f64 {
-    if (std.mem.eql(u8, a.tag, "fast6")) return 4.5;
+    if (std.mem.eql(u8, a.tag, "lossless")) return 4.5;
     return std.fmt.parseFloat(f64, a.tag[0 .. std.mem.indexOf(u8, a.tag, "bpw") orelse a.tag.len]) catch std.math.inf(f64);
 }
 
@@ -790,7 +825,7 @@ pub fn isPublished(comptime t: registry.Tag) bool {
 test "catalog: families with multiple packs have comparable bits per weight" {
     for (aliases) |a| {
         if (std.math.isFinite(bitsPerWeight(a))) continue;
-        try std.testing.expectEqualStrings("fast6", a.tag);
+        try std.testing.expectEqualStrings("lossless", a.tag);
         for (aliases) |other| {
             if (!std.mem.eql(u8, a.name, other.name)) continue;
             try std.testing.expectEqualStrings(a.repo, other.repo);
@@ -816,9 +851,10 @@ test "catalog: the alias table lists every arch's packs, in the arch gate's orde
         .{ .name = "hy4-flash", .tag = "4bpw", .repo = "beamster/Hy4-Flash-Sushi-STQ-4bpw", .is_default = true, .tier_gb = 96, .recommend_gb = 96, .streams = false, .flags = "" },
         .{ .name = "hy4-flash", .tag = "2.25bpw", .repo = "beamster/Hy4-Flash-Sushi-STQ-2.25bpw", .is_default = false, .tier_gb = 64, .recommend_gb = 48, .streams = false, .flags = "" },
         .{ .name = "nemochonk-nano", .tag = "2bpw", .repo = "beamster/NemoChonk-Nano-95B-A7B-Preview-Sushi-STQ-2bpw", .is_default = false, .tier_gb = 32, .recommend_gb = 32, .streams = true, .flags = "" },
-        .{ .name = "nemochonk-nano", .tag = "fast6", .repo = "beamster/NemoChonk-Nano-95B-A7B-Preview-Sushi", .is_default = true, .tier_gb = 64, .recommend_gb = 64, .streams = true, .flags = "" },
+        .{ .name = "nemochonk-nano", .tag = "2.75bpw", .repo = "beamster/NemoChonk-Nano-95B-A7B-Preview-Sushi-STQ-2.75bpw", .is_default = false, .tier_gb = 48, .recommend_gb = 48, .streams = true, .flags = "" },
+        .{ .name = "nemochonk-nano", .tag = "lossless", .repo = "beamster/NemoChonk-Nano-95B-A7B-Preview-Sushi", .is_default = true, .tier_gb = 64, .recommend_gb = 64, .streams = true, .flags = "" },
         .{ .name = "nemochonk-flash", .tag = "2.4bpw", .repo = "beamster/NemoChonk-Flash-422B-A24B-Preview-Sushi-STQ-2.4bpw", .is_default = false, .tier_gb = 128, .recommend_gb = 128, .streams = true, .flags = "" },
-        .{ .name = "nemochonk-flash", .tag = "fast6", .repo = "beamster/NemoChonk-Flash-422B-A24B-Preview-Sushi", .is_default = true, .tier_gb = 128, .recommend_gb = 256, .streams = true, .flags = "" },
+        .{ .name = "nemochonk-flash", .tag = "lossless", .repo = "beamster/NemoChonk-Flash-422B-A24B-Preview-Sushi", .is_default = true, .tier_gb = 128, .recommend_gb = 256, .streams = true, .flags = "" },
     };
     try std.testing.expectEqual(rows.len, aliases.len);
     for (rows, 0..) |want, i| {
@@ -846,6 +882,22 @@ test "every arch declares a product name and published archs declare at least on
     }
 }
 
+test "catalog: deprecated_in_v2 on every alias mirrors its arch's registry declaration" {
+    inline for (comptime std.meta.tags(registry.Tag)) |t| {
+        const want = registry.deprecatedInV2(t);
+        for (registry.Mod(t).packs.aliases) |own| {
+            var matched = false;
+            for (aliases) |a| {
+                if (std.mem.eql(u8, a.repo, own.repo)) {
+                    try std.testing.expectEqual(want, a.deprecated_in_v2);
+                    matched = true;
+                }
+            }
+            try std.testing.expect(matched);
+        }
+    }
+}
+
 test "smallerPack: a published pack knows whether a smaller pack of its model exists, and a pack it does not list is unknown" {
     if (comptime @hasField(registry.Tag, "qwen4")) {
         try std.testing.expectEqual(@as(?bool, false), smallerPack("/models/Qwen3.8-Flash-Next-Sushi-STQ-2bpw"));
@@ -864,6 +916,7 @@ test "smallerPack: a published pack knows whether a smaller pack of its model ex
     }
     if (comptime @hasField(registry.Tag, "mistral5")) {
         try std.testing.expectEqual(@as(?bool, false), smallerPack("beamster/NemoChonk-Nano-95B-A7B-Preview-Sushi-STQ-2bpw"));
+        try std.testing.expectEqual(@as(?bool, true), smallerPack("beamster/NemoChonk-Nano-95B-A7B-Preview-Sushi-STQ-2.75bpw"));
         try std.testing.expectEqual(@as(?bool, true), smallerPack("beamster/NemoChonk-Nano-95B-A7B-Preview-Sushi"));
         try std.testing.expectEqual(@as(?bool, false), smallerPack("beamster/NemoChonk-Flash-422B-A24B-Preview-Sushi-STQ-2.4bpw"));
         try std.testing.expectEqual(@as(?bool, true), smallerPack("beamster/NemoChonk-Flash-422B-A24B-Preview-Sushi"));

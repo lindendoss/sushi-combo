@@ -1199,9 +1199,9 @@ test "a QSA arch's kv-quant dequant scratch follows the widest forward that stil
     // Split-K widths read the packed cache at every kv: only the dense span rebuilds.
     try t.expectEqual(span * layer_bytes, kvDequantScratchBytes(&cfg, seq, split_k));
     try t.expectEqual(span * layer_bytes, kvDequantScratchBytes(&cfg, 2 * seq, 16));
-    // A wider forward rebuilds only while its rows would stage each packed row over 4 times.
-    try t.expectEqual(512 * 2048 / 4 * layer_bytes, kvDequantScratchBytes(&cfg, seq, 512));
-    try t.expectEqual(seq * layer_bytes, kvDequantScratchBytes(&cfg, seq, 8192));
+    // Wider forwards reach the reuse crossover or the dense rebuild cap, whichever comes first.
+    try t.expectEqual(64 * 2048 / 4 * layer_bytes, kvDequantScratchBytes(&cfg, seq, 64));
+    try t.expectEqual(65_536 * layer_bytes, kvDequantScratchBytes(&cfg, seq, 8192));
     // A short prompt never rebuilds more than it stores.
     try t.expectEqual(@as(u64, 1000) * layer_bytes, kvDequantScratchBytes(&cfg, 1000, 16));
     // Either kill switch brings the whole-cache rebuild (the generic term) back.
@@ -1355,8 +1355,8 @@ test "an auto boot advertises the session the SSD-first budget floor was billed 
     const billed = ssdFirstSessionTokensNow(&cfg, kv_bits, ceiling, active, chunk);
     try t.expectEqual(advertised, billed);
 
-    // And on a tighter box where the checkpoint cap does not bind.
-    const tight: u64 = active + 24_000 * MiB;
+    // Keep the tighter box below the context cap even with bounded rebuild scratch.
+    const tight: u64 = active + 18_000 * MiB;
     const billed_t = ssdFirstSessionTokensNow(&cfg, kv_bits, tight, active, chunk);
     try t.expectEqual(autoContextFrom(memoryContextAt(&cfg, tight, active), cfg.contextCap(), cfg.defaultContext()), billed_t);
     try t.expect(billed > 500_000);
@@ -2466,18 +2466,76 @@ test "Flash-Next: a resident load the free-RAM preflight admits at its edge leav
     // A declared limit whose floor sits above what other apps leave free (the owner's free-RAM rule), and none.
     for ([_]?u64{ null, 60 * GiB }) |floor| for ([_]bool{ false, true }) |mtp| {
         const need = bills_mlx.loadRequirementBytes(&config, weights, mtp, 0);
-        var free = need;
-        while (free < need + 2 * GiB) : (free += 10 * MiB) {
-            const a = bills_machine.sushiAvailable(free, 0, working_set, 0, floor);
-            if (bills_machine.memInsufficientForLoad(weights, a.bytes, need)) continue;
-            // After the load the weights are active and the rest of the free RAM is what macOS can still give.
-            const reclaimable = free - weights;
-            const ceiling = bills_machine.gpuCeilingWithWiredFloor(working_set, weights, reclaimable, floor);
-            const headroom = bills_policy.liveHeadroomFrom(&config, ceiling, weights, 0, 0);
-            const chunk = bills_mlx.warmChunkAdmitted(&config, bits, top, headroom);
-            errdefer std.debug.print("floor {d} MB, MTP {}: admitted with {d} MB free for a {d} MB need; the warm's headroom is {d} MB and its dearest forward at the narrowest chunk needs {d} MB\n", .{ (floor orelse 0) / MiB, mtp, free / MiB, need / MiB, headroom / MiB, bills_mlx.warmFloorChunkBytes(&config) / MiB });
-            try t.expect(chunk > 0);
-            try warmFits(&config, bits, chunk, headroom);
+        // Binary search the exact minimum `free` edge where the preflight admits the load
+        // (free >= need, and monotonically non-decreasing in `free`).
+        var lo: u64 = need;
+        var hi: u64 = need + 2 * GiB;
+        var found = false;
+        if (!bills_machine.memInsufficientForLoad(weights, bills_machine.sushiAvailable(hi, 0, working_set, 0, floor).bytes, need)) {
+            found = true;
+            while (lo < hi) {
+                const mid = lo + (hi - lo) / 2;
+                const a_mid = bills_machine.sushiAvailable(mid, 0, working_set, 0, floor);
+                if (!bills_machine.memInsufficientForLoad(weights, a_mid.bytes, need)) {
+                    hi = mid;
+                } else {
+                    lo = mid + 1;
+                }
+            }
+        }
+        if (!found) continue;
+        // Just below the edge must still be refused when the edge is strictly above `need`.
+        if (lo > need) {
+            const below = bills_machine.sushiAvailable(lo - 1, 0, working_set, 0, floor);
+            try t.expect(bills_machine.memInsufficientForLoad(weights, below.bytes, need));
+        }
+        const hi_end = need + 2 * GiB;
+        const Helper = struct {
+            fn chunkAt(cfg_ptr: *const model_mod.ModelConfig, kv_bits: u64, top_rung: u64, ws: u64, w_bytes: u64, fl: ?u64, free_bytes: u64) u32 {
+                const reclaimable = free_bytes - w_bytes;
+                const ceiling = bills_machine.gpuCeilingWithWiredFloor(ws, w_bytes, reclaimable, fl);
+                const headroom = bills_policy.liveHeadroomFrom(cfg_ptr, ceiling, w_bytes, 0, 0);
+                return bills_mlx.warmChunkAdmitted(cfg_ptr, kv_bits, top_rung, headroom);
+            }
+            fn checkFree(cfg_ptr: *const model_mod.ModelConfig, kv_bits: u64, top_rung: u64, ws: u64, w_bytes: u64, need_bytes: u64, fl: ?u64, mtp_on: bool, free_bytes: u64) !void {
+                const a = bills_machine.sushiAvailable(free_bytes, 0, ws, 0, fl);
+                try t.expect(!bills_machine.memInsufficientForLoad(w_bytes, a.bytes, need_bytes));
+                // After the load the weights are active and the rest of the free RAM is what macOS can still give.
+                const reclaimable = free_bytes - w_bytes;
+                const ceiling = bills_machine.gpuCeilingWithWiredFloor(ws, w_bytes, reclaimable, fl);
+                const headroom = bills_policy.liveHeadroomFrom(cfg_ptr, ceiling, w_bytes, 0, 0);
+                const chunk = bills_mlx.warmChunkAdmitted(cfg_ptr, kv_bits, top_rung, headroom);
+                errdefer std.debug.print("floor {d} MB, MTP {}: admitted with {d} MB free for a {d} MB need; the warm's headroom is {d} MB and its dearest forward at the narrowest chunk needs {d} MB\n", .{ (fl orelse 0) / MiB, mtp_on, free_bytes / MiB, need_bytes / MiB, headroom / MiB, bills_mlx.warmFloorChunkBytes(cfg_ptr) / MiB });
+                try t.expect(chunk > 0);
+                try warmFits(cfg_ptr, kv_bits, chunk, headroom);
+            }
+        };
+        try Helper.checkFree(&config, bits, top, working_set, weights, need, floor, mtp, lo);
+        if (hi_end > lo) {
+            try Helper.checkFree(&config, bits, top, working_set, weights, need, floor, mtp, hi_end);
+        }
+        // When `floor == null`, `headroom` varies continuously with `free`: locate and verify both sides of
+        // every `PREFILL_CHUNK_LADDER` rung transition falling in `[lo, hi_end]` to the exact byte.
+        if (floor == null and hi_end > lo) {
+            const c_lo = Helper.chunkAt(&config, bits, top, working_set, weights, null, lo);
+            const c_hi = Helper.chunkAt(&config, bits, top, working_set, weights, null, hi_end);
+            for (PREFILL_CHUNK_LADDER) |rung| {
+                if (rung > top or rung <= c_lo or rung > c_hi) continue;
+                var t_lo = lo;
+                var t_hi = hi_end;
+                while (t_lo < t_hi) {
+                    const mid = t_lo + (t_hi - t_lo) / 2;
+                    if (Helper.chunkAt(&config, bits, top, working_set, weights, null, mid) >= rung) {
+                        t_hi = mid;
+                    } else {
+                        t_lo = mid + 1;
+                    }
+                }
+                if (t_lo > lo) {
+                    try Helper.checkFree(&config, bits, top, working_set, weights, need, null, mtp, t_lo - 1);
+                }
+                try Helper.checkFree(&config, bits, top, working_set, weights, need, null, mtp, t_lo);
+            }
         }
     };
 }
@@ -2509,48 +2567,101 @@ test "Flash-Next on Cooler: a refusal's max_tokens and maximum context are admit
     try t.expect(@import("../cooler_side.zig").onEngine(&cfg));
     const kv = trunk.KVQuantConfig.affine(8);
     const ctx = getEffectiveContextLength(&cfg);
-    const big = std.math.maxInt(u64) / 4;
-    var failures: usize = 0;
-    var cases: usize = 0;
-    for ([_]bool{ false, true }) |mtp| for ([_]u64{ 100, 3_000, 20_000, 32_767, 32_768, 60_000, 200_000 }) |seq| for ([_]u32{ 4_096, 32_768, 200_000 }) |asked| {
-        if (seq + asked > ctx) continue;
-        const warm: WarmPrefix = .{ .mtp_on = mtp };
-        // A headroom a little under the asked bill, then much under it, then under the prompt alone.
-        const asked_bill = connBillAt(&cfg, seq, asked, 8, big, warm).needed;
-        const prompt_only = connBillAt(&cfg, seq, 1, 8, big, warm).needed;
-        for ([_]u64{ asked_bill - 1, prompt_only + (asked_bill - prompt_only) / 2, prompt_only + 1, prompt_only - 1, prompt_only / 2 }) |available| {
-            const bill = connBillAt(&cfg, seq, asked, 8, available, warm);
-            if (bill.fits()) continue;
-            cases += 1;
-            const r = bills.requestContextRefusal(&cfg, @intCast(seq), asked, kv, bill, warm) orelse return error.TestUnexpectedResult;
-            if (r.fitting_max_tokens > 0) {
-                const b = connBillAt(&cfg, seq, r.fitting_max_tokens, 8, available, warm);
-                if (!b.fits()) {
-                    failures += 1;
-                    std.debug.print("mtp {} seq {d} asked {d} avail {d} MB: max_tokens {d} named as fitting is refused (needs {d} MB at width {d})\n", .{ mtp, seq, asked, available >> 20, r.fitting_max_tokens, b.needed >> 20, b.chunk });
-                }
-            }
-            if (r.maximum > seq) {
-                // The maximum context with this prompt: the reply up to it.
-                const m: u32 = @intCast(@min(r.maximum - seq, asked));
-                const b = connBillAt(&cfg, seq, m, 8, available, warm);
-                if (!b.fits()) {
-                    failures += 1;
-                    std.debug.print("mtp {} seq {d} asked {d} avail {d} MB: the named maximum context {d} (max_tokens {d}) is refused (needs {d} MB at width {d})\n", .{ mtp, seq, asked, available >> 20, r.maximum, m, b.needed >> 20, b.chunk });
-                }
-            } else if (r.fitting_max_tokens == 0 and r.maximum > 0) {
-                // "Shorten the prompt so that it and its reply fit in N tokens": any prompt of N or less, the rest its reply.
-                const n = r.maximum;
-                var prompt: u64 = 1;
-                while (prompt <= n) : (prompt = nextSplitPrompt(prompt, n)) {
-                    const b = connBillAt(&cfg, prompt, @intCast(n - prompt), 8, available, warm);
-                    if (b.fits()) continue;
-                    failures += 1;
-                    if (failures < 12) std.debug.print("mtp {} seq {d} asked {d} avail {d} MB: the prompt alone is refused, maximum {d}; prompt {d} + reply {d} needs {d} MB at width {d}\n", .{ mtp, seq, asked, available >> 20, n, prompt, n - prompt, b.needed >> 20, b.chunk });
+    const Case = struct { mtp: bool, seq: u64 };
+    const seqs = [_]u64{ 100, 3_000, 20_000, 32_767, 32_768, 60_000, 200_000 };
+    var work: [2 * seqs.len]Case = undefined;
+    var n_work: usize = 0;
+    for ([_]bool{ false, true }) |mtp| for (seqs) |seq| {
+        work[n_work] = .{ .mtp = mtp, .seq = seq };
+        n_work += 1;
+    };
+
+    const Worker = struct {
+        cfg: *const model_mod.ModelConfig,
+        kv: trunk.KVQuantConfig,
+        ctx: u32,
+        items: []const Case,
+        cases: usize = 0,
+        failures: usize = 0,
+        unexpected: bool = false,
+
+        fn run(self: *@This()) void {
+            const big = std.math.maxInt(u64) / 4;
+            for (self.items) |item| {
+                const mtp = item.mtp;
+                const seq = item.seq;
+                for ([_]u32{ 4_096, 32_768, 200_000 }) |asked| {
+                    if (seq + asked > self.ctx) continue;
+                    const warm: WarmPrefix = .{ .mtp_on = mtp };
+                    // A headroom a little under the asked bill, then much under it, then under the prompt alone.
+                    const asked_bill = connBillAt(self.cfg, seq, asked, 8, big, warm).needed;
+                    const prompt_only = connBillAt(self.cfg, seq, 1, 8, big, warm).needed;
+                    for ([_]u64{ asked_bill - 1, prompt_only + (asked_bill - prompt_only) / 2, prompt_only + 1, prompt_only - 1, prompt_only / 2 }) |available| {
+                        const bill = connBillAt(self.cfg, seq, asked, 8, available, warm);
+                        if (bill.fits()) continue;
+                        self.cases += 1;
+                        const r = bills.requestContextRefusal(self.cfg, @intCast(seq), asked, self.kv, bill, warm) orelse {
+                            self.unexpected = true;
+                            return;
+                        };
+                        if (r.fitting_max_tokens > 0) {
+                            const b = connBillAt(self.cfg, seq, r.fitting_max_tokens, 8, available, warm);
+                            if (!b.fits()) {
+                                self.failures += 1;
+                                std.debug.print("mtp {} seq {d} asked {d} avail {d} MB: max_tokens {d} named as fitting is refused (needs {d} MB at width {d})\n", .{ mtp, seq, asked, available >> 20, r.fitting_max_tokens, b.needed >> 20, b.chunk });
+                            }
+                        }
+                        if (r.maximum > seq) {
+                            // The maximum context with this prompt: the reply up to it.
+                            const m: u32 = @intCast(@min(r.maximum - seq, asked));
+                            const b = connBillAt(self.cfg, seq, m, 8, available, warm);
+                            if (!b.fits()) {
+                                self.failures += 1;
+                                std.debug.print("mtp {} seq {d} asked {d} avail {d} MB: the named maximum context {d} (max_tokens {d}) is refused (needs {d} MB at width {d})\n", .{ mtp, seq, asked, available >> 20, r.maximum, m, b.needed >> 20, b.chunk });
+                            }
+                        } else if (r.fitting_max_tokens == 0 and r.maximum > 0) {
+                            // "Shorten the prompt so that it and its reply fit in N tokens": any prompt of N or less, the rest its reply.
+                            const n = r.maximum;
+                            var prompt: u64 = 1;
+                            while (prompt <= n) : (prompt = nextSplitPrompt(prompt, n)) {
+                                const b = connBillAt(self.cfg, prompt, @intCast(n - prompt), 8, available, warm);
+                                if (b.fits()) continue;
+                                self.failures += 1;
+                                if (self.failures < 12) std.debug.print("mtp {} seq {d} asked {d} avail {d} MB: the prompt alone is refused, maximum {d}; prompt {d} + reply {d} needs {d} MB at width {d}\n", .{ mtp, seq, asked, available >> 20, n, prompt, n - prompt, b.needed >> 20, b.chunk });
+                            }
+                        }
+                    }
                 }
             }
         }
     };
+
+    const n_threads: usize = @min(8, n_work);
+    var workers: [8]Worker = undefined;
+    var threads: [8]std.Thread = undefined;
+    var spawned: usize = 0;
+    for (0..n_threads) |i| {
+        const start = (n_work * i) / n_threads;
+        const end = (n_work * (i + 1)) / n_threads;
+        workers[i] = .{ .cfg = &cfg, .kv = kv, .ctx = ctx, .items = work[start..end] };
+        if (i + 1 == n_threads) {
+            workers[i].run();
+        } else {
+            threads[spawned] = std.Thread.spawn(.{}, Worker.run, .{&workers[i]}) catch {
+                workers[i].run();
+                continue;
+            };
+            spawned += 1;
+        }
+    }
+    for (threads[0..spawned]) |th| th.join();
+    var failures: usize = 0;
+    var cases: usize = 0;
+    for (workers[0..n_threads]) |w| {
+        if (w.unexpected) return error.TestUnexpectedResult;
+        cases += w.cases;
+        failures += w.failures;
+    }
     try t.expect(cases > 0);
     try t.expectEqual(@as(usize, 0), failures);
 }
@@ -3979,6 +4090,26 @@ test "qwen4_bill: --kv-offload on lets D97 size the slab pool, accept or refuse 
     try t.expect(bill_off.max_context < ctx_800k);
 }
 
+test "qwen4_bill: pageGeometryFor rejects counts outside the u16 boundary" {
+    if (!archBuilt("qwen4")) return error.SkipZigTest;
+    const qb = @import("qwen4_bill.zig");
+    const empty: @import("../kv_offload/types.zig").PageGeometry = .{};
+    var cfg = fixtures.qwen4DeployedTestConfig();
+    cfg.indexer_budget = 65536;
+    cfg.indexer_compress_ratio = 65536;
+    try std.testing.expectEqual(65536, qb.slabLayoutOf(&cfg, 8).?.page_tokens);
+    try std.testing.expectEqualDeep(empty, qb.pageGeometryFor(&cfg, 8));
+
+    cfg.indexer_compress_ratio = 65535;
+    cfg.full_attention_interval = 1;
+    cfg.num_hidden_layers = 65535;
+    const valid = qb.pageGeometryFor(&cfg, 8);
+    try std.testing.expectEqual(65535, valid.page_tokens);
+    try std.testing.expectEqual(65535, valid.offloaded_layers);
+    cfg.num_hidden_layers = 65536;
+    try std.testing.expectEqualDeep(empty, qb.pageGeometryFor(&cfg, 8));
+}
+
 test "qwen4_bill: --kv-offload retains live and checkpoint KV for loop passes" {
     if (!archBuilt("qwen4")) return error.SkipZigTest;
     const qb = @import("qwen4_bill.zig");
@@ -4315,4 +4446,142 @@ test "qwen4 engram discovery refreshes row costs when the table arrives" {
     defer table.close();
     table.disablePageCache();
     try t.expect(table.row_cache == null and table.row_cache_cap_rows == 0);
+}
+
+test "qwen4 billing regression: MTP head follows explicit KV bits in both ledgers" {
+    const qb = @import("qwen4_bill.zig");
+    const pool = @import("../tensor/pool_class.zig");
+    const step = @import("../kv_cache.zig").KVCache.chunk_step;
+    const saved_boot = launch_state.configured_kv_quant;
+    defer launch_state.configured_kv_quant = saved_boot;
+    launch_state.configured_kv_quant = trunk.KVQuantConfig.affine(8);
+    const saved_head = trunk.Trunk.mtp_head_kv_quant_override;
+    defer trunk.Trunk.mtp_head_kv_quant_override = saved_head;
+
+    var cfg = fixtures.qwen4DeployedTestConfig();
+    cfg.overrides.mtp = true;
+    cfg.kv_offload_active = false;
+    try std.testing.expectEqual(8, bills_policy.configuredKvQuantFor(&cfg).bits);
+    const dense = cfg.kvBytesPerToken() / cfg.attnCacheLayerCount();
+    const verify: u64 = @intCast(@import("qwen4_gdn.zig").maxSpecVerifyRowsFor(&cfg));
+    const staging = std.mem.alignForward(u64, cfg.indexer_budget + cfg.indexer_compress_ratio, step);
+
+    inline for (.{ qb.ledgerTermsWithCore, qb.ledgerTermsOffloaded }, .{ step + verify, staging }) |terms, rows| {
+        for ([_]u64{ 4, 16 }) |bits| {
+            trunk.Trunk.mtp_head_kv_quant_override = false;
+            const baseline = terms(&cfg, bits, 4096, null, null).?.fixed;
+            trunk.Trunk.mtp_head_kv_quant_override = true;
+            const actual = terms(&cfg, bits, 4096, null, null).?.fixed;
+            const saved = rows * (dense - bills_policy.kvBytesPerTokenAtBits(dense, bits));
+            const extra_pages: u64 = if (bits < 16) 4 else 0;
+            try std.testing.expectEqual(baseline - saved - saved / pool.steps + extra_pages * pool.page_bytes, actual);
+        }
+    }
+}
+
+test "qwen4 billing regression: gathered selection scales with the indexer budget" {
+    const qb = @import("qwen4_bill.zig");
+    const qsa_select = @import("qwen4_qsa_select.zig");
+    var cfg = fixtures.qwen4DeployedTestConfig();
+    const fwd = 4096;
+    for ([_]bool{ false, true }) |engine| {
+        cfg.cooler.for_test = engine;
+        cfg.indexer_budget = 2048;
+        const small = qb.gatheredMaskBytes(&cfg, fwd, 262_144).?;
+        cfg.indexer_budget = 4096;
+        try std.testing.expectEqual(small + fwd * 512 * 4, qb.gatheredMaskBytes(&cfg, fwd, 262_144).?);
+    }
+    try std.testing.expectEqual(std.math.maxInt(u64), qsa_select.qsaPrefillTransientBytesFor(4, 16, @as(u64, 1) << 60, 1, 128, 2048));
+    try std.testing.expectEqual(std.math.maxInt(u64), qsa_select.qsaPrefillTransientBytesEngineFor(4, 16, @as(u64, 1) << 60, 1, 128, 2048));
+}
+
+test "qwen4 billing regression: dense rebuild caps the packed gather crossover" {
+    const qb = @import("qwen4_bill.zig");
+    var cfg = fixtures.qwen4DeployedTestConfig();
+    try std.testing.expectEqual(32_768, qb.denseRebuildRows(&cfg, 64).?);
+    try std.testing.expectEqual(65_536, qb.denseRebuildRows(&cfg, 4096).?);
+    cfg.indexer_budget = 131_072;
+    try std.testing.expectEqual(qb.denseRebuildRows(&cfg, 1), qb.denseRebuildRows(&cfg, std.math.maxInt(u64)));
+}
+
+test "QW-20 qwen4 billing regression: pleCheckpointBytes bills +184320 B/cp without double-counting heldPointBytes" {
+    if (!archBuilt("qwen4")) return error.SkipZigTest;
+    const t = std.testing;
+    const qb = @import("qwen4_bill.zig");
+    const GiB: u64 = 1024 * 1024 * 1024;
+    const tier = TierGuard.pin(false, 20 * GiB);
+    defer tier.restore();
+    const saved_stride = launch_state.ssm_checkpoint_stride;
+    const saved_max = launch_state.ssm_checkpoint_max;
+    defer {
+        launch_state.ssm_checkpoint_stride = saved_stride;
+        launch_state.ssm_checkpoint_max = saved_max;
+    }
+    launch_state.ssm_checkpoint_stride = 4096;
+    launch_state.ssm_checkpoint_max = 16;
+
+    // Flash-Next geometry: (ple_conv_kernel - 1) * ngram_size * hc_count * hidden_size * 2
+    //                    = (4 - 1) * 3 * 4 * 2560 * 2 = 184_320 B/cp.
+    var cfg = coolerFlashNext();
+    cfg.ple_layer_idx = 1; // 1-based ple_layer_ids: [2]
+    cfg.ple_conv_kernel = 4;
+    cfg.ngram_size = 3;
+    cfg.hc_count = 4;
+    cfg.hidden_size = 2560;
+
+    var no_ple = cfg;
+    no_ple.ple_layer_idx = -1;
+
+    try t.expectEqual(@as(u64, 184_320), cfg.pleCheckpointBytes());
+    try t.expectEqual(@as(u64, 0), no_ple.pleCheckpointBytes());
+    // `ssmCheckpointBytes()` must NOT fold PLE in (otherwise `heldPointBytes` double-counts).
+    try t.expectEqual(no_ple.ssmCheckpointBytes(), cfg.ssmCheckpointBytes());
+
+    // Edge cases: kernel 0 saturates to 0; huge dims saturate to maxInt(u64).
+    var k0 = cfg;
+    k0.ple_conv_kernel = 0;
+    try t.expectEqual(@as(u64, 0), k0.pleCheckpointBytes());
+    var huge = cfg;
+    huge.ple_conv_kernel = std.math.maxInt(u32);
+    huge.ngram_size = std.math.maxInt(u32);
+    huge.hc_count = std.math.maxInt(u32);
+    huge.hidden_size = std.math.maxInt(u32);
+    try t.expectEqual(std.math.maxInt(u64), huge.pleCheckpointBytes());
+
+    // `heldPointBytes`: adds PLE exactly once (no double-count).
+    const layers: u64 = cfg.num_hidden_layers;
+    const expected_held = cfg.ssmCheckpointBytes() + 184_320 + cfg.qsaRingBytes() + kv_disk_cache.FILE_OVERHEAD_BYTES +
+        layers * (5 * kv_disk_cache.TENSOR_OVERHEAD_BYTES + 36);
+    try t.expectEqual(expected_held, bills_policy.heldPointBytes(&cfg));
+    try t.expectEqual(bills_policy.heldPointBytes(&no_ple) + 184_320, bills_policy.heldPointBytes(&cfg));
+
+    // `thoughtPoint`: includes +184_320 B.
+    const warm_thought: bills_policy.WarmPrefix = .{ .thought = true };
+    try t.expectEqual(cfg.ssmCheckpointBytes() + 184_320, qb.thoughtPoint(&cfg, warm_thought).?);
+    try t.expectEqual(qb.thoughtPoint(&no_ple, warm_thought).? + 184_320, qb.thoughtPoint(&cfg, warm_thought).?);
+
+    // `ledgerTermsWithCore` & `ledgerTermsOffloaded`: each capped checkpoint adds +184_320 B.
+    const cp_max: u64 = trunk.SSM_RESIDENT_MAX;
+    const core_with = qb.ledgerTermsWithCore(&cfg, 8, 4096, null, null).?;
+    const core_without = qb.ledgerTermsWithCore(&no_ple, 8, 4096, null, null).?;
+    try t.expectEqual(core_without.points + cp_max * 184_320, core_with.points);
+
+    cfg.kv_offload_active = true;
+    no_ple.kv_offload_active = true;
+    try t.expect(qb.slabLayoutOf(&cfg, 8) != null);
+    const off_with = qb.ledgerTermsOffloaded(&cfg, 8, 4096, null, null).?;
+    const off_without = qb.ledgerTermsOffloaded(&no_ple, 8, 4096, null, null).?;
+    try t.expectEqual(off_without.points + cp_max * 184_320, off_with.points);
+
+    // `retainedSsmCheckpointBytes`: each retained checkpoint adds +184_320 B.
+    const seq: u64 = 16_384;
+    const chunk: u64 = 4096;
+    const stride = bills_ledger.walkStride(&cfg, bills_policy.launchCheckpointStride(&cfg), chunk);
+    try t.expect(stride > 0);
+    var expected_n: u64 = @min(seq / stride + 1, launch_state.ssm_checkpoint_max);
+    if (bills_policy.ssmResidentCap(&cfg)) |cap| expected_n = @min(expected_n, cap);
+    try t.expectEqual(
+        retainedSsmCheckpointBytes(&no_ple, seq, 0, chunk) + expected_n * 184_320,
+        retainedSsmCheckpointBytes(&cfg, seq, 0, chunk),
+    );
 }

@@ -1775,6 +1775,53 @@ pub const specs: []const KernelSpec = &.{
         .outputs = &.{.{ .name = "pick", .ty = fix(.int32) }},
     },
     .{
+        .name = "dsv41_markov_row_only",
+        .source = if (custom.is_codegen) @embedFile("../kernels/dsv41/dsv41_markov_row_only.metal") else "",
+        .inputs = &.{
+            .{ .name = "logits", .ty = fix(.float32) },
+            .{ .name = "head", .ty = par("T") },
+            .{ .name = "embed", .ty = par("T") },
+            .{ .name = "prev", .ty = fix(.int32) },
+            .{ .name = "hout", .ty = par("HT") },
+            .{ .name = "cw", .ty = fix(.float32) },
+            .{ .name = "step", .ty = fix(.int32) },
+        },
+        .outputs = &.{
+            .{ .name = "row", .ty = fix(.float32) },
+            .{ .name = "conf", .ty = fix(.float32) },
+        },
+        .params = &.{
+            .{ .name = "T", .kind = .fc_dtype, .dtypes = &bf_f32 },
+            .{ .name = "HT", .kind = .fc_dtype, .dtypes = &bf_f32 },
+            .{ .name = "TG", .kind = .ct_int, .ints = &.{256} },
+            .{ .name = "R", .kind = .fc_int },
+        },
+    },
+    .{
+        .name = "dsv41_markov_row_masked",
+        .source = if (custom.is_codegen) @embedFile("../kernels/dsv41/dsv41_markov_row_masked.metal") else "",
+        .inputs = &.{
+            .{ .name = "logits", .ty = fix(.float32) },
+            .{ .name = "head", .ty = par("T") },
+            .{ .name = "embed", .ty = par("T") },
+            .{ .name = "prev", .ty = fix(.int32) },
+            .{ .name = "hout", .ty = par("HT") },
+            .{ .name = "cw", .ty = fix(.float32) },
+            .{ .name = "step", .ty = fix(.int32) },
+            .{ .name = "mask", .ty = fix(.bool_) },
+        },
+        .outputs = &.{
+            .{ .name = "row", .ty = fix(.float32) },
+            .{ .name = "conf", .ty = fix(.float32) },
+        },
+        .params = &.{
+            .{ .name = "T", .kind = .fc_dtype, .dtypes = &bf_f32 },
+            .{ .name = "HT", .kind = .fc_dtype, .dtypes = &bf_f32 },
+            .{ .name = "TG", .kind = .ct_int, .ints = &.{256} },
+            .{ .name = "R", .kind = .fc_int },
+        },
+    },
+    .{
         .name = "dsv41_markov_row_batch",
         .source = if (custom.is_codegen) @embedFile("../kernels/dsv41/dsv41_markov_row_batch.metal") else "",
         .inputs = &.{
@@ -2278,6 +2325,20 @@ pub const specs: []const KernelSpec = &.{
         .params = &.{
             .{ .name = "OT", .kind = .ct_dtype, .dtypes = &bf_f32 },
             .{ .name = "KT", .kind = .io_dtype, .dtypes = &bf_f32 },
+        },
+    },
+    .{
+        .name = "dsv41_abl_proj",
+        .header = if (custom.is_codegen) k.VEC_LOAD_HEADER else "",
+        .source = if (custom.is_codegen) k.ABL_PROJ_SOURCE else "",
+        .inputs = &.{
+            .{ .name = "x", .ty = par("OT") },
+            .{ .name = "dir", .ty = fix(.float32) },
+            .{ .name = "cst", .ty = fix(.float32) },
+        },
+        .outputs = &.{.{ .name = "out", .ty = par("OT") }},
+        .params = &.{
+            .{ .name = "OT", .kind = .ct_dtype, .dtypes = &bf_f16_f32 },
         },
     },
     .{

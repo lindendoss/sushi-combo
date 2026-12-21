@@ -47,12 +47,14 @@ const scalar = [_]mlp.custom.KernelSpec{
         .source =
         \\const uint v=threadgroup_position_in_grid.x, l=thread_index_in_simdgroup;
         \\const uint d=w_shape[1], n=w_shape[0];
+        \\const device int8_t* weight_row=w+size_t(v)*size_t(d);
+        \\device uint* out_codes=codes+size_t(v)*size_t(d/32);
         \\float sum=0.f;
         \\for(uint j=0;j<d/32;j++){
-        \\    float z=float(w[v*d+32*j+l])*float(sc[(j/4)*n+v]);
+        \\    float z=float(weight_row[32*j+l])*float(sc[size_t(j/4)*size_t(n)+size_t(v)]);
         \\    sum+=abs(z);
         \\    uint word=uint(static_cast<simd_vote::vote_t>(simd_ballot(z>=0.f)));
-        \\    if(l==0) codes[v*(d/32)+j]=word;
+        \\    if(l==0) out_codes[j]=word;
         \\}
         \\float mean=simd_sum(sum)/float(d);
         \\if(l==0) scales[v]=half(mean);
@@ -80,7 +82,7 @@ const scalar = [_]mlp.custom.KernelSpec{
         \\    uint s=uint(static_cast<simd_vote::vote_t>(simd_ballot(z>=0.f)));
         \\    uint h=uint(static_cast<simd_vote::vote_t>(simd_ballot(abs(z)>=thr)));
         \\    if(l==0){
-        \\        ((threadgroup uint*)signs)[j]=s;
+        \\        ((threadgroup uint*)signs)[j]=~s;
         \\        ((threadgroup uint*)high)[j]=h;
         \\    }
         \\}
@@ -95,7 +97,7 @@ const scalar = [_]mlp.custom.KernelSpec{
         \\const uint n=codes_shape[0], k=width/4;
         \\const device uint4* W=(const device uint4*)codes;
         \\const bool active=l<k;
-        \\const uint4 ns0=active?~signs[l]:uint4(0u);
+        \\const uint4 ns0=active?signs[l]:uint4(0u);
         \\const uint4 h0=active?high[l]:uint4(0u);
         \\const uint step=4u*stride;
         \\const size_t row_step=size_t(step)*k;
@@ -141,42 +143,39 @@ const scalar = [_]mlp.custom.KernelSpec{
         \\        }
         \\    }
         \\} else {
+        \\    // Software-pipeline row v+step loads across popcount+simd_sum using TG-loaded planes
+        \\    // to keep peak registers below Apple10's 64-GPR occupancy cliff.
         \\    const bool active1=l+32u<k;
-        \\    const uint4 ns1=active1?~signs[l+32u]:uint4(0u);
-        \\    const uint4 h1=active1?high[l+32u]:uint4(0u);
-        \\    for(uint v=b+sg*stride;v<n;v+=8u*stride){
-        \\        const uint u=v+step;
-        \\        const bool oku=u<n;
-        \\        const float sv=float(scales[v]);
-        \\        const float su=oku?float(scales[u]):0.f;
+        \\    uint v=b+sg*stride;
+        \\    if(v<n){
         \\        const device uint4* wptr=W+size_t(v)*k+l;
-        \\        uint4 a0=0,b0=0,a1=0,b1=0;
-        \\        if(active) a0=wptr[0];
-        \\        if(active1) b0=wptr[32];
-        \\        if(oku){
-        \\            if(active) a1=wptr[row_step];
-        \\            if(active1) b1=wptr[row_step+32];
-        \\        }
-        \\        {
-        \\            const uint4 x0=active?(a0^ns0):uint4(0u);
-        \\            uint4 c=popcount(x0)+popcount(x0&h0);
+        \\        uint4 a0=wptr[0];
+        \\        uint4 b0=active1?wptr[32]:uint4(0u);
+        \\        float sv=float(scales[v]);
+        \\        for(;v+step<n;v+=step){
+        \\            const uint u=v+step;
+        \\            const device uint4* nptr=wptr+row_step;
+        \\            const uint4 a1=nptr[0];
+        \\            const uint4 b1=active1?nptr[32]:uint4(0u);
+        \\            const float su=float(scales[u]);
+        \\            const uint4 x0=a0^signs[l];
+        \\            uint4 c=popcount(x0)+popcount(x0&high[l]);
         \\            if(active1){
-        \\                const uint4 y0=b0^ns1;
-        \\                c+=popcount(y0)+popcount(y0&h1);
+        \\                const uint4 y0=b0^signs[l+32u];
+        \\                c+=popcount(y0)+popcount(y0&high[l+32u]);
         \\            }
         \\            const float score=float(2*int(simd_sum(c.x+c.y+c.z+c.w))-bias)*sv;
         \\            if(score>best){best=score;id=v;}
+        \\            wptr=nptr; a0=a1; b0=b1; sv=su;
         \\        }
-        \\        if(oku){
-        \\            const uint4 x1=active?(a1^ns0):uint4(0u);
-        \\            uint4 c=popcount(x1)+popcount(x1&h0);
-        \\            if(active1){
-        \\                const uint4 y1=b1^ns1;
-        \\                c+=popcount(y1)+popcount(y1&h1);
-        \\            }
-        \\            const float score=float(2*int(simd_sum(c.x+c.y+c.z+c.w))-bias)*su;
-        \\            if(score>best){best=score;id=u;}
+        \\        const uint4 x0=a0^signs[l];
+        \\        uint4 c=popcount(x0)+popcount(x0&high[l]);
+        \\        if(active1){
+        \\            const uint4 y0=b0^signs[l+32u];
+        \\            c+=popcount(y0)+popcount(y0&high[l+32u]);
         \\        }
+        \\        const float score=float(2*int(simd_sum(c.x+c.y+c.z+c.w))-bias)*sv;
+        \\        if(score>best){best=score;id=v;}
         \\    }
         \\}
         \\if(l==0){peaks[sg]=best; winners[sg]=id;}
@@ -197,14 +196,15 @@ const scalar = [_]mlp.custom.KernelSpec{
         .source =
         \\const uint i=threadgroup_position_in_grid.x*4+simdgroup_index_in_threadgroup;
         \\const uint l=thread_index_in_simdgroup, v=ids[i], d=w_shape[1];
+        \\const device int8_t* weight_row=w+size_t(v)*size_t(d);
         \\float acc=0.f;
         \\for(uint j=l*16;j<d;j+=512){
-        \\    const device char4* p=(const device char4*)(w+v*d+j);
+        \\    const device char4* p=(const device char4*)(weight_row+j);
         \\    const device bfloat4* a=(const device bfloat4*)(x+j);
         \\    float z=0.f;
         \\    #pragma unroll
         \\    for(uint k=0;k<4;k++) z+=dot(float4(a[k]),float4(p[k]));
-        \\    acc=fma(z,float(sc[(j/128)*uint(w_shape[0])+v]),acc);
+        \\    acc=fma(z,float(sc[size_t(j/128)*size_t(w_shape[0])+size_t(v)]),acc);
         \\}
         \\float score=simd_sum(acc);
         \\if(l==0) scores[i]=score;
@@ -233,6 +233,7 @@ const build_g1: mlp.custom.KernelSpec = .{
     \\const uint v=threadgroup_position_in_grid.x, lane=thread_index_in_simdgroup;
     \\const device uint* row=(const device uint*)(w+size_t(v)*w_shape[1]);
     \\const device ushort* meta=(const device ushort*)(row+24*G);
+    \\device uint* out_codes=codes+size_t(v)*4u*size_t(G);
     \\float sum=0.f;
     \\for(uint j=lane;j<4u*G;j+=32){
     \\    const uint g=j/4;
@@ -249,7 +250,7 @@ const build_g1: mlp.custom.KernelSpec = .{
     \\            for(uint i=0;i<4;i++) bits|=uint(z[i]>=0.f)<<(16*part+4*k+i);
     \\        }
     \\    }
-    \\    codes[v*4*G+j]=bits;
+    \\    out_codes[j]=bits;
     \\}
     \\float mean=simd_sum(sum)/float(128*G);
     \\if(lane==0) scales[v]=half(mean);
@@ -268,6 +269,7 @@ const build_bf16: mlp.custom.KernelSpec = .{
     \\const ushort l=thread_index_in_simdgroup;
     \\const uint d=w_shape[1];
     \\const device bfloat16_t* row=w+size_t(v)*d;
+    \\device uint* out_codes=codes+size_t(v)*size_t(d/32);
     \\float sum=0.f;
     \\for(uint j=0;j<d;j+=128){
     \\    const uint col=j+4*l;
@@ -277,7 +279,7 @@ const build_bf16: mlp.custom.KernelSpec = .{
     \\    bits|=simd_shuffle_xor(bits,ushort(1));
     \\    bits|=simd_shuffle_xor(bits,ushort(2));
     \\    bits|=simd_shuffle_xor(bits,ushort(4));
-    \\    if((l&7)==0) codes[size_t(v)*(d/32)+col/32]=bits;
+    \\    if((l&7)==0) out_codes[col/32]=bits;
     \\}
     \\float mean=simd_sum(sum)/float(d);
     \\if(l==0) scales[v]=half(mean);
@@ -308,6 +310,29 @@ const bf16_rerank: mlp.custom.KernelSpec = .{
     ,
 };
 
+const fill_neginf: mlp.custom.KernelSpec = .{
+    .name = "sushi_m5_fill_neginf",
+    .inputs = &.{},
+    .outputs = &.{output("row", .float32)},
+    .params = &.{},
+    .source =
+    \\const uint i = thread_position_in_grid.x;
+    \\if (i < threads_per_grid.x) reinterpret_cast<device float4*>(row)[i] = float4(-INFINITY);
+    ,
+};
+
+const scatter_shortlist: mlp.custom.KernelSpec = .{
+    .name = "sushi_m5_shortlist_scatter",
+    .inputs = &.{ input("ids", .uint32), input("scores", .float32) },
+    .outputs = &.{output("row", .float32)},
+    .params = &.{},
+    .source =
+    \\const uint t = thread_position_in_grid.x;
+    \\const uint g = uint(ids_shape[1]);
+    \\if (t < g) row[ids[t]] = scores[t];
+    ,
+};
+
 pub const specs = scalar ++ [_]mlp.custom.KernelSpec{
     .{
         .name = "sushi_m5_coarse2_topk_batch",
@@ -315,7 +340,7 @@ pub const specs = scalar ++ [_]mlp.custom.KernelSpec{
         .outputs = scalar[1].outputs,
         .params = &.{
             .{ .name = "CAP", .kind = .ct_int, .ints = &.{ 4, 8 } },
-            .{ .name = "WIDTH", .kind = .ct_int, .ints = &.{ 44, 64 } },
+            .{ .name = "WIDTH", .kind = .ct_int, .ints = &.{ 24, 44, 64 } },
             .{ .name = "ROWS", .kind = .ignored },
         },
         .source =
@@ -325,6 +350,7 @@ pub const specs = scalar ++ [_]mlp.custom.KernelSpec{
         \\threadgroup uint4 signs[CAP][WIDTH], high[CAP][WIDTH];
         \\threadgroup float peaks[CAP][4];
         \\threadgroup uint winners[CAP][4];
+        \\threadgroup int bias[CAP];
         \\for (uint r=0;r<rows;r++){
         \\    float sum=0.f;
         \\    for(uint j=sg;j<width;j+=4) sum+=abs(float(x[(r*width+j)*32+l]));
@@ -339,44 +365,63 @@ pub const specs = scalar ++ [_]mlp.custom.KernelSpec{
         \\        uint s=uint(static_cast<simd_vote::vote_t>(simd_ballot(z>=0.f)));
         \\        uint h=uint(static_cast<simd_vote::vote_t>(simd_ballot(abs(z)>=thr)));
         \\        if(l==0){
-        \\            ((threadgroup uint*)signs[r])[j]=s;
+        \\            ((threadgroup uint*)signs[r])[j]=~s;
         \\            ((threadgroup uint*)high[r])[j]=h;
         \\        }
         \\    }
         \\}
         \\threadgroup_barrier(mem_flags::mem_threadgroup);
-        \\int bias[CAP];
-        \\float best[CAP];
-        \\uint id[CAP];
-        \\#pragma unroll
-        \\for(uint r=0;r<CAP;r++) if(r<rows){
+        \\for(uint r=sg;r<rows;r+=4){
         \\    uint extra=0;
         \\    for(uint j=l;j<width;j+=32) extra+=popcount(((threadgroup uint*)high[r])[j]);
-        \\    bias[r]=int(32*width+simd_sum(extra));
-        \\    best[r]=-INFINITY;
-        \\    id[r]=0xffffffffu;
-        \\}
-        \\const device uint4* W=(const device uint4*)codes;
-        \\for(uint v=b+sg*stride;v<uint(codes_shape[0]);v+=4*stride){
-        \\    uint totals[CAP]={};
-        \\    for(uint j=l;j<k;j+=32){
-        \\        uint4 a=W[v*k+j];
-        \\        #pragma unroll
-        \\        for(uint r=0;r<CAP;r++) if(r<rows){
-        \\            uint4 z=~(a^signs[r][j]);
-        \\            uint4 c=popcount(z)+popcount(z&high[r][j]);
-        \\            totals[r]+=c.x+c.y+c.z+c.w;
+        \\    const int row_bias=int(32*width+simd_sum(extra));
+        \\    if(l==0){
+        \\        bias[r]=row_bias;
+        \\        for(uint s=0;s<4;s++){
+        \\            peaks[r][s]=-INFINITY;
+        \\            winners[r][s]=0xffffffffu;
         \\        }
         \\    }
-        \\    float scale=float(scales[v]);
-        \\    #pragma unroll
-        \\    for(uint r=0;r<CAP;r++) if(r<rows){
-        \\        float score=float(2*int(simd_sum(totals[r]))-bias[r])*scale;
-        \\        if(score>best[r]){best[r]=score;id[r]=v;}
+        \\}
+        \\threadgroup_barrier(mem_flags::mem_threadgroup);
+        \\const uint n=uint(codes_shape[0]);
+        \\const uint step=4u*stride;
+        \\const size_t row_step=size_t(step)*k;
+        \\const bool active=l<k;
+        \\const device uint4* W=(const device uint4*)codes;
+        \\// Stream 1 vocab row per iteration and reuse peaks/winners/bias in TG SRAM to avoid
+        \\// Apple10's 96/128-GPR cliffs (~178 GPR spill at CAP=8) and keep alloca at 0 B.
+        \\if(WIDTH<=32 || k<=32){
+        \\    const device uint4* wptr=W+size_t(b+sg*stride)*k+l;
+        \\    for(uint v=b+sg*stride;v<n;v+=step,wptr+=row_step){
+        \\        const float sv=float(scales[v]);
+        \\        const uint4 a0=active?wptr[0]:uint4(0u);
+        \\        for(uint r=0;r<rows;r++){
+        \\            const uint4 x0=active?(a0^signs[r][l]):uint4(0u);
+        \\            const uint4 c0=popcount(x0)+popcount(x0&(active?high[r][l]:uint4(0u)));
+        \\            const float s0=float(2*int(simd_sum(c0.x+c0.y+c0.z+c0.w))-bias[r])*sv;
+        \\            if(l==0 && s0>peaks[r][sg]){peaks[r][sg]=s0; winners[r][sg]=v;}
+        \\        }
+        \\    }
+        \\} else {
+        \\    const bool active1=(l+32u)<k;
+        \\    const device uint4* wptr=W+size_t(b+sg*stride)*k+l;
+        \\    for(uint v=b+sg*stride;v<n;v+=step,wptr+=row_step){
+        \\        const float sv=float(scales[v]);
+        \\        const uint4 a0=wptr[0];
+        \\        const uint4 b0=active1?wptr[32]:uint4(0u);
+        \\        for(uint r=0;r<rows;r++){
+        \\            const uint4 x0=a0^signs[r][l];
+        \\            uint4 c0=popcount(x0)+popcount(x0&high[r][l]);
+        \\            if(active1){
+        \\                const uint4 y0=b0^signs[r][l+32u];
+        \\                c0+=popcount(y0)+popcount(y0&high[r][l+32u]);
+        \\            }
+        \\            const float s0=float(2*int(simd_sum(c0.x+c0.y+c0.z+c0.w))-bias[r])*sv;
+        \\            if(l==0 && s0>peaks[r][sg]){peaks[r][sg]=s0; winners[r][sg]=v;}
+        \\        }
         \\    }
         \\}
-        \\#pragma unroll
-        \\for(uint r=0;r<CAP;r++) if(r<rows && l==0){peaks[r][sg]=best[r]; winners[r][sg]=id[r];}
         \\threadgroup_barrier(mem_flags::mem_threadgroup);
         \\if(sg==0) for(uint r=0;r<rows;r++){
         \\    float val=peaks[r][l&3];
@@ -393,9 +438,9 @@ pub const specs = scalar ++ [_]mlp.custom.KernelSpec{
         .params = &.{},
         .source =
         \\const uint row=threadgroup_position_in_grid.y;
-        \\x+=row*uint(w_shape[1]);
-        \\ids+=row*uint(ids_shape[1]);
-        \\scores+=row*uint(ids_shape[1]);
+        \\x+=size_t(row)*size_t(w_shape[1]);
+        \\ids+=size_t(row)*size_t(ids_shape[1]);
+        \\scores+=size_t(row)*size_t(ids_shape[1]);
         ++ "\n" ++ scalar[2].source,
     },
     .{
@@ -416,6 +461,8 @@ pub const specs = scalar ++ [_]mlp.custom.KernelSpec{
     build_g1,
     build_bf16,
     bf16_rerank,
+    fill_neginf,
+    scatter_shortlist,
 };
 
 pub const max_slots = 8;
@@ -470,14 +517,18 @@ fn coarse(m: *Model, d: c_int, v: c_int) !?[2]A {
 }
 
 // Confidence is normalized over candidates only. Target verification still uses every row.
-fn pick(scores: A, ids: ?A, vocab: u32) !Pick {
+fn pickGpu(scores: A, ids: ?A) ![2]A {
     var cfg: api.KernelConfig = .{ .grid = .{ 256, 1, 1 }, .group = .{ 256, 1, 1 } };
     try cfg.addOutput(&.{1}, .uint32);
     try cfg.addOutput(&.{1}, .float32);
     try cfg.addTemplate("MAPPED", .{ .boolean = ids != null });
     const dummy = if (ids == null) try api.newData(&@as(u32, 0), &.{1}, .uint32) else api.none;
     defer api.free(dummy);
-    const result = try api.launch2(try mlp.kernel(specs[3]), &.{ scores, ids orelse dummy }, &cfg);
+    return api.launch2(try mlp.kernel(specs[3]), &.{ scores, ids orelse dummy }, &cfg);
+}
+
+fn pick(scores: A, ids: ?A, vocab: u32) !Pick {
+    const result = try pickGpu(scores, ids);
     defer api.free(result[0]);
     defer api.free(result[1]);
     try api.evalAll(&result);
@@ -531,11 +582,47 @@ pub fn pickDraft(m: *Model, h: A) !Pick {
     return out[0];
 }
 
+/// GPU-only single-row draft pick returning `.{ tok [1]u32, conf [1]f32 }` without host sync,
+/// enabling multi-step GPU-chained MTP drafting via `m.embedIndices(tok)` inside one command buffer.
+pub fn pickDraftGpu(m: *Model, h: A) ![2]A {
+    const o = m.weights.output;
+    const v: c_int = @intCast(m.config.vocab_size);
+    const d: c_int = @intCast(m.config.dim);
+    const n = try mlp.rows(h, d);
+    if (n != 1) return error.TensorShape;
+    if (supportsCoarse(o.mode, v, d) and !@import("../io_util.zig").diagEnvOnCached(&full, "SUSHI_LMHEAD_FULL")) {
+        if (try coarse(m, d, v)) |pair| {
+            const g1 = o.mode == .fast6_g1;
+            const promoted = if (g1) try api.astype(h, .float32) else api.none;
+            defer api.free(promoted);
+            const x = try fast8.rotateA16Rows(m.s, if (g1) promoted else h);
+            defer api.free(x);
+            const rounded = if (g1) try api.astype(x, .bfloat16) else api.none;
+            defer api.free(rounded);
+            const query = if (g1) rounded else x;
+            const groups = candidateCount(v);
+            var cfg: api.KernelConfig = .{ .grid = .{ 128 * groups, 1, 1 }, .group = .{ 128, 1, 1 } };
+            try cfg.addOutput(&.{groups}, .uint32);
+            const ids = try api.launch1(try mlp.kernel(specs[1]), &.{ query, pair[0], pair[1] }, &cfg);
+            defer api.free(ids);
+            const scores = try rerankDraft(m, if (o.mode == .bf16) h else x, ids, groups, 1);
+            defer api.free(scores);
+            return pickGpu(scores, ids);
+        }
+    }
+    const logits = try m.lmHead(h);
+    defer api.free(logits);
+    const flat = try api.reshape(logits, &.{v});
+    defer api.free(flat);
+    return pickGpu(flat, null);
+}
+
 fn coarseBatch(x: A, pair: [2]A, groups: c_int, n: c_int) !A {
     var cfg: api.KernelConfig = .{ .grid = .{ 128 * groups, 1, 1 }, .group = .{ 128, 1, 1 } };
     try cfg.addOutput(&.{ n, groups }, .uint32);
     try cfg.addTemplate("CAP", .{ .int = if (n <= 4) 4 else 8 });
-    try cfg.addTemplate("WIDTH", .{ .int = if (api.getShape(x)[1] <= 5632) 44 else 64 });
+    const d = api.getShape(x)[1];
+    try cfg.addTemplate("WIDTH", .{ .int = if (d <= 3072) 24 else if (d <= 5632) 44 else 64 });
     return api.launch1(try mlp.kernel(specs[4]), &.{ x, pair[0], pair[1] }, &cfg);
 }
 
@@ -642,6 +729,94 @@ pub fn shortlistCandidates(m: *Model, h: A) !?Candidates {
         api.free(score_parts[i]);
     }
     return .{ .ids = ids_cat, .scores = scores_cat, .groups = groups };
+}
+
+/// Materialize a `[1, vocab]` float32 GPU row initialized to `-INFINITY` with the shortlisted
+/// `(ids, scores)` scattered at their exact vocabulary positions (for zero-copy GPU Leviathan
+/// rejection sampling via `sampler_draw.rejectionVerdict`).
+pub fn scatterShortlistRow(ids: A, scores: A, vocab: c_int) !A {
+    if (vocab <= 0 or @rem(vocab, 4) != 0) return error.TensorShape;
+    const g = api.getShape(ids)[1];
+    const row = api.core_mod.handle(try api.core_mod.fresh(.float32, &.{ 1, vocab }));
+    errdefer api.free(row);
+    var fill_cfg: api.KernelConfig = .{
+        .grid = .{ @divExact(vocab, 4), 1, 1 },
+        .group = .{ 256, 1, 1 },
+    };
+    try fill_cfg.addOutput(&.{ 1, vocab }, .float32);
+    try api.launchInPlace(try mlp.kernel(fill_neginf), &.{}, &fill_cfg, &.{row});
+    const tg = @min(g, 1024);
+    var scat_cfg: api.KernelConfig = .{
+        .grid = .{ g, 1, 1 },
+        .group = .{ tg, 1, 1 },
+    };
+    try scat_cfg.addOutput(&.{ 1, vocab }, .float32);
+    try api.launchInPlace(try mlp.kernel(scatter_shortlist), &.{ ids, scores }, &scat_cfg, &.{row});
+    return row;
+}
+
+/// Precompiles batched shortlist draft kernels (`coarse2_topk_batch` CAP=4/8,
+/// `fast8_rerank_batch`, and `draft_pick_batch` MAPPED=true/false) on tiny dummy tensors
+/// so multi-slot speculative drafting compiles zero pipelines after `seal(true)`.
+pub fn warmBatchPipelines(
+    s: api.Stream,
+    mode: @FieldType(@import("mistral5_weights.zig").DenseLin, "mode"),
+    vocab: u32,
+    dim: u32,
+) !void {
+    if (vocab == 0) return;
+    const scope = api.enter(s);
+    defer scope.end();
+
+    // Always warm `sushi_m5_draft_pick_batch` (MAPPED=false for full-head fallback, MAPPED=true for shortlist).
+    {
+        const scores = try api.zeros(&.{ 2, 4 }, .float32);
+        defer api.free(scores);
+        const ids = try api.zeros(&.{ 2, 4 }, .uint32);
+        defer api.free(ids);
+        var picks: [2]Pick = undefined;
+        try pickRows(scores, null, vocab, &picks);
+        try pickRows(scores, ids, vocab, &picks);
+    }
+
+    const v: c_int = std.math.cast(c_int, vocab) orelse return;
+    const d: c_int = std.math.cast(c_int, dim) orelse return;
+    if (!supportsCoarse(mode, v, d)) return;
+
+    // Warm `sushi_m5_coarse2_topk_batch` for both CAP=4 (n=2) and CAP=8 (n=5) at the model's WIDTH bucket.
+    {
+        const v_dummy: c_int = 16;
+        const groups: c_int = 4;
+        const codes = try api.zeros(&.{ v_dummy, @divExact(d, 32) }, .uint32);
+        defer api.free(codes);
+        const scales = try api.zeros(&.{v_dummy}, .float16);
+        defer api.free(scales);
+        for ([_]c_int{ 2, 5 }) |n| {
+            const x = try api.zeros(&.{ n, d }, .bfloat16);
+            defer api.free(x);
+            const ids = try coarseBatch(x, .{ codes, scales }, groups, n);
+            defer api.free(ids);
+            try api.evalAll(&.{ids});
+        }
+    }
+
+    // Warm `sushi_m5_fast8_rerank_batch` (n=2) for FAST8 heads.
+    if (mode == .fast8) {
+        const groups: c_int = 4;
+        const x = try api.zeros(&.{ 2, 128 }, .bfloat16);
+        defer api.free(x);
+        const w = try api.zeros(&.{ 4, 128 }, .int8);
+        defer api.free(w);
+        const sc = try api.zeros(&.{ 1, 4 }, .float16);
+        defer api.free(sc);
+        const ids = try api.zeros(&.{ 2, groups }, .uint32);
+        defer api.free(ids);
+        var cfg: api.KernelConfig = .{ .grid = .{ 32 * groups, 2, 1 }, .group = .{ 128, 1, 1 } };
+        try cfg.addOutput(&.{ 2, groups }, .float32);
+        const scores = try api.launch1(try mlp.kernel(specs[5]), &.{ x, w, sc, ids }, &cfg);
+        defer api.free(scores);
+        try api.evalAll(&.{scores});
+    }
 }
 
 pub fn pickDraftBatch(m: *Model, h: A, out: []Pick) !void {

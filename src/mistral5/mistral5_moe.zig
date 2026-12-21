@@ -22,6 +22,163 @@ pub const RouteOpts = struct {
 
 const lossless = @import("mistral5_lossless_kernels.zig");
 
+const gate_header =
+    \\inline float m5g_dot8_w(uint4 x,float4 lo,float4 hi){
+    \\    return dot(float4(as_type<bfloat4>(x.xy)),lo)+dot(float4(as_type<bfloat4>(x.zw)),hi);
+    \\}
+    \\inline float m5g_dot8(uint4 x,uint4 w){
+    \\    return m5g_dot8_w(x,float4(as_type<bfloat4>(w.xy)),float4(as_type<bfloat4>(w.zw)));
+    \\}
+    \\inline float m5g_dot8_bf(const device bfloat16_t* x,const device bfloat16_t* w){
+    \\    return dot(float4(x[0],x[1],x[2],x[3]),float4(w[0],w[1],w[2],w[3]))
+    \\         + dot(float4(x[4],x[5],x[6],x[7]),float4(w[4],w[5],w[6],w[7]));
+    \\}
+    \\inline float m5g_dot4_bf(const device bfloat16_t* x,const device bfloat16_t* w){
+    \\    return dot(float4(x[0],x[1],x[2],x[3]),float4(w[0],w[1],w[2],w[3]));
+    \\}
+    \\inline half4 m5g_clamp_bf4(bfloat4 v){
+    \\    return half4(clamp(float4(v),float4(-65504.0f),float4(65504.0f)));
+    \\}
+    \\inline void m5g_store8(threadgroup half* dst,uint4 v){
+    \\    *reinterpret_cast<threadgroup half4*>(dst)=m5g_clamp_bf4(as_type<bfloat4>(v.xy));
+    \\    *reinterpret_cast<threadgroup half4*>(dst+4)=m5g_clamp_bf4(as_type<bfloat4>(v.zw));
+    \\}
+    \\inline void m5g_zero8(threadgroup half* dst){
+    \\    *reinterpret_cast<threadgroup half4*>(dst)=half4(0);
+    \\    *reinterpret_cast<threadgroup half4*>(dst+4)=half4(0);
+    \\}
+    \\inline __attribute__((always_inline)) float m5g_dot_row_expert(const device bfloat16_t* x_base,const device bfloat16_t* g_row,uint K,uint lane,bool n_eq_1){
+    \\    float a0=0.f;
+    \\    if(!(K&7u)) {
+    \\        const bool aligned16=(((reinterpret_cast<size_t>(x_base)|reinterpret_cast<size_t>(g_row))&15u)==0u);
+    \\        if(aligned16) {
+    \\            if(n_eq_1) {
+    \\                float acc0=0.f, acc1=0.f;
+    \\                uint k=lane*8u;
+    \\                for(;k+256u<K;k+=512u) {
+    \\                    uint4 w0=*reinterpret_cast<const device uint4*>(g_row+k), x0=*reinterpret_cast<const device uint4*>(x_base+k);
+    \\                    uint4 w1=*reinterpret_cast<const device uint4*>(g_row+k+256u), x1=*reinterpret_cast<const device uint4*>(x_base+k+256u);
+    \\                    acc0+=m5g_dot8(x0,w0);
+    \\                    acc1+=m5g_dot8(x1,w1);
+    \\                }
+    \\                for(;k<K;k+=256u)
+    \\                    acc0+=m5g_dot8(*reinterpret_cast<const device uint4*>(x_base+k),*reinterpret_cast<const device uint4*>(g_row+k));
+    \\                return simd_sum(acc0+acc1);
+    \\            }
+    \\            for(uint k=lane*8u;k<K;k+=256u)
+    \\                a0+=m5g_dot8(*reinterpret_cast<const device uint4*>(x_base+k),*reinterpret_cast<const device uint4*>(g_row+k));
+    \\        } else {
+    \\            if(n_eq_1) {
+    \\                float acc0=0.f, acc1=0.f;
+    \\                uint k=lane*8u;
+    \\                for(;k+256u<K;k+=512u) {
+    \\                    acc0+=m5g_dot8_bf(x_base+k,g_row+k);
+    \\                    acc1+=m5g_dot8_bf(x_base+k+256u,g_row+k+256u);
+    \\                }
+    \\                for(;k<K;k+=256u)
+    \\                    acc0+=m5g_dot8_bf(x_base+k,g_row+k);
+    \\                return simd_sum(acc0+acc1);
+    \\            }
+    \\            for(uint k=lane*8u;k<K;k+=256u)
+    \\                a0+=m5g_dot8_bf(x_base+k,g_row+k);
+    \\        }
+    \\    } else {
+    \\        const bool aligned8=(((reinterpret_cast<size_t>(x_base)|reinterpret_cast<size_t>(g_row))&7u)==0u);
+    \\        if(aligned8) {
+    \\            for(uint k=lane*4u;k<K;k+=128u)
+    \\                a0+=dot(float4(*reinterpret_cast<const device bfloat4*>(x_base+k)),float4(*reinterpret_cast<const device bfloat4*>(g_row+k)));
+    \\        } else {
+    \\            for(uint k=lane*4u;k<K;k+=128u)
+    \\                a0+=m5g_dot4_bf(x_base+k,g_row+k);
+    \\        }
+    \\    }
+    \\    return simd_sum(a0);
+    \\}
+;
+
+const router_header =
+    \\#if __METAL_VERSION__ >= 320
+    \\inline __attribute__((always_inline)) float m5_coh_read_f32(const device float* p,size_t i){
+    \\    return as_type<float>(((const device coherent(device) uint*)p)[i]);
+    \\}
+    \\inline __attribute__((always_inline)) void m5_coh_write_f32(device float* p,size_t i,float v){
+    \\    ((device coherent(device) uint*)p)[i]=as_type<uint>(v);
+    \\}
+    \\#else
+    \\inline __attribute__((always_inline)) float m5_coh_read_f32(const device float* p,size_t i){
+    \\    return as_type<float>(metal::atomic_load_explicit((device metal::atomic_uint*)((const device uint*)p+i),metal::memory_order_relaxed));
+    \\}
+    \\inline __attribute__((always_inline)) void m5_coh_write_f32(device float* p,size_t i,float v){
+    \\    metal::atomic_store_explicit((device metal::atomic_uint*)((device uint*)p+i),as_type<uint>(v),metal::memory_order_relaxed);
+    \\}
+    \\#endif
+    \\template<uint NKEYS,bool VEC128,bool COHERENT>
+    \\inline __attribute__((always_inline)) void m5_route_row_impl(const device float* row_l,const device float* bias,
+    \\    device uint* ids_out,device float* weights_out,uint n,uint topk,
+    \\    float routed_scale,bool bias_on_logits,uint lane){
+    \\    float keys[NKEYS];
+    \\    if(VEC128) {
+    \\        // Coalesced float4 loads (1x..4x 16B per lane) + hardware fast::exp for 128/256/512 experts.
+    \\        #pragma unroll
+    \\        for(uint g=0;g<NKEYS/4u;g++) {
+    \\            uint e=g*128u+lane*4u;
+    \\            float4 v=COHERENT
+    \\                ? float4(m5_coh_read_f32(row_l,e),m5_coh_read_f32(row_l,e+1u),m5_coh_read_f32(row_l,e+2u),m5_coh_read_f32(row_l,e+3u))
+    \\                : *reinterpret_cast<const device float4*>(row_l+e);
+    \\            float4 b=*reinterpret_cast<const device float4*>(bias+e);
+    \\            float4 k=bias_on_logits ? (v+b) : (1.f/(1.f+exp(-v))+b);
+    \\            #pragma unroll
+    \\            for(uint c=0;c<4u;c++) keys[g*4u+c]=isnan(k[c])?INFINITY:k[c];
+    \\        }
+    \\    } else {
+    \\        #pragma unroll
+    \\        for(uint i=0;i<NKEYS;i++) {
+    \\            uint e=i*32u+lane;
+    \\            float v=e<n?(COHERENT?m5_coh_read_f32(row_l,e):row_l[e]):0.f;
+    \\            float key=e<n?(bias_on_logits?v:1.f/(1.f+exp(-v)))+bias[e]:-INFINITY;
+    \\            keys[i]=isnan(key)?INFINITY:key;
+    \\        }
+    \\    }
+    \\    uint selected=0u, used=0u;
+    \\    for(uint k=0;k<topk;k++) {
+    \\        float best=-INFINITY;
+    \\        uint best_i=NKEYS;
+    \\        #pragma unroll
+    \\        for(uint i=0;i<NKEYS;i++) {
+    \\            float v=keys[i];
+    \\            bool avail=!(used&(1u<<i));
+    \\            if(avail && (best_i==NKEYS || v>best)) {
+    \\                best=v;
+    \\                best_i=i;
+    \\            }
+    \\        }
+    \\        float peak=simd_max(best);
+    \\        uint my_e=best_i<NKEYS ? (VEC128 ? ((best_i>>2)*128u+lane*4u+(best_i&3u)) : (best_i*32u+lane)) : n;
+    \\        uint winner=simd_min((best_i<NKEYS && best==peak) ? my_e : n);
+    \\        if(my_e==winner) used|=1u<<best_i;
+    \\        if(lane==k) selected=winner;
+    \\    }
+    \\    // One lane per rank. Preserve the serial normalization order with precise::exp on topk only.
+    \\    float lv=lane<topk ? (COHERENT?m5_coh_read_f32(row_l,selected):row_l[selected]) : 0.f;
+    \\    float score=lane<topk ? 1.f/(1.f+precise::exp(-lv)) : 0.f;
+    \\    float sum=0.f;
+    \\    for(uint k=0;k<topk;k++) sum+=simd_shuffle(score,ushort(k));
+    \\    if(lane<topk) {
+    \\        ids_out[lane]=selected;
+    \\        weights_out[lane]=sum>0.f ? (score/sum*routed_scale) : 0.f;
+    \\    }
+    \\}
+    \\template<bool COHERENT=false>
+    \\inline __attribute__((always_inline)) void m5_route_row(const device float* row_l,const device float* bias,
+    \\    device uint* ids_out,device float* weights_out,uint n,uint topk,
+    \\    float routed_scale,bool bias_on_logits,uint lane){
+    \\    if(n==512u) m5_route_row_impl<16u,true,COHERENT>(row_l,bias,ids_out,weights_out,512u,topk,routed_scale,bias_on_logits,lane);
+    \\    else if(n==256u) m5_route_row_impl<8u,true,COHERENT>(row_l,bias,ids_out,weights_out,256u,topk,routed_scale,bias_on_logits,lane);
+    \\    else if(n==128u) m5_route_row_impl<4u,true,COHERENT>(row_l,bias,ids_out,weights_out,128u,topk,routed_scale,bias_on_logits,lane);
+    \\    else m5_route_row_impl<16u,false,COHERENT>(row_l,bias,ids_out,weights_out,n,topk,routed_scale,bias_on_logits,lane);
+    \\}
+;
+
 // One expert per TG. Split rows across SIMD groups so each lane keeps its
 // K accumulation order and needs at most two scalar accumulators.
 pub const gate_source =
@@ -34,44 +191,63 @@ pub const gate_source =
     \\float a0=0.f, a1=0.f;
     \\bool second=sg+4u<n;
     \\if(!(K&7u)) {
-    \\    if(n==1u) {
-    \\        float acc0=0.f, acc1=0.f;
-    \\        uint k=lane*8u;
-    \\        for(;k+256u<K;k+=512u) {
-    \\            uint4 w0=*reinterpret_cast<const device uint4*>(g_row+k);
-    \\            uint4 x0=*reinterpret_cast<const device uint4*>(x_base+k);
-    \\            uint4 w1=*reinterpret_cast<const device uint4*>(g_row+k+256u);
-    \\            uint4 x1=*reinterpret_cast<const device uint4*>(x_base+k+256u);
-    \\            acc0+=dot(float4(as_type<bfloat4>(x0.xy)),float4(as_type<bfloat4>(w0.xy)))
-    \\                +dot(float4(as_type<bfloat4>(x0.zw)),float4(as_type<bfloat4>(w0.zw)));
-    \\            acc1+=dot(float4(as_type<bfloat4>(x1.xy)),float4(as_type<bfloat4>(w1.xy)))
-    \\                +dot(float4(as_type<bfloat4>(x1.zw)),float4(as_type<bfloat4>(w1.zw)));
+    \\    const bool aligned16=(((reinterpret_cast<size_t>(x_base)|reinterpret_cast<size_t>(g_row))&15u)==0u);
+    \\    if(aligned16) {
+    \\        if(n==1u) {
+    \\            float acc0=0.f, acc1=0.f;
+    \\            uint k=lane*8u;
+    \\            for(;k+256u<K;k+=512u) {
+    \\                uint4 w0=*reinterpret_cast<const device uint4*>(g_row+k), x0=*reinterpret_cast<const device uint4*>(x_base+k);
+    \\                uint4 w1=*reinterpret_cast<const device uint4*>(g_row+k+256u), x1=*reinterpret_cast<const device uint4*>(x_base+k+256u);
+    \\                acc0+=m5g_dot8(x0,w0);
+    \\                acc1+=m5g_dot8(x1,w1);
+    \\            }
+    \\            for(;k<K;k+=256u)
+    \\                acc0+=m5g_dot8(*reinterpret_cast<const device uint4*>(x_base+k),*reinterpret_cast<const device uint4*>(g_row+k));
+    \\            float y=simd_sum(acc0+acc1);
+    \\            if(!lane) logits[size_t(t)*E+e]=y;
+    \\            return;
     \\        }
-    \\        for(;k<K;k+=256u) {
-    \\            uint4 w0=*reinterpret_cast<const device uint4*>(g_row+k);
-    \\            uint4 x0=*reinterpret_cast<const device uint4*>(x_base+k);
-    \\            acc0+=dot(float4(as_type<bfloat4>(x0.xy)),float4(as_type<bfloat4>(w0.xy)))
-    \\                +dot(float4(as_type<bfloat4>(x0.zw)),float4(as_type<bfloat4>(w0.zw)));
+    \\        for(uint k=lane*8u;k<K;k+=256u) {
+    \\            uint4 w=*reinterpret_cast<const device uint4*>(g_row+k);
+    \\            float4 lo=float4(as_type<bfloat4>(w.xy)), hi=float4(as_type<bfloat4>(w.zw));
+    \\            a0+=m5g_dot8_w(*reinterpret_cast<const device uint4*>(x_base+k),lo,hi);
+    \\            if(second) a1+=m5g_dot8_w(*reinterpret_cast<const device uint4*>(x_base+size_t(4u)*K+k),lo,hi);
     \\        }
-    \\        float y=simd_sum(acc0+acc1);
-    \\        if(!lane) logits[size_t(t)*E+e]=y;
-    \\        return;
-    \\    }
-    \\    for(uint k=lane*8u;k<K;k+=256u) {
-    \\        uint4 w=*reinterpret_cast<const device uint4*>(g_row+k);
-    \\        float4 lo=float4(as_type<bfloat4>(w.xy)), hi=float4(as_type<bfloat4>(w.zw));
-    \\        uint4 x0=*reinterpret_cast<const device uint4*>(x_base+k);
-    \\        a0+=dot(float4(as_type<bfloat4>(x0.xy)),lo)+dot(float4(as_type<bfloat4>(x0.zw)),hi);
-    \\        if(second) {
-    \\            uint4 x1=*reinterpret_cast<const device uint4*>(x_base+size_t(4u)*K+k);
-    \\            a1+=dot(float4(as_type<bfloat4>(x1.xy)),lo)+dot(float4(as_type<bfloat4>(x1.zw)),hi);
+    \\    } else {
+    \\        if(n==1u) {
+    \\            float acc0=0.f, acc1=0.f;
+    \\            uint k=lane*8u;
+    \\            for(;k+256u<K;k+=512u) {
+    \\                acc0+=m5g_dot8_bf(x_base+k,g_row+k);
+    \\                acc1+=m5g_dot8_bf(x_base+k+256u,g_row+k+256u);
+    \\            }
+    \\            for(;k<K;k+=256u)
+    \\                acc0+=m5g_dot8_bf(x_base+k,g_row+k);
+    \\            float y=simd_sum(acc0+acc1);
+    \\            if(!lane) logits[size_t(t)*E+e]=y;
+    \\            return;
+    \\        }
+    \\        for(uint k=lane*8u;k<K;k+=256u) {
+    \\            const device bfloat16_t* gp=g_row+k;
+    \\            a0+=m5g_dot8_bf(x_base+k,gp);
+    \\            if(second) a1+=m5g_dot8_bf(x_base+size_t(4u)*K+k,gp);
     \\        }
     \\    }
     \\} else {
-    \\    for(uint k=lane*4u;k<K;k+=128u) {
-    \\        float4 w=float4(*reinterpret_cast<const device bfloat4*>(g_row+k));
-    \\        a0+=dot(float4(*reinterpret_cast<const device bfloat4*>(x_base+k)),w);
-    \\        if(second) a1+=dot(float4(*reinterpret_cast<const device bfloat4*>(x_base+size_t(4u)*K+k)),w);
+    \\    const bool aligned8=(((reinterpret_cast<size_t>(x_base)|reinterpret_cast<size_t>(g_row))&7u)==0u);
+    \\    if(aligned8) {
+    \\        for(uint k=lane*4u;k<K;k+=128u) {
+    \\            float4 w=float4(*reinterpret_cast<const device bfloat4*>(g_row+k));
+    \\            a0+=dot(float4(*reinterpret_cast<const device bfloat4*>(x_base+k)),w);
+    \\            if(second) a1+=dot(float4(*reinterpret_cast<const device bfloat4*>(x_base+size_t(4u)*K+k)),w);
+    \\        }
+    \\    } else {
+    \\        for(uint k=lane*4u;k<K;k+=128u) {
+    \\            const device bfloat16_t* gp=g_row+k;
+    \\            a0+=m5g_dot4_bf(x_base+k,gp);
+    \\            if(second) a1+=m5g_dot4_bf(x_base+size_t(4u)*K+k,gp);
+    \\        }
     \\    }
     \\}
     \\float y=simd_sum(a0);
@@ -88,7 +264,7 @@ pub const gate_mma_source =
     \\uint t=threadgroup_position_in_grid.y*64, e=threadgroup_position_in_grid.x*64;
     \\uint tid=sg*32+lane, row=tid/4, col=(tid%4)*8;
     \\uint arow=min(t+row,T-1), brow=min(e+row,E-1);
-    \\threadgroup half A_s[64][40], B_s[64][40];
+    \\alignas(16) threadgroup half A_s[64][40], B_s[64][40];
     \\uint r0=(sg/2)*16, c0=(sg%2)*32;
     \\simdgroup_float8x8 acc[2][4];
     \\#pragma unroll
@@ -102,24 +278,20 @@ pub const gate_mma_source =
     \\        if(k+col<K) {
     \\            uint4 a=*reinterpret_cast<const device uint4*>(shortcut+size_t(arow)*K+k+col);
     \\            uint4 b=*reinterpret_cast<const device uint4*>(gate+size_t(brow)*K+k+col);
-    \\            *reinterpret_cast<threadgroup half4*>(&A_s[row][col])=half4(clamp(float4(as_type<bfloat4>(a.xy)),float4(-65504.0f),float4(65504.0f)));
-    \\            *reinterpret_cast<threadgroup half4*>(&A_s[row][col+4])=half4(clamp(float4(as_type<bfloat4>(a.zw)),float4(-65504.0f),float4(65504.0f)));
-    \\            *reinterpret_cast<threadgroup half4*>(&B_s[row][col])=half4(clamp(float4(as_type<bfloat4>(b.xy)),float4(-65504.0f),float4(65504.0f)));
-    \\            *reinterpret_cast<threadgroup half4*>(&B_s[row][col+4])=half4(clamp(float4(as_type<bfloat4>(b.zw)),float4(-65504.0f),float4(65504.0f)));
+    \\            m5g_store8(&A_s[row][col],a);
+    \\            m5g_store8(&B_s[row][col],b);
     \\        } else {
-    \\            *reinterpret_cast<threadgroup half4*>(&A_s[row][col])=half4(0);
-    \\            *reinterpret_cast<threadgroup half4*>(&A_s[row][col+4])=half4(0);
-    \\            *reinterpret_cast<threadgroup half4*>(&B_s[row][col])=half4(0);
-    \\            *reinterpret_cast<threadgroup half4*>(&B_s[row][col+4])=half4(0);
+    \\            m5g_zero8(&A_s[row][col]);
+    \\            m5g_zero8(&B_s[row][col]);
     \\        }
     \\    } else {
     \\        #pragma unroll
     \\        for(uint s=0;s<8;s+=4) {
     \\            uint kc=k+col+s;
     \\            *reinterpret_cast<threadgroup half4*>(&A_s[row][col+s])=kc<K ?
-    \\                half4(clamp(float4(*reinterpret_cast<const device bfloat4*>(shortcut+size_t(arow)*K+kc)),float4(-65504.0f),float4(65504.0f))):half4(0);
+    \\                m5g_clamp_bf4(*reinterpret_cast<const device bfloat4*>(shortcut+size_t(arow)*K+kc)):half4(0);
     \\            *reinterpret_cast<threadgroup half4*>(&B_s[row][col+s])=kc<K ?
-    \\                half4(clamp(float4(*reinterpret_cast<const device bfloat4*>(gate+size_t(brow)*K+kc)),float4(-65504.0f),float4(65504.0f))):half4(0);
+    \\                m5g_clamp_bf4(*reinterpret_cast<const device bfloat4*>(gate+size_t(brow)*K+kc)):half4(0);
     \\        }
     \\    }
     \\    threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -156,55 +328,116 @@ pub const gate_mma_source =
 pub const router_source =
     \\uint lane=thread_index_in_simdgroup, t=threadgroup_position_in_grid.y;
     \\uint n=uint(NUM_EXPERTS), topk=uint(TOPK);
-    \\const device float* row_l=logits+size_t(t)*n;
-    \\float keys[16];
-    \\if(!(n&3u) && n==512u) {
-    \\    // Coalesced float4 loads (4x16B per lane) + hardware fast::exp for the 512-expert key scan.
-    \\    #pragma unroll
-    \\    for(uint g=0;g<4u;g++) {
-    \\        uint e=g*128u+lane*4u;
-    \\        float4 v=*reinterpret_cast<const device float4*>(row_l+e);
-    \\        float4 b=*reinterpret_cast<const device float4*>(bias+e);
-    \\        float4 k=BIAS_ON_LOGITS ? (v+b) : (1.f/(1.f+exp(-v))+b);
-    \\        #pragma unroll
-    \\        for(uint c=0;c<4u;c++) keys[g*4u+c]=isnan(k[c])?INFINITY:k[c];
-    \\    }
-    \\} else {
-    \\    #pragma unroll
-    \\    for(uint i=0;i<16u;i++) {
-    \\        uint e=i*32u+lane;
-    \\        float v=e<n?row_l[e]:0.f;
-    \\        float key=e<n?(BIAS_ON_LOGITS?v:1.f/(1.f+exp(-v)))+bias[e]:-INFINITY;
-    \\        keys[i]=isnan(key)?INFINITY:key;
-    \\    }
-    \\}
-    \\const bool vec512=(n==512u);
-    \\uint selected=0u, used=0u;
-    \\for(uint k=0;k<topk;k++) {
-    \\    float best=-INFINITY;
-    \\    uint best_i=16u;
-    \\    #pragma unroll
-    \\    for(uint i=0;i<16u;i++) {
-    \\        float v=keys[i];
-    \\        bool avail=!(used&(1u<<i));
-    \\        if(avail && (best_i==16u || v>best)) {
-    \\            best=v;
-    \\            best_i=i;
+    \\m5_route_row(logits+size_t(t)*n,bias,ids+size_t(t)*topk,weights+size_t(t)*topk,
+    \\    n,topk,as_type<float>(ROUTED_SCALE),BIAS_ON_LOGITS,lane);
+;
+
+// Bit-exact fused gate_logits + router for T*E <= (counter_page_words - counter_words).
+// Uses the engine's self-resetting counter page: all expert-chunk TGs compute logits in the
+// exact same lane/K reduction order as `sushi_m5_gate_logits`, write to ctr+CTR scratch,
+// count into ctr[ty], and the last TG runs `m5_route_row` for every row in tile `ty`.
+pub const gate_router_source =
+    \\uint lane=thread_index_in_simdgroup, sg=simdgroup_index_in_threadgroup;
+    \\uint ty=threadgroup_position_in_grid.y;
+    \\uint t=ty*8u, T=uint(shortcut_shape[0]), E=uint(NUM_EXPERTS), K=uint(gate_shape[1]);
+    \\uint n=min(8u,T-t), topk=uint(TOPK);
+    \\uint e_per_tg=uint(EXPERTS_PER_TG);
+    \\uint e_base=threadgroup_position_in_grid.x*e_per_tg;
+    \\uint num_tgs=(E+e_per_tg-1u)/e_per_tg;
+    \\device float* scratch=reinterpret_cast<device float*>(ctr+uint(CTR));
+    \\threadgroup uint is_last_s;
+    \\bool second=(sg+4u<n);
+    \\if(sg<n) {
+    \\    const device bfloat16_t* x_base=shortcut+size_t(t+sg)*K;
+    \\    const device bfloat16_t* g0=gate+size_t(e_base)*K;
+    \\    const bool fast2=(e_per_tg==2u) && (e_base+1u<E) && !(K&7u) &&
+    \\        (((reinterpret_cast<size_t>(x_base)|reinterpret_cast<size_t>(g0))&15u)==0u);
+    \\    if(fast2) {
+    \\        const device bfloat16_t* g1=g0+K;
+    \\        if(n==1u) {
+    \\            float acc0_0=0.f, acc1_0=0.f, acc0_1=0.f, acc1_1=0.f;
+    \\            uint k=lane*8u;
+    \\            for(;k+256u<K;k+=512u) {
+    \\                uint4 x0=*reinterpret_cast<const device uint4*>(x_base+k);
+    \\                uint4 x1=*reinterpret_cast<const device uint4*>(x_base+k+256u);
+    \\                uint4 w00=*reinterpret_cast<const device uint4*>(g0+k);
+    \\                uint4 w10=*reinterpret_cast<const device uint4*>(g1+k);
+    \\                uint4 w01=*reinterpret_cast<const device uint4*>(g0+k+256u);
+    \\                uint4 w11=*reinterpret_cast<const device uint4*>(g1+k+256u);
+    \\                acc0_0+=m5g_dot8(x0,w00);
+    \\                acc0_1+=m5g_dot8(x0,w10);
+    \\                acc1_0+=m5g_dot8(x1,w01);
+    \\                acc1_1+=m5g_dot8(x1,w11);
+    \\            }
+    \\            for(;k<K;k+=256u) {
+    \\                uint4 x0=*reinterpret_cast<const device uint4*>(x_base+k);
+    \\                acc0_0+=m5g_dot8(x0,*reinterpret_cast<const device uint4*>(g0+k));
+    \\                acc0_1+=m5g_dot8(x0,*reinterpret_cast<const device uint4*>(g1+k));
+    \\            }
+    \\            float y0=simd_sum(acc0_0+acc1_0);
+    \\            float y1=simd_sum(acc0_1+acc1_1);
+    \\            if(!lane) {
+    \\                m5_coh_write_f32(scratch,size_t(t)*E+e_base,y0);
+    \\                m5_coh_write_f32(scratch,size_t(t)*E+e_base+1u,y1);
+    \\            }
+    \\        } else {
+    \\            float a0_0=0.f, a1_0=0.f, a0_1=0.f, a1_1=0.f;
+    \\            for(uint k=lane*8u;k<K;k+=256u) {
+    \\                uint4 x0=*reinterpret_cast<const device uint4*>(x_base+k);
+    \\                uint4 w0=*reinterpret_cast<const device uint4*>(g0+k);
+    \\                uint4 w1=*reinterpret_cast<const device uint4*>(g1+k);
+    \\                a0_0+=m5g_dot8(x0,w0);
+    \\                a0_1+=m5g_dot8(x0,w1);
+    \\                if(second) {
+    \\                    uint4 x1=*reinterpret_cast<const device uint4*>(x_base+size_t(4u)*K+k);
+    \\                    a1_0+=m5g_dot8(x1,w0);
+    \\                    a1_1+=m5g_dot8(x1,w1);
+    \\                }
+    \\            }
+    \\            float y0=simd_sum(a0_0), y1=simd_sum(a0_1);
+    \\            if(!lane) {
+    \\                m5_coh_write_f32(scratch,size_t(t+sg)*E+e_base,y0);
+    \\                m5_coh_write_f32(scratch,size_t(t+sg)*E+e_base+1u,y1);
+    \\            }
+    \\            if(second) {
+    \\                y0=simd_sum(a1_0);
+    \\                y1=simd_sum(a1_1);
+    \\                if(!lane) {
+    \\                    m5_coh_write_f32(scratch,size_t(t+sg+4u)*E+e_base,y0);
+    \\                    m5_coh_write_f32(scratch,size_t(t+sg+4u)*E+e_base+1u,y1);
+    \\                }
+    \\            }
+    \\        }
+    \\    } else {
+    \\        for(uint eo=0u;eo<e_per_tg;eo++) {
+    \\            uint e=e_base+eo;
+    \\            if(e>=E) break;
+    \\            const device bfloat16_t* g_row=gate+size_t(e)*K;
+    \\            float y=m5g_dot_row_expert(x_base,g_row,K,lane,n==1u);
+    \\            if(!lane) m5_coh_write_f32(scratch,size_t(t+sg)*E+e,y);
+    \\            if(second) {
+    \\                float y1=m5g_dot_row_expert(x_base+size_t(4u)*K,g_row,K,lane,false);
+    \\                if(!lane) m5_coh_write_f32(scratch,size_t(t+sg+4u)*E+e,y1);
+    \\            }
     \\        }
     \\    }
-    \\    float peak=simd_max(best);
-    \\    uint my_e=best_i<16u ? (vec512 ? ((best_i>>2)*128u+lane*4u+(best_i&3u)) : (best_i*32u+lane)) : n;
-    \\    uint winner=simd_min((best_i<16u && best==peak) ? my_e : n);
-    \\    if(my_e==winner) used|=1u<<best_i;
-    \\    if(lane==k) selected=winner;
     \\}
-    \\// One lane per rank. Preserve the serial normalization order with precise::exp on topk only.
-    \\float score=lane<topk ? 1.f/(1.f+precise::exp(-row_l[selected])) : 0.f;
-    \\float sum=0.f;
-    \\for(uint k=0;k<topk;k++) sum+=simd_shuffle(score,ushort(k));
-    \\if(lane<topk) {
-    \\    ids[size_t(t)*topk+lane]=selected;
-    \\    weights[size_t(t)*topk+lane]=score/sum*as_type<float>(ROUTED_SCALE);
+    \\metal::atomic_thread_fence(metal::mem_flags::mem_device,metal::memory_order_seq_cst,metal::thread_scope_device);
+    \\threadgroup_barrier(mem_flags::mem_device|mem_flags::mem_threadgroup);
+    \\if(sg==0u && lane==0u) {
+    \\    uint prev=metal::atomic_fetch_add_explicit((device metal::atomic_uint*)ctr+ty,1u,metal::memory_order_relaxed);
+    \\    uint last=(prev+1u==num_tgs)?1u:0u;
+    \\    is_last_s=last;
+    \\    if(last!=0u) metal::atomic_store_explicit((device metal::atomic_uint*)ctr+ty,0u,metal::memory_order_relaxed);
+    \\}
+    \\threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\if(!is_last_s || sg>=n) return;
+    \\metal::atomic_thread_fence(metal::mem_flags::mem_device,metal::memory_order_seq_cst,metal::thread_scope_device);
+    \\m5_route_row<true>(scratch+size_t(t+sg)*E,bias,ids+size_t(t+sg)*topk,weights+size_t(t+sg)*topk,
+    \\    E,topk,as_type<float>(ROUTED_SCALE),BIAS_ON_LOGITS,lane);
+    \\if(second) {
+    \\    m5_route_row<true>(scratch+size_t(t+sg+4u)*E,bias,ids+size_t(t+sg+4u)*topk,weights+size_t(t+sg+4u)*topk,
+    \\        E,topk,as_type<float>(ROUTED_SCALE),BIAS_ON_LOGITS,lane);
     \\}
 ;
 
@@ -286,6 +519,14 @@ const qmv_prologue = std.fmt.comptimePrint(
     \\
 , .{ up_rows, up_groups, qmv_rows, qmv_groups });
 
+const qmv_win_prologue = qmv_prologue ++
+    \\uint win=3*threadgroup_position_in_grid.y,live=windows[win+2];
+    \\if(!live) return;
+    \\const device uint* run=slots+windows[win+1];
+    \\const size_t e=windows[win];
+    \\
+;
+
 pub const expert_mv_source = qmv_prologue ++
     \\uint slot[1]={threadgroup_position_in_grid.y};
     \\uint x0=threadgroup_position_in_grid.x,sg=simdgroup_index_in_threadgroup;
@@ -293,10 +534,7 @@ pub const expert_mv_source = qmv_prologue ++
     \\else m5q_rows<1,ROWS>(x,w,scales,out,slot,ids[slot[0]],(x0*GROUPS+sg)*ROWS,K,N,lane,uint(TOPK),false,limit);
 ;
 
-pub const expert_mm_source = qmv_prologue ++
-    \\uint win=3*threadgroup_position_in_grid.y,live=windows[win+2];
-    \\const device uint* run=slots+windows[win+1];
-    \\size_t e=windows[win];
+pub const expert_mm_source = qmv_win_prologue ++
     \\uint row=(threadgroup_position_in_grid.x*GROUPS+simdgroup_index_in_threadgroup)*ROWS;
     \\uint slot[8];
     \\for(uint base=0;base<live;){
@@ -314,14 +552,9 @@ pub const expert_mm_source = qmv_prologue ++
 /// Sorted windows of at least `mma_min_rows` tokens (or `mma_min_rows * 10` pairs when `topk == 1`): 64 pairs by 64 outputs a threadgroup, FP32 SIMD matrices over the
 /// exactly decoded codes. The sums run in another order than the SIMD kernels, so no verify width reaches it.
 pub const mma_min_rows: c_int = 512;
-pub const expert_mma_source =
-    \\uint win=3*threadgroup_position_in_grid.y,live=windows[win+2];
-    \\if(!live) return;
-    \\const device uint* run=slots+windows[win+1];
-    \\const size_t e=windows[win];
-    \\const uint K=x_shape[1],N=w_shape[1],n0=threadgroup_position_in_grid.x*64;
-    \\const uint tid=thread_index_in_threadgroup,sg=simdgroup_index_in_threadgroup,lane=thread_index_in_simdgroup;
-    \\const float limit=as_type<float>(CLAMP);
+pub const expert_mma_source = qmv_win_prologue ++
+    \\const uint n0=threadgroup_position_in_grid.x*64;
+    \\const uint tid=thread_index_in_threadgroup,sg=simdgroup_index_in_threadgroup;
     \\threadgroup float As[64*36],Bs[64*36];
     \\// Thread t stages row t/4 at columns 8*(t%4) of each 32-column step: a pair's activations and a weight row's codes.
     \\const uint r=tid/4,c=8*(tid%4);
@@ -416,34 +649,41 @@ pub const mix_source =
     \\    }
     \\}
 ;
+const gate_inputs = [_]mlp.custom.InputSlot{ input("shortcut", .bfloat16), input("gate", .bfloat16) };
+const expert_inputs = [_]mlp.custom.InputSlot{ input("x", .float32), input("w", .uint8), input("scales", .uint8), input("ids", .uint32) };
+const sorted_expert_inputs = [_]mlp.custom.InputSlot{ input("x", .float32), input("w", .uint8), input("scales", .uint8), input("slots", .uint32), input("windows", .uint32) };
+const qmv_params = [_]mlp.custom.ParamSpec{
+    .{ .name = "TOPK", .kind = .fc_int },
+    .{ .name = "CLAMP", .kind = .fc_int, .default_int = @bitCast(@as(f32, 16.0)) },
+    .{ .name = "UP", .kind = .fc_bool },
+};
+
 pub const specs: []const mlp.custom.KernelSpec = &.{
-    .{ .name = "sushi_m5_router", .source = router_source, .inputs = &.{ input("logits", .float32), input("bias", .float32) }, .outputs = &.{ output("ids", .uint32), output("weights", .float32) }, .params = &.{
+    .{ .name = "sushi_m5_router", .header = router_header, .source = router_source, .inputs = &.{ input("logits", .float32), input("bias", .float32) }, .outputs = &.{ output("ids", .uint32), output("weights", .float32) }, .params = &.{
         .{ .name = "NUM_EXPERTS", .kind = .fc_int },
         .{ .name = "TOPK", .kind = .fc_int },
         .{ .name = "ROUTED_SCALE", .kind = .fc_int },
         .{ .name = "BIAS_ON_LOGITS", .kind = .fc_bool },
     } },
-    .{ .name = "sushi_m5_expert", .source = expert_source, .header = lossless.fp4_header, .inputs = &.{ input("x", .float32), input("w", .uint8), input("scales", .uint8), input("ids", .uint32) }, .outputs = &.{output("out", .float32)}, .params = &.{
-        .{ .name = "TOPK", .kind = .fc_int },
-        .{ .name = "CLAMP", .kind = .fc_int, .default_int = @bitCast(@as(f32, 16.0)) },
-        .{ .name = "UP", .kind = .fc_bool },
-    } },
+    .{ .name = "sushi_m5_expert", .source = expert_source, .header = lossless.fp4_header, .inputs = &expert_inputs, .outputs = &.{output("out", .float32)}, .params = &qmv_params },
     .{ .header = mlp.rotation_header, .name = "sushi_m5_mix_norm", .source = mix_source, .inputs = &.{ input("values", .float32), input("weights", .float32), input("norm", .bfloat16), input("eps", .float32) }, .outputs = &.{output("out", .bfloat16)}, .params = &.{
         .{ .name = "ROTATE", .kind = .fc_bool },
         .{ .name = "D", .kind = .fc_int },
         .{ .name = "TOPK", .kind = .fc_int },
     } },
-    .{ .name = "sushi_m5_gate_logits", .source = gate_source, .inputs = &.{ input("shortcut", .bfloat16), input("gate", .bfloat16) }, .outputs = &.{output("logits", .float32)}, .params = &.{} },
-    .{ .name = "sushi_m5_gate_logits_mma", .source = gate_mma_source, .inputs = &.{ input("shortcut", .bfloat16), input("gate", .bfloat16) }, .outputs = &.{output("logits", .float32)}, .params = &.{} },
-    .{ .name = "sushi_m5_expert_mv", .source = expert_mv_source, .header = qmv_header, .inputs = &.{ input("x", .float32), input("w", .uint8), input("scales", .uint8), input("ids", .uint32) }, .outputs = &.{output("out", .float32)}, .params = &qmv_params },
-    .{ .name = "sushi_m5_expert_mm", .source = expert_mm_source, .header = qmv_header, .inputs = &.{ input("x", .float32), input("w", .uint8), input("scales", .uint8), input("slots", .uint32), input("windows", .uint32) }, .outputs = &.{output("out", .float32)}, .params = &qmv_params },
-    .{ .name = "sushi_m5_expert_mma", .source = expert_mma_source, .header = qmv_header, .inputs = &.{ input("x", .float32), input("w", .uint8), input("scales", .uint8), input("slots", .uint32), input("windows", .uint32) }, .outputs = &.{output("out", .float32)}, .params = &qmv_params },
-};
-
-const qmv_params = [_]mlp.custom.ParamSpec{
-    .{ .name = "TOPK", .kind = .fc_int },
-    .{ .name = "CLAMP", .kind = .fc_int, .default_int = @bitCast(@as(f32, 16.0)) },
-    .{ .name = "UP", .kind = .fc_bool },
+    .{ .name = "sushi_m5_gate_logits", .header = gate_header, .source = gate_source, .inputs = &gate_inputs, .outputs = &.{output("logits", .float32)}, .params = &.{} },
+    .{ .name = "sushi_m5_gate_logits_mma", .header = gate_header, .source = gate_mma_source, .inputs = &gate_inputs, .outputs = &.{output("logits", .float32)}, .params = &.{} },
+    .{ .name = "sushi_m5_expert_mv", .source = expert_mv_source, .header = qmv_header, .inputs = &expert_inputs, .outputs = &.{output("out", .float32)}, .params = &qmv_params },
+    .{ .name = "sushi_m5_expert_mm", .source = expert_mm_source, .header = qmv_header, .inputs = &sorted_expert_inputs, .outputs = &.{output("out", .float32)}, .params = &qmv_params },
+    .{ .name = "sushi_m5_expert_mma", .source = expert_mma_source, .header = qmv_header, .inputs = &sorted_expert_inputs, .outputs = &.{output("out", .float32)}, .params = &qmv_params },
+    .{ .name = "sushi_m5_gate_logits_router", .header = gate_header ++ "\n" ++ router_header, .source = gate_router_source, .inputs = &.{ input("shortcut", .bfloat16), input("gate", .bfloat16), input("bias", .float32) }, .outputs = &.{ output("ids", .uint32), output("weights", .float32), output("ctr", .uint32) }, .params = &.{
+        .{ .name = "NUM_EXPERTS", .kind = .fc_int },
+        .{ .name = "TOPK", .kind = .fc_int },
+        .{ .name = "ROUTED_SCALE", .kind = .fc_int },
+        .{ .name = "BIAS_ON_LOGITS", .kind = .fc_bool },
+        .{ .name = "CTR", .kind = .fc_int },
+        .{ .name = "EXPERTS_PER_TG", .kind = .fc_int },
+    } },
 };
 
 pub const Bank = @import("mistral5_weights.zig").Bank;
@@ -476,6 +716,15 @@ pub fn router(logits: A, bias: A, opts: RouteOpts) ![2]A {
     return api.launch2(try mlp.kernel(specs[0]), &.{ logits, bias }, &cfg);
 }
 
+fn expertConfig(grid_x: c_int, tiles: c_int, group_x: c_int, pairs: c_int, n: c_int, topk: c_int, clamp_scale: f32, up: bool) !api.KernelConfig {
+    var cfg: api.KernelConfig = .{ .grid = .{ grid_x, tiles, 1 }, .group = .{ group_x, 1, 1 } };
+    try cfg.addTemplate("TOPK", .{ .int = topk });
+    try cfg.addTemplate("CLAMP", .{ .int = @bitCast(clamp_scale) });
+    try cfg.addTemplate("UP", .{ .boolean = up });
+    try cfg.addOutput(&.{ pairs, n }, .float32);
+    return cfg;
+}
+
 pub fn project(x: A, w: A, scales: A, ids: A, n_exp: c_int, topk: c_int, clamp_scale: f32, up: bool) !A {
     const t = api.getShape(ids)[0];
     const x_dims = api.getShape(x);
@@ -487,11 +736,7 @@ pub fn project(x: A, w: A, scales: A, ids: A, n_exp: c_int, topk: c_int, clamp_s
     try mlp.check(w, .uint8, &.{ n_exp, n, @divExact(k, 2) });
     try mlp.check(scales, .uint8, &.{ n_exp, n, @divExact(k, 32) });
     const tiles = t * topk;
-    var cfg: api.KernelConfig = .{ .grid = .{ @divTrunc(n + 1, 2) * 32, tiles, 1 }, .group = .{ 32, 1, 1 } };
-    try cfg.addTemplate("TOPK", .{ .int = topk });
-    try cfg.addTemplate("CLAMP", .{ .int = @bitCast(clamp_scale) });
-    try cfg.addTemplate("UP", .{ .boolean = up });
-    try cfg.addOutput(&.{ t * topk, n }, .float32);
+    var cfg = try expertConfig(@divTrunc(n + 1, 2) * 32, tiles, 32, tiles, n, topk, clamp_scale, up);
     return api.launch1(try mlp.kernel(specs[1]), &.{ x, w, scales, ids }, &cfg);
 }
 
@@ -535,34 +780,24 @@ pub fn expertPairsEx(x: A, w1: A, s1: A, w2: A, s2: A, ids: A, n_exp: c_int, top
         return qmv(.mv, hidden, w2, s2, &.{ids}, pairs, topk, clamp_scale, false);
     }
     // One sort serves both projections; each window holds up to 64 pairs of one expert.
-    var sort_cfg: api.KernelConfig = .{ .grid = .{ 512, 1, 1 }, .group = .{ 512, 1, 1 } };
-    try sort_cfg.addTemplate("EXPERTS", .{ .int = n_exp });
-    try sort_cfg.addOutput(api.getShape(ids), .uint32);
-    try sort_cfg.addOutput(&.{ @min(pairs, @divTrunc(pairs + 63, 64) + n_exp - 1), 3 }, .uint32);
-    const routes = try api.launch2(try mlp.kernel(mxfp4_nax.specs[1]), &.{ids}, &sort_cfg);
+    const routes = try mxfp4_nax.sortRoutes(mxfp4_nax.specs[1], ids, n_exp);
     defer for (routes) |a| api.free(a);
     // Below the tiles the up projection's short rows run fastest one pair a threadgroup, unsorted.
     const tiled = usesMma(allow_mma, t, latent_dim, hidden_dim);
-    const hidden = if (tiled)
-        try qmv(.mma, x, w1, s1, &routes, pairs, topk, clamp_scale, true)
-    else
-        try qmv(.mv, x, w1, s1, &.{ids}, pairs, topk, clamp_scale, true);
+    const hidden = try qmv(if (tiled) .mma else .mv, x, w1, s1, if (tiled) &routes else &.{ids}, pairs, topk, clamp_scale, true);
     defer api.free(hidden);
-    if (tiled) return qmv(.mma, hidden, w2, s2, &routes, pairs, topk, clamp_scale, false);
-    return qmv(.mm, hidden, w2, s2, &routes, pairs, topk, clamp_scale, false);
+    return qmv(if (tiled) .mma else .mm, hidden, w2, s2, &routes, pairs, topk, clamp_scale, false);
 }
 
+const ExpertKind = enum { mv, mm, mma };
+
 /// `route` is the `[T, top_k]` ids for `mv`, else the sorted `slots` and `windows`.
-fn qmv(comptime kind: enum { mv, mm, mma }, x: A, w: A, scales: A, route: []const A, pairs: c_int, topk: c_int, clamp_scale: f32, up: bool) !A {
+fn qmv(kind: ExpertKind, x: A, w: A, scales: A, route: []const A, pairs: c_int, topk: c_int, clamp_scale: f32, up: bool) !A {
     const n = api.getShape(w)[1];
     const tiles = if (kind == .mv) pairs else api.getShape(route[1])[0];
     // A tile's 64 outputs share its eight SIMD groups.
     const rows: c_int, const groups: c_int = if (kind == .mma) .{ 8, 8 } else if (kind == .mv and up) .{ up_rows, up_groups } else .{ qmv_rows, qmv_groups };
-    var cfg: api.KernelConfig = .{ .grid = .{ @divExact(n, rows * groups) * 32 * groups, tiles, 1 }, .group = .{ 32 * groups, 1, 1 } };
-    try cfg.addTemplate("TOPK", .{ .int = topk });
-    try cfg.addTemplate("CLAMP", .{ .int = @bitCast(clamp_scale) });
-    try cfg.addTemplate("UP", .{ .boolean = up });
-    try cfg.addOutput(&.{ pairs, n }, .float32);
+    var cfg = try expertConfig(@divExact(n, rows * groups) * 32 * groups, tiles, 32 * groups, pairs, n, topk, clamp_scale, up);
     return switch (kind) {
         .mv => api.launch1(try mlp.kernel(specs[5]), &.{ x, w, scales, route[0] }, &cfg),
         .mm => api.launch1(try mlp.kernel(specs[6]), &.{ x, w, scales, route[0], route[1] }, &cfg),
@@ -592,20 +827,14 @@ pub fn routedLatent(latent: A, logits: A, bias: A, bank: Bank, norm: A, eps: f32
     return routedLatentRotated(latent, logits, bias, bank, norm, eps, opts, false);
 }
 
-pub fn routedLatentRotated(latent: A, logits: A, bias: A, bank: Bank, norm: A, eps: f32, opts: RouteOpts, rotate: bool) !A {
+pub fn routedLatentFromRoutes(latent: A, routes: [2]A, n_exp: c_int, bank: Bank, norm: A, eps: f32, opts: RouteOpts, rotate: bool) !A {
     const l_dims = api.getShape(latent);
     if (l_dims.len != 2 or l_dims[0] <= 0 or l_dims[1] <= 0 or l_dims[1] > max_latent_dim or @rem(l_dims[1], 32) != 0 or api.dtype(latent) != .bfloat16)
         return error.TensorShape;
     if (!(eps > 0) or !(opts.clamp_scale > 0) or !std.math.isFinite(opts.clamp_scale)) return error.TensorShape;
     const t = l_dims[0];
     const latent_dim = l_dims[1];
-    const log_dims = api.getShape(logits);
-    if (log_dims.len != 2 or log_dims[0] != t or log_dims[1] <= 0 or log_dims[1] > max_experts or api.dtype(logits) != .float32) return error.TensorShape;
-    const n_exp = log_dims[1];
     try mlp.check(norm, .bfloat16, &.{latent_dim});
-    const routes = try router(logits, bias, opts);
-    defer api.free(routes[0]);
-    defer api.free(routes[1]);
     const ids = routes[0];
     const topk: c_int = @intCast(opts.top_k);
     if (bank == .ragged and api.size(bank.ragged.expert_h) != n_exp) return error.TensorShape;
@@ -630,12 +859,74 @@ pub fn routedLatentRotated(latent: A, logits: A, bias: A, bank: Bank, norm: A, e
     return mixNormRotated(values, routes[1], norm, eps, latent_dim, if (use_nax or bank == .pair1) 0 else topk, rotate);
 }
 
+pub fn routedLatentRotated(latent: A, logits: A, bias: A, bank: Bank, norm: A, eps: f32, opts: RouteOpts, rotate: bool) !A {
+    const l_dims = api.getShape(latent);
+    if (l_dims.len != 2 or l_dims[0] <= 0 or l_dims[1] <= 0 or l_dims[1] > max_latent_dim or @rem(l_dims[1], 32) != 0 or api.dtype(latent) != .bfloat16)
+        return error.TensorShape;
+    if (!(eps > 0) or !(opts.clamp_scale > 0) or !std.math.isFinite(opts.clamp_scale)) return error.TensorShape;
+    const t = l_dims[0];
+    const log_dims = api.getShape(logits);
+    if (log_dims.len != 2 or log_dims[0] != t or log_dims[1] <= 0 or log_dims[1] > max_experts or api.dtype(logits) != .float32) return error.TensorShape;
+    const n_exp = log_dims[1];
+    try mlp.check(norm, .bfloat16, &.{l_dims[1]});
+    const routes = try router(logits, bias, opts);
+    defer api.free(routes[0]);
+    defer api.free(routes[1]);
+    return routedLatentFromRoutes(latent, routes, n_exp, bank, norm, eps, opts, rotate);
+}
+
 const gate_mma_min_rows: c_int = 64;
+const gate_router_scratch_words: usize = @intCast(api.engine.counter_page_words - api.engine.counter_words);
+
+pub fn gateRouterFits(t: c_int, n_exp: c_int) bool {
+    if (t <= 0 or n_exp <= 0 or n_exp > max_experts) return false;
+    const ty_count = @divTrunc(t - 1, 8) + 1;
+    if (ty_count > api.engine.counter_words) return false;
+    return @as(usize, @intCast(t)) * @as(usize, @intCast(n_exp)) <= gate_router_scratch_words;
+}
+
+/// Fused bit-exact `gateLogits` + `router` for `t * n_exp <= counter_page_words - counter_words`
+/// (Flash E=512: T<=15; Nano E=128: T<=62), eliminating the intermediate `[T, E]` DRAM roundtrip
+/// and the separate `sushi_m5_router` dispatch. Cleanly falls back for larger `T`.
+pub fn gateLogitsRouter(shortcut: A, gate: A, bias: A, opts: RouteOpts) ![2]A {
+    const dims = api.getShape(gate);
+    if (dims.len != 2 or dims[0] <= 0 or dims[0] > max_experts or dims[1] <= 0 or @rem(dims[1], 4) != 0 or api.dtype(gate) != .bfloat16)
+        return error.TensorShape;
+    const n_exp = dims[0];
+    if (opts.top_k == 0 or opts.top_k > max_top_k or opts.top_k > @as(u32, @intCast(n_exp)) or !(opts.routed_scale > 0) or !std.math.isFinite(opts.routed_scale))
+        return error.TensorShape;
+    try mlp.check(bias, .float32, &.{n_exp});
+    const t = try mlp.rows(shortcut, dims[1]);
+    if (!gateRouterFits(t, n_exp)) {
+        const logits = try gateLogits(shortcut, gate);
+        defer api.free(logits);
+        return router(logits, bias, opts);
+    }
+    const topk: c_int = @intCast(opts.top_k);
+    const e_per_tg: c_int = if (n_exp >= 256) 2 else 1;
+    const group: c_int = @as(c_int, @min(t, 4)) * 32;
+    const grid_x = (@divTrunc(n_exp - 1, e_per_tg) + 1) * group;
+    const grid_y = @divTrunc(t - 1, 8) + 1;
+    var cfg: api.KernelConfig = .{ .grid = .{ grid_x, grid_y, 1 }, .group = .{ group, 1, 1 } };
+    try cfg.addOutput(&.{ t, topk }, .uint32);
+    try cfg.addOutput(&.{ t, topk }, .float32);
+    try cfg.addOutput(&.{api.engine.counter_page_words}, .uint32);
+    try cfg.addTemplate("NUM_EXPERTS", .{ .int = n_exp });
+    try cfg.addTemplate("TOPK", .{ .int = topk });
+    try cfg.addTemplate("ROUTED_SCALE", .{ .int = @bitCast(opts.routed_scale) });
+    try cfg.addTemplate("BIAS_ON_LOGITS", .{ .boolean = !opts.bias_on_score });
+    try cfg.addTemplate("CTR", .{ .int = api.engine.counter_words });
+    try cfg.addTemplate("EXPERTS_PER_TG", .{ .int = e_per_tg });
+    var outs: [3]A = undefined;
+    try api.launchCounted(try mlp.kernel(specs[8]), &.{ shortcut, gate, bias }, &cfg, &outs);
+    api.free(outs[2]);
+    return .{ outs[0], outs[1] };
+}
 
 fn gateConfig(e: c_int, t: c_int) api.KernelConfig {
     const cols: c_int = if (t >= gate_mma_min_rows) 64 else 1;
     const rows: c_int = if (t >= gate_mma_min_rows) 64 else 8;
-    const group: c_int = if (t >= gate_mma_min_rows) 256 else 128;
+    const group: c_int = if (t >= gate_mma_min_rows) 256 else @as(c_int, @min(t, 4)) * 32;
     return .{ .grid = .{ (@divTrunc(e - 1, cols) + 1) * group, @divTrunc(t - 1, rows) + 1, 1 }, .group = .{ group, 1, 1 } };
 }
 
@@ -653,11 +944,12 @@ pub fn forward(shortcut: A, ffn: A, w: Weights, eps: f32, opts: RouteOpts) !Resu
     const s_dims = api.getShape(shortcut);
     if (s_dims.len != 2 or s_dims[0] <= 0 or s_dims[1] <= 0 or api.dtype(shortcut) != .bfloat16) return error.TensorShape;
     try mlp.check(ffn, .bfloat16, s_dims);
-    const logits = try gateLogits(shortcut, w.gate);
-    defer api.free(logits);
+    const routes = try gateLogitsRouter(shortcut, w.gate, w.router_biases, opts);
+    defer api.free(routes[0]);
+    defer api.free(routes[1]);
     const latent = try mlp.linear(shortcut, w.down);
     defer api.free(latent);
-    const y = try routedLatent(latent, logits, w.router_biases, w.bank, w.norm, eps, opts);
+    const y = try routedLatentFromRoutes(latent, routes, api.getShape(w.gate)[0], w.bank, w.norm, eps, opts, false);
     defer api.free(y);
     const routed = try mlp.linear(y, w.up);
     errdefer api.free(routed);
@@ -690,7 +982,7 @@ pub fn routeRefOpts(logits: *const [512]f32, bias: *const [512]f32, opts: RouteO
         w.* = scores[best];
         sum += w.*;
     }
-    for (&r.weights) |*v| v.* = v.* / sum * opts.routed_scale;
+    for (&r.weights) |*v| v.* = if (sum > 0) v.* / sum * opts.routed_scale else 0;
     return r;
 }
 
@@ -838,6 +1130,44 @@ test "mistral5 shortcut and shared paths consume distinct inputs" {
     try std.testing.expectEqual(@as(f32, 1.9921875), shared[0]);
 }
 
+test "mistral5 router emits finite zero weights when all 512 logits underflow sigmoid" {
+    const logits: [512]f32 = @splat(-100.0);
+    const bias: [512]f32 = @splat(0);
+    const want = routeRefOpts(&logits, &bias, .{});
+    for (want.ids, want.weights, 0..) |id, weight, rank| {
+        try std.testing.expectEqual(@as(u32, @intCast(rank)), id);
+        try std.testing.expectEqual(@as(f32, 0), weight);
+    }
+
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const scope = api.enter(api.stream());
+    defer scope.end();
+    const x = try api.newData(&logits, &.{ 1, 512 }, .float32);
+    defer api.free(x);
+    const b = try api.newData(&bias, &.{512}, .float32);
+    defer api.free(b);
+    const direct = try router(x, b, .{});
+    defer for (direct) |a| api.free(a);
+
+    // Eight BF16 products of 1 and -12.5 give exactly -100 per expert.
+    const shortcut: [8]u16 = @splat(0x3f80);
+    const gate: [512 * 8]u16 = @splat(0xc148);
+    const s = try api.newData(&shortcut, &.{ 1, 8 }, .bfloat16);
+    defer api.free(s);
+    const g = try api.newData(&gate, &.{ 512, 8 }, .bfloat16);
+    defer api.free(g);
+    try std.testing.expect(gateRouterFits(1, 512));
+    const fused = try gateLogitsRouter(s, g, b, .{});
+    defer for (fused) |a| api.free(a);
+    for ([_][2]A{ direct, fused }) |got| {
+        try std.testing.expectEqualSlices(u32, &want.ids, try api.data(u32, got[0]));
+        try std.testing.expectEqualSlices(f32, &want.weights, try api.data(f32, got[1]));
+    }
+}
+
 test "mistral5 SIMD router ties across lanes and repeated winners in one lane" {
     try api.requireGpu();
     const was = api.engine.enabled;
@@ -890,22 +1220,12 @@ test "mistral5 SIMD MXFP4 verify preserves nibble order block scales and tail" {
     }
 }
 
-test "mistral5 expert pairs give each pair the same bits alone and in a sorted batch" {
-    try api.requireGpu();
-    const was = api.engine.enabled;
-    api.engine.enabled = true;
-    defer @import("../test_support.zig").restoreEngine(was);
-    const scope = api.enter(api.stream());
-    defer scope.end();
+fn expectExpertPairsMatchRef(seed: u64, x: []const f32, ids: []const u32, t_n: usize, k: usize, check_singleton: bool) !void {
     const l = 256;
     const h = 512;
     const e_n = 6;
-    const k = 3;
-    const t_n = 5;
-    var rng = std.Random.DefaultPrng.init(91);
+    var rng = std.Random.DefaultPrng.init(seed);
     const r = rng.random();
-    var x: [t_n * l]f32 = undefined;
-    for (&x) |*v| v.* = @as(f32, @floatFromInt(r.int(i8))) / 64;
     var w1: [e_n * h * l / 2]u8 = undefined;
     var w2: [e_n * l * h / 2]u8 = undefined;
     var s1: [e_n * h * l / 32]u8 = undefined;
@@ -914,80 +1234,6 @@ test "mistral5 expert pairs give each pair the same bits alone and in a sorted b
     r.bytes(&w2);
     for (&s1) |*v| v.* = 120 + r.uintLessThan(u8, 4);
     for (&s2) |*v| v.* = 120 + r.uintLessThan(u8, 4);
-    // Expert 2 in every token runs a sorted window of five pairs (one run of 4, one of 1).
-    const ids = [t_n * k]u32{ 0, 2, 5, 2, 1, 0, 2, 3, 4, 5, 2, 1, 2, 0, 3 };
-    const b1 = try api.newData(&w1, &.{ e_n, h, l / 2 }, .uint8);
-    defer api.free(b1);
-    const c1 = try api.newData(&s1, &.{ e_n, h, l / 32 }, .uint8);
-    defer api.free(c1);
-    const b2 = try api.newData(&w2, &.{ e_n, l, h / 2 }, .uint8);
-    defer api.free(b2);
-    const c2 = try api.newData(&s2, &.{ e_n, l, h / 32 }, .uint8);
-    defer api.free(c2);
-    const xa = try api.newData(&x, &.{ t_n, l }, .float32);
-    defer api.free(xa);
-    const route = try api.newData(&ids, &.{ t_n, k }, .uint32);
-    defer api.free(route);
-    const all = try expertPairs(xa, b1, c1, b2, c2, route, e_n, k, 16);
-    defer api.free(all);
-    const got = try api.data(f32, all);
-    var hidden: [h]f32 = undefined;
-    var peak: f32 = 0;
-    var refs: [t_n * k * l]f32 = undefined;
-    for (0..t_n * k) |p| {
-        const row = x[p / k * l ..][0..l];
-        for (&hidden, 0..) |*v, j| v.* = mlp.activationRef(rowRef(row, &w1, &s1, ids[p] * h + j), true);
-        for (refs[p * l ..][0..l], 0..) |*v, j| {
-            v.* = rowRef(&hidden, &w2, &s2, ids[p] * l + j);
-            peak = @max(peak, @abs(v.*));
-        }
-    }
-    for (refs, got) |want, actual| try std.testing.expect(@abs(want - actual) <= 2e-3 * peak);
-    for (0..t_n) |t| {
-        const xt = try api.newData(x[t * l ..][0..l], &.{ 1, l }, .float32);
-        defer api.free(xt);
-        const it = try api.newData(ids[t * k ..][0..k], &.{ 1, k }, .uint32);
-        defer api.free(it);
-        const one = try expertPairs(xt, b1, c1, b2, c2, it, e_n, k, 16);
-        defer api.free(one);
-        try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(got[t * k * l ..][0 .. k * l]), std.mem.sliceAsBytes(try api.data(f32, one)));
-    }
-}
-
-test "mistral5 prefill expert tiles match the reference pairs across split windows" {
-    try api.requireGpu();
-    if (!qmvFits(256, 512, 6)) return;
-    const was = api.engine.enabled;
-    api.engine.enabled = true;
-    defer @import("../test_support.zig").restoreEngine(was);
-    const scope = api.enter(api.stream());
-    defer scope.end();
-    const l = 256;
-    const h = 512;
-    const e_n = 6;
-    const k = 2;
-    const t_n: usize = @intCast(mma_min_rows);
-    const a = std.testing.allocator;
-    var rng = std.Random.DefaultPrng.init(17);
-    const r = rng.random();
-    const x = try a.alloc(f32, t_n * l);
-    defer a.free(x);
-    for (x) |*v| v.* = @as(f32, @floatFromInt(r.int(i8))) / 64;
-    var w1: [e_n * h * l / 2]u8 = undefined;
-    var w2: [e_n * l * h / 2]u8 = undefined;
-    var s1: [e_n * h * l / 32]u8 = undefined;
-    var s2: [e_n * l * h / 32]u8 = undefined;
-    r.bytes(&w1);
-    r.bytes(&w2);
-    for (&s1) |*v| v.* = 120 + r.uintLessThan(u8, 4);
-    for (&s2) |*v| v.* = 120 + r.uintLessThan(u8, 4);
-    // About 170 pairs an expert: every expert spans several 64-pair windows, the last one partial.
-    const ids = try a.alloc(u32, t_n * k);
-    defer a.free(ids);
-    for (0..t_n) |t| {
-        ids[t * k] = r.uintLessThan(u32, e_n);
-        ids[t * k + 1] = (ids[t * k] + 1 + r.uintLessThan(u32, e_n - 1)) % e_n;
-    }
     const b1 = try api.newData(&w1, &.{ e_n, h, l / 2 }, .uint8);
     defer api.free(b1);
     const c1 = try api.newData(&s1, &.{ e_n, h, l / 32 }, .uint8);
@@ -998,13 +1244,13 @@ test "mistral5 prefill expert tiles match the reference pairs across split windo
     defer api.free(c2);
     const xa = try api.newData(x.ptr, &.{ @intCast(t_n), l }, .float32);
     defer api.free(xa);
-    const route = try api.newData(ids.ptr, &.{ @intCast(t_n), k }, .uint32);
+    const route = try api.newData(ids.ptr, &.{ @intCast(t_n), @intCast(k) }, .uint32);
     defer api.free(route);
-    const all = try expertPairs(xa, b1, c1, b2, c2, route, e_n, k, 16);
+    const all = try expertPairs(xa, b1, c1, b2, c2, route, e_n, @intCast(k), 16);
     defer api.free(all);
     const got = try api.data(f32, all);
-    const refs = try a.alloc(f32, t_n * k * l);
-    defer a.free(refs);
+    const refs = try std.testing.allocator.alloc(f32, t_n * k * l);
+    defer std.testing.allocator.free(refs);
     var hidden: [h]f32 = undefined;
     var peak: f32 = 0;
     for (0..t_n * k) |p| {
@@ -1016,6 +1262,56 @@ test "mistral5 prefill expert tiles match the reference pairs across split windo
         }
     }
     for (refs, got) |want, actual| try std.testing.expect(@abs(want - actual) <= 2e-3 * peak);
+    if (!check_singleton) return;
+    for (0..t_n) |t| {
+        const xt = try api.newData(x[t * l ..].ptr, &.{ 1, l }, .float32);
+        defer api.free(xt);
+        const it = try api.newData(ids[t * k ..].ptr, &.{ 1, @intCast(k) }, .uint32);
+        defer api.free(it);
+        const one = try expertPairs(xt, b1, c1, b2, c2, it, e_n, @intCast(k), 16);
+        defer api.free(one);
+        try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(got[t * k * l ..][0 .. k * l]), std.mem.sliceAsBytes(try api.data(f32, one)));
+    }
+}
+
+test "mistral5 expert pairs give each pair the same bits alone and in a sorted batch" {
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const scope = api.enter(api.stream());
+    defer scope.end();
+    var rng = std.Random.DefaultPrng.init(91);
+    var x: [5 * 256]f32 = undefined;
+    for (&x) |*v| v.* = @as(f32, @floatFromInt(rng.random().int(i8))) / 64;
+    // Expert 2 in every token runs a sorted window of five pairs (one run of 4, one of 1).
+    const ids = [5 * 3]u32{ 0, 2, 5, 2, 1, 0, 2, 3, 4, 5, 2, 1, 2, 0, 3 };
+    try expectExpertPairsMatchRef(92, &x, &ids, 5, 3, true);
+}
+
+test "mistral5 prefill expert tiles match the reference pairs across split windows" {
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const scope = api.enter(api.stream());
+    defer scope.end();
+    if (!qmvFits(256, 512, 6)) return;
+    const t_n: usize = @intCast(mma_min_rows);
+    const a = std.testing.allocator;
+    var rng = std.Random.DefaultPrng.init(17);
+    const r = rng.random();
+    const x = try a.alloc(f32, t_n * 256);
+    defer a.free(x);
+    for (x) |*v| v.* = @as(f32, @floatFromInt(r.int(i8))) / 64;
+    // About 170 pairs an expert: every expert spans several 64-pair windows, the last one partial.
+    const ids = try a.alloc(u32, t_n * 2);
+    defer a.free(ids);
+    for (0..t_n) |t| {
+        ids[t * 2] = r.uintLessThan(u32, 6);
+        ids[t * 2 + 1] = (ids[t * 2] + 1 + r.uintLessThan(u32, 5)) % 6;
+    }
+    try expectExpertPairsMatchRef(18, x, ids, t_n, 2, false);
 }
 
 test "mistral5 gate tiles cover partial expert and token groups" {
@@ -1049,13 +1345,68 @@ test "mistral5 gate logits preserve lane accumulation across full and singleton 
         const rows: [9 * 776]u16 = @splat(0x3f80);
         const w = try api.newData(&weights, &.{ 1, @intCast(k) }, .bfloat16);
         defer api.free(w);
-        const x = try api.newData(&rows, &.{ 9, @intCast(k) }, .bfloat16);
-        defer api.free(x);
-        const y = try gateLogits(x, w);
-        defer api.free(y);
-        var want: [9]f32 = @splat(1);
-        if (stride == 256) want[8] = 2;
-        try std.testing.expectEqualSlices(f32, &want, (try api.data(f32, y))[0..9]);
+        for ([_]usize{ 5, 9 }) |t_n| {
+            const x = try api.newData(rows[0 .. t_n * k].ptr, &.{ @intCast(t_n), @intCast(k) }, .bfloat16);
+            defer api.free(x);
+            const y = try gateLogits(x, w);
+            defer api.free(y);
+            var want: [9]f32 = @splat(1);
+            if (stride == 256 and t_n == 9) want[8] = 2;
+            try std.testing.expectEqualSlices(f32, want[0..t_n], (try api.data(f32, y))[0..t_n]);
+        }
+    }
+}
+
+test "mistral5 gate logits handle unaligned views and partial second rows" {
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const scope = api.enter(api.stream());
+    defer scope.end();
+
+    for ([_]usize{ 256, 128 }) |stride| {
+        const k = 3 * stride + stride / 32;
+        var w_buf: [776 + 4]u16 = @splat(0);
+        var x_buf: [9 * 776 + 4]u16 = @splat(0);
+        for (0..k) |j| {
+            const v: f32 = if (j % stride == 0) 1.0 else 0.0;
+            w_buf[j + 1] = @truncate(@as(u32, @bitCast(v)) >> 16);
+        }
+        for (0..9) |r| {
+            const rv: f32 = @floatFromInt(r + 1);
+            const bits: u16 = @truncate(@as(u32, @bitCast(rv)) >> 16);
+            for (0..k) |j| x_buf[1 + r * k + j] = bits;
+        }
+        const w_flat = try api.newData(&w_buf, &.{@intCast(w_buf.len)}, .bfloat16);
+        defer api.free(w_flat);
+        const x_flat = try api.newData(&x_buf, &.{@intCast(x_buf.len)}, .bfloat16);
+        defer api.free(x_flat);
+        for ([_]c_int{ 0, 1 }) |off| {
+            const w_view = try api.slice(w_flat, &.{off}, &.{off + @as(c_int, @intCast(k))}, &.{1});
+            defer api.free(w_view);
+            const w = try api.reshape(w_view, &.{ 1, @intCast(k) });
+            defer api.free(w);
+            for ([_]usize{ 1, 5, 9 }) |t_n| {
+                const len: c_int = @intCast(t_n * k);
+                const x_view = try api.slice(x_flat, &.{off}, &.{off + len}, &.{1});
+                defer api.free(x_view);
+                const x = try api.reshape(x_view, &.{ @intCast(t_n), @intCast(k) });
+                defer api.free(x);
+                const y = try gateLogits(x, w);
+                defer api.free(y);
+                const got = (try api.data(f32, y))[0..t_n];
+                for (0..t_n) |r| {
+                    var ref: f32 = 0;
+                    for (0..k) |j| {
+                        const xv = @as(f32, @bitCast(@as(u32, x_buf[@intCast(off + @as(c_int, @intCast(r * k + j)))]) << 16));
+                        const wv = @as(f32, @bitCast(@as(u32, w_buf[@intCast(off + @as(c_int, @intCast(j)))]) << 16));
+                        ref += xv * wv;
+                    }
+                    try std.testing.expectEqual(ref, got[r]);
+                }
+            }
+        }
     }
 }
 
@@ -1168,7 +1519,7 @@ pub fn testFlashNonNaxMoeShapes() !void {
         defer nax.end();
         try std.testing.expect(!qmvFits(1536, 7168, 512));
     }
-    try std.testing.expectEqual(@as(c_int, 512 * 128), gateConfig(512, 1).grid[0]);
+    try std.testing.expectEqual(@as(c_int, 512 * 32), gateConfig(512, 1).grid[0]);
     try std.testing.expectEqual(@as(c_int, 1), gateConfig(512, 8).grid[1]);
     try std.testing.expectEqual(@as(c_int, 8 * 256), gateConfig(512, 64).grid[0]);
     try std.testing.expectEqual(@as(c_int, 1), gateConfig(512, 64).grid[1]);
@@ -1186,4 +1537,82 @@ test "mistral5 MoE usesMma honors allow_mma for small streamed waves and m5q_sca
     try std.testing.expect(!usesMma(true, 2, 1500, 7168));
     try std.testing.expect(!usesMma(true, 2, 1536, 7100));
     try std.testing.expect(std.mem.indexOf(u8, qmv_header, "(e==255u)?NAN:") != null);
+}
+
+test "mistral5 gateRouterFits matches counter scratch capacity for Nano and Flash" {
+    try std.testing.expect(gateRouterFits(1, 512));
+    try std.testing.expect(gateRouterFits(8, 512));
+    try std.testing.expect(gateRouterFits(15, 512));
+    try std.testing.expect(!gateRouterFits(16, 512));
+    try std.testing.expect(gateRouterFits(1, 128));
+    try std.testing.expect(gateRouterFits(8, 128));
+    try std.testing.expect(gateRouterFits(62, 128));
+    try std.testing.expect(!gateRouterFits(63, 128));
+    try std.testing.expect(!gateRouterFits(0, 128));
+    try std.testing.expect(!gateRouterFits(1, 513));
+}
+
+test "mistral5 fused gate_logits_router matches unfused bit-for-bit across M=1,4,8,9 and E=128,512" {
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const scope = api.enter(api.stream());
+    defer scope.end();
+
+    const a = std.testing.allocator;
+    const cases = [_]struct { e: c_int, k: c_int, top_k: u32, bias_on_score: bool, scale: f32 }{
+        .{ .e = 128, .k = 512, .top_k = 6, .bias_on_score = true, .scale = 2.5 },
+        .{ .e = 512, .k = 512, .top_k = 10, .bias_on_score = false, .scale = 3.16 },
+        .{ .e = 512, .k = 516, .top_k = 10, .bias_on_score = false, .scale = 3.16 },
+    };
+    var rng = std.Random.DefaultPrng.init(0x5eed_2026);
+    const r = rng.random();
+
+    for (cases) |c| {
+        const eu: usize = @intCast(c.e);
+        const ku: usize = @intCast(c.k);
+        const max_m: usize = 9;
+        const w_buf = try a.alloc(u16, eu * ku);
+        defer a.free(w_buf);
+        const x_buf = try a.alloc(u16, max_m * ku);
+        defer a.free(x_buf);
+        const b_buf = try a.alloc(f32, eu);
+        defer a.free(b_buf);
+        for (w_buf) |*v| {
+            const f: f32 = @as(f32, @floatFromInt(r.int(i8))) / 128.0;
+            v.* = @truncate(@as(u32, @bitCast(f)) >> 16);
+        }
+        for (x_buf) |*v| {
+            const f: f32 = @as(f32, @floatFromInt(r.int(i8))) / 128.0;
+            v.* = @truncate(@as(u32, @bitCast(f)) >> 16);
+        }
+        for (b_buf) |*v| v.* = @as(f32, @floatFromInt(r.int(i8))) / 256.0;
+        const w = try api.newData(w_buf.ptr, &.{ c.e, c.k }, .bfloat16);
+        defer api.free(w);
+        const b = try api.newData(b_buf.ptr, &.{c.e}, .float32);
+        defer api.free(b);
+        const opts: RouteOpts = .{
+            .bias_on_score = c.bias_on_score,
+            .routed_scale = c.scale,
+            .top_k = c.top_k,
+        };
+        for ([_]c_int{ 1, 4, 8, 9 }) |m| {
+            const mu: usize = @intCast(m);
+            const x = try api.newData(x_buf[0 .. mu * ku].ptr, &.{ m, c.k }, .bfloat16);
+            defer api.free(x);
+            const logits = try gateLogits(x, w);
+            defer api.free(logits);
+            const ref = try router(logits, b, opts);
+            defer for (ref) |t| api.free(t);
+            const got = try gateLogitsRouter(x, w, b, opts);
+            defer for (got) |t| api.free(t);
+            try std.testing.expectEqualSlices(u32, try api.data(u32, ref[0]), try api.data(u32, got[0]));
+            try std.testing.expectEqualSlices(
+                u8,
+                std.mem.sliceAsBytes(try api.data(f32, ref[1])),
+                std.mem.sliceAsBytes(try api.data(f32, got[1])),
+            );
+        }
+    }
 }

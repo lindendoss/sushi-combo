@@ -34,9 +34,10 @@ pub const packs = struct {
     pub const product = "Mistral 5";
     pub const aliases = [_]ac.Alias{
         .{ .name = "nemochonk-nano", .tag = "2bpw", .repo = "beamster/NemoChonk-Nano-95B-A7B-Preview-Sushi-STQ-2bpw", .is_default = false, .tier_gb = 32, .recommend_gb = 32, .streams_experts = true },
-        .{ .name = "nemochonk-nano", .tag = "fast6", .repo = "beamster/NemoChonk-Nano-95B-A7B-Preview-Sushi", .is_default = true, .tier_gb = 64, .recommend_gb = 64, .streams_experts = true },
+        .{ .name = "nemochonk-nano", .tag = "2.75bpw", .repo = "beamster/NemoChonk-Nano-95B-A7B-Preview-Sushi-STQ-2.75bpw", .is_default = false, .tier_gb = 48, .recommend_gb = 48, .streams_experts = true },
+        .{ .name = "nemochonk-nano", .tag = "lossless", .repo = "beamster/NemoChonk-Nano-95B-A7B-Preview-Sushi", .is_default = true, .tier_gb = 64, .recommend_gb = 64, .streams_experts = true },
         .{ .name = "nemochonk-flash", .tag = "2.4bpw", .repo = "beamster/NemoChonk-Flash-422B-A24B-Preview-Sushi-STQ-2.4bpw", .is_default = false, .tier_gb = 128, .recommend_gb = 128, .streams_experts = true },
-        .{ .name = "nemochonk-flash", .tag = "fast6", .repo = "beamster/NemoChonk-Flash-422B-A24B-Preview-Sushi", .is_default = true, .tier_gb = 128, .recommend_gb = 256, .streams_experts = true },
+        .{ .name = "nemochonk-flash", .tag = "lossless", .repo = "beamster/NemoChonk-Flash-422B-A24B-Preview-Sushi", .is_default = true, .tier_gb = 128, .recommend_gb = 256, .streams_experts = true },
     };
 };
 pub const pack_layout: ac.PackLayout = .{ .prefix = "", .router_suffix = "gate.weight", .head = .{ .layer = "mtp_layers.0" } };
@@ -199,10 +200,16 @@ pub fn init(_: std.Io, a: std.mem.Allocator, config: Config, weights: *trunk.Wei
     errdefer m.deinit();
     if (m.stream) |engine| {
         const st = expertStream(&config);
+        const tp_on = @import("../tp.zig").on();
+        const want_adaptive = st.cache_bias_auto and config.expertCacheBiasAdaptive();
+        if (want_adaptive and tp_on) {
+            @import("../log.zig").warn("[mistral5-stream] cache bias adaptive disabled under tensor parallelism; keeping fixed target {d:.2}\n", .{config.effectiveExpertCacheBias()});
+        }
         if (!engine.configureCacheBias(
             config.effectiveExpertCacheBias(),
             if (st.cache_bias) config.expertCacheBiasSetting().presetName() else null,
             st.cache_bias_auto and config.expertCacheBiasAuto(),
+            want_adaptive and !tp_on,
         )) return error.OutOfMemory;
     }
     shell.arch_state.mistral5 = .{ .model = m, .weights = &m.storage };
@@ -210,15 +217,14 @@ pub fn init(_: std.Io, a: std.mem.Allocator, config: Config, weights: *trunk.Wei
     return shell;
 }
 
-pub fn applyCacheBias(xfm: Model, bias: f32, label: ?[]const u8, auto: bool, has_disk_prefix: bool) bool {
+pub fn applyCacheBias(xfm: Model, bias: f32, label: ?[]const u8, auto: bool, adaptive: bool, layout_key: f32, has_disk_prefix: bool) bool {
     const m = runtime.of(xfm) catch return false;
     const engine = m.stream orelse return true;
     if (has_disk_prefix) {
         const old_key = xfm.config.expertCacheBiasLayoutKey();
-        const new_key: f32 = if (!(bias > 0)) 0 else if (auto) -bias else bias;
-        if (@as(u32, @bitCast(old_key)) != @as(u32, @bitCast(new_key))) return false;
+        if (@as(u32, @bitCast(old_key)) != @as(u32, @bitCast(layout_key))) return false;
     }
-    return engine.configureCacheBias(bias, label, auto);
+    return engine.configureCacheBias(bias, label, auto, adaptive and !@import("../tp.zig").on());
 }
 
 pub fn deinit(xfm: Model) void {
@@ -240,8 +246,14 @@ pub fn reconfigSeats(xfm: Model, n: u32) bool {
 }
 
 pub fn warmup(xfm: Model) !void {
-    try host.warmupHost(xfm);
     const m = try runtime.of(xfm);
+    const prev_warm = if (m.stream) |st| st.served_warm else false;
+    if (m.stream) |st| st.served_warm = true;
+    defer if (m.stream) |st| {
+        st.served_warm = prev_warm;
+        if (!prev_warm) st.resetBiasAdaptive();
+    };
+    try host.warmupHost(xfm);
     const scope = api.enter(m.s);
     defer scope.end();
     try @import("mistral5_mlp.zig").warmRows(@import("metallib.zig").head_rows);
@@ -255,10 +267,12 @@ pub fn ownsModuleDecodeState(_: Model) bool {
 }
 
 pub fn coolerPipelineScope(config: *const Config) [16]u8 {
+    const load_mod = @import("mistral5_load.zig");
     const manifest = @import("../pipeline_manifest.zig");
     const cooler_pipelines = @import("../arch/cooler_pipelines.zig");
     const c = config.mistral5 orelse return @splat('0');
     const mtp_on = drafterOn(config);
+    const resolved_slots: u64 = if (load_mod.isStreamingActive(config)) (if (config.expert_cache_slots > 0) config.expert_cache_slots else 2) else 0;
     var d: manifest.Digest = .{};
     d.add("model type", config.model_type);
     for ([_]struct { []const u8, u64 }{
@@ -271,11 +285,13 @@ pub fn coolerPipelineScope(config: *const Config) [16]u8 {
         .{ "heads", c.n_heads },
         .{ "kv heads", c.n_kv_heads },
         .{ "clamp scale", @as(u32, @bitCast(c.clamp_scale)) },
+        .{ "norm eps", @as(u32, @bitCast(c.norm_eps)) },
         .{ "unemb fp32", @intFromBool(c.unemb_fp32) },
         .{ "fp8 trunk", @intFromBool(c.fp8_trunk) },
         .{ "quant attn", @intFromBool(c.quantize_attn_projections) },
         .{ "quant idx q", @intFromBool(c.quantize_indexer_q_projection) },
         .{ "wide streams", c.wide_res.num_streams },
+        .{ "wide max forget", @as(u32, @bitCast(c.wide_res.max_forget)) },
         .{ "gdp qk heads", c.gdp.n_qk_heads },
         .{ "gdp v heads", c.gdp.n_v_heads },
         .{ "gdp qk dim", c.gdp.qk_head_dim },
@@ -287,11 +303,13 @@ pub fn coolerPipelineScope(config: *const Config) [16]u8 {
         .{ "dsa topk", c.dsa.topk },
         .{ "dsa heads", c.dsa.n_heads },
         .{ "dsa head dim", c.dsa.head_dim },
+        .{ "dsa norm eps", @as(u32, @bitCast(c.dsa.norm_eps)) },
         .{ "dsa fp8 idx", @intFromBool(c.dsa.fp8_indexer) },
         .{ "dsa fp8 kv", @intFromBool(c.dsa.fp8_kv_cache) },
         .{ "experts", c.moe.num_experts },
         .{ "top k", c.moe.top_k },
         .{ "moe inter", c.moe.expert_hidden_dim },
+        .{ "moe routed scale", @as(u32, @bitCast(c.moe.routed_scale)) },
         .{ "shared experts", c.moe.num_shared_experts },
         .{ "latent dim", c.moe.latent_dim },
         .{ "latent norm", @intFromBool(c.moe.latent_rms_norm) },
@@ -314,6 +332,7 @@ pub fn coolerPipelineScope(config: *const Config) [16]u8 {
         .{ "mtp dsa topk", if (mtp_on) c.mtp.?.dsa.topk else 0 },
         .{ "mtp dsa heads", if (mtp_on) c.mtp.?.dsa.n_heads else 0 },
         .{ "mtp dsa dim", if (mtp_on) c.mtp.?.dsa.head_dim else 0 },
+        .{ "mtp dsa norm eps", if (mtp_on) @as(u32, @bitCast(c.mtp.?.dsa.norm_eps)) else 0 },
         .{ "mtp dsa fp8 idx", if (mtp_on) @intFromBool(c.mtp.?.dsa.fp8_indexer) else 0 },
         .{ "mtp dsa fp8 kv", if (mtp_on) @intFromBool(c.mtp.?.dsa.fp8_kv_cache) else 0 },
         .{ "keeps tower", @intFromBool(config.keeps_tower) },
@@ -331,6 +350,7 @@ pub fn coolerPipelineScope(config: *const Config) [16]u8 {
         .{ "tile order", @backingInt(config.expert_tile_order) },
         .{ "streamed", @intFromBool(config.expert_streaming) },
         .{ "expert resident", @intFromBool(config.expert_resident) },
+        .{ "expert cache slots", resolved_slots },
         .{ "kv offload", @intFromBool(config.kv_offload_active) },
         .{ "start width", config.prefillStartWidth() },
     }) |f| d.addInt(f[0], f[1]);
@@ -342,6 +362,10 @@ pub fn coolerPipelineScope(config: *const Config) [16]u8 {
         d.addInt("block", tag);
     }
     if (std.c.getenv("SUSHI_M5_GREEDY_HEAD")) |v| d.add("SUSHI_M5_GREEDY_HEAD", std.mem.span(v));
+    if (std.c.getenv("SUSHI_M5_NAX_MIN_ROWS")) |v| d.add("SUSHI_M5_NAX_MIN_ROWS", std.mem.span(v));
+    if (std.c.getenv("SUSHI_M5_P1_UP_NSG")) |v| d.add("SUSHI_M5_P1_UP_NSG", std.mem.span(v));
+    if (std.c.getenv("SUSHI_M5_P1_DOWN_NSG")) |v| d.add("SUSHI_M5_P1_DOWN_NSG", std.mem.span(v));
+    if (std.c.getenv("SUSHI_M5_P1_SPLITK")) |v| d.add("SUSHI_M5_P1_SPLITK", std.mem.span(v));
     cooler_pipelines.addQuantConfigDigest(&d, config);
     cooler_pipelines.addRecipeEnv(&d);
     return d.hex();
@@ -407,6 +431,8 @@ pub const PrefixTypes = traits.PrefixTraits(prefix.State, void, void);
 pub const prefix_traits = traits.make(PrefixTypes, .{
     .restore_point_model = prefix.restorePointModel,
     .checkpoint_max = prefix.checkpointMax,
+    .entry_checkpoint_max = prefix.entryCheckpointMax,
+    .lean_points = prefix.leanPoints,
     .disk_checkpoint_cap = prefix.disk_checkpoint_cap,
     .set_disk_grown_spec = prefix.setDiskGrownSpec,
     .capture_request = prefix.captureRequest,
@@ -453,11 +479,24 @@ test "mistral5 fixture retains the Nano layout and separates MTP cache keys" {
     xfm.config = config;
     try std.testing.expectEqual(@as(?@import("../drafter_rows.zig").CostPriors, null), spec_traits.solo_cost_priors.?(&xfm));
     xfm.config.expert_resident = true;
-    const priors = spec_traits.solo_cost_priors.?(&xfm).?;
-    try std.testing.expectEqual(@as(f32, 0.7), priors.step_ms);
-    const policy = @import("../drafter_rows.zig").Policy.initWithPriors(.{}, drafter.stageBlock(&xfm), priors);
-    try std.testing.expectEqual(drafter.max_rows, Ctx.verifyRowsMax(&config));
-    try std.testing.expectEqual(8, policy.rows(&@as([drafter.depth]f32, @splat(12))));
+    const device = @import("sushi_device");
+    {
+        const nax_scope = device.withProfile(device.Profile.from("applegpu_g17s", .{ .major = 26, .minor = 4 }, false));
+        defer nax_scope.end();
+        const priors = spec_traits.solo_cost_priors.?(&xfm).?;
+        try std.testing.expectEqual(@as(f32, 0.7), priors.step_ms);
+        try std.testing.expect(!priors.streamed);
+        const policy = @import("../drafter_rows.zig").Policy.initWithPriors(.{}, drafter.stageBlock(&xfm), priors);
+        try std.testing.expectEqual(drafter.max_rows, Ctx.verifyRowsMax(&config));
+        try std.testing.expectEqual(8, policy.rows(&@as([drafter.depth]f32, @splat(12))));
+    }
+    {
+        const non_nax_scope = device.withProfile(device.simdOnly());
+        defer non_nax_scope.end();
+        const priors = spec_traits.solo_cost_priors.?(&xfm).?;
+        try std.testing.expectEqual(@as(f32, 3.0), priors.step_ms);
+        try std.testing.expect(!priors.streamed);
+    }
     try std.testing.expect(config.mistral5.?.mtp.?.dsa.fp8_kv_cache);
     config.stream_mtp_head = false;
     const plain = cacheLayoutNamespace(&config).?;
@@ -509,7 +548,21 @@ test "mistral5 parseConfig accepts Flash-422B and wires Pixtral 30L vision" {
     xfm.config = config;
     try std.testing.expectEqual(@as(?@import("../drafter_rows.zig").CostPriors, null), spec_traits.solo_cost_priors.?(&xfm));
     xfm.config.expert_resident = true;
-    try std.testing.expectEqual(@as(f32, 2.2), spec_traits.solo_cost_priors.?(&xfm).?.step_ms);
+    const device = @import("sushi_device");
+    {
+        const nax_scope = device.withProfile(device.Profile.from("applegpu_g17s", .{ .major = 26, .minor = 4 }, false));
+        defer nax_scope.end();
+        const priors = spec_traits.solo_cost_priors.?(&xfm).?;
+        try std.testing.expectEqual(@as(f32, 2.2), priors.step_ms);
+        try std.testing.expect(!priors.streamed);
+    }
+    {
+        const non_nax_scope = device.withProfile(device.simdOnly());
+        defer non_nax_scope.end();
+        const priors = spec_traits.solo_cost_priors.?(&xfm).?;
+        try std.testing.expectEqual(@as(f32, 7.5), priors.step_ms);
+        try std.testing.expect(!priors.streamed);
+    }
 }
 
 test "mistral5 params.json stub meta and consolidated index MTP advertisement" {

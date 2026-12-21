@@ -18,7 +18,7 @@ const m5_ane = @import("mistral5_ane.zig");
 const expectError = @import("../test_expect.zig").expectError;
 const Arr = api.Arr;
 const Allocator = std.mem.Allocator;
-const Mode = enum { last, all, hidden, greedy };
+const Mode = enum { last, all, hidden, greedy, greedy_rows };
 
 fn headMode(ctx: *const trunk.ForwardCtx, enabled: bool, masked: bool) Mode {
     if (ctx.skip_lm_head) return .hidden;
@@ -103,10 +103,6 @@ pub const Request = struct {
         return .{};
     }
 
-    pub fn isOffloaded(self: *const Request) bool {
-        return self.offload_rt != null;
-    }
-
     pub fn attachOffload(self: *Request, rt: *offload.Runtime) !u8 {
         self.offload_rt = rt;
         if (self.offload_slot) |slot| return slot;
@@ -133,7 +129,7 @@ pub const Request = struct {
             if (v.hidden.ctx != null and (self.hidden.ctx == null or api.core_mod.storeKey(v.hidden) != api.core_mod.storeKey(self.hidden))) total += bytes(v.hidden);
             for (0..v.gdp_count) |i| {
                 const saved = &v.gdp_state_seq[i];
-                total += bytes(saved.post) + bytes(saved.z) + bytes(saved.decay) + bytes(saved.beta) + bytes(v.gdp_hist_seq[i]);
+                total += bytes(saved.post) + bytes(saved.post_hist) + bytes(saved.z) + bytes(saved.decay) + bytes(saved.beta) + bytes(v.gdp_hist_seq[i]);
             }
         }
         return total;
@@ -190,9 +186,13 @@ pub const Request = struct {
         self.detachOffload();
     }
 
+    fn clearMtpRows(self: *Request, lo: usize, hi: usize) !void {
+        try self.cache.dsa[self.spec.dsa_count].clearRows(lo, hi);
+        if (self.offload_rt) |rt| if (self.offload_slot) |slot| try rt.clearRows(slot, @intCast(self.spec.dsa_count), lo, hi);
+    }
+
     pub fn deinit(self: *Request) void {
         self.reset();
-        self.detachOffload();
         self.cache.deinit();
     }
 
@@ -233,6 +233,11 @@ pub const Request = struct {
     }
 };
 
+const warm_index_rows = blk: {
+    const idx = @import("mistral5_index.zig");
+    break :blk .{ .{ 1, idx.specs[2], 32, 8 }, .{ 8, idx.specs[3], 256, 32 } };
+};
+
 fn warmIndexScore(n_heads: u32) !void {
     if (n_heads == 0 or n_heads > 64) return;
     const mlp = @import("mistral5_mlp.zig");
@@ -244,7 +249,7 @@ fn warmIndexScore(n_heads: u32) !void {
     defer api.free(keys);
     const wscale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(n_heads * 128)));
     const wbits: c_int = @bitCast(wscale);
-    inline for (.{ .{ 1, idx.specs[2], 32, 8 }, .{ 8, idx.specs[3], 128, 32 } }) |row| {
+    inline for (warm_index_rows) |row| {
         const t: c_int = row[0];
         const spec = row[1];
         const group: c_int = row[2];
@@ -273,58 +278,599 @@ fn fast8HeadWarmWidth(vocab: usize) c_int {
     return 1032;
 }
 
-fn warmFast8Head(s: api.Stream, vocab: usize) !void {
+fn hasFast8Trunk(bound: *const schema.ModelWeights) bool {
+    for (bound.blocks) |b| {
+        switch (b.attention) {
+            .gdp => |g| if ((g.in_proj != null and g.in_proj.?.mode == .fast8) or g.wq.mode == .fast8 or g.wo.mode == .fast8) return true,
+            .dsa => |d| if ((d.qkv_proj != null and d.qkv_proj.?.mode == .fast8) or d.wq.mode == .fast8 or d.wo.mode == .fast8) return true,
+        }
+        switch (b.ffn) {
+            .dense => |d| if (d.w1.mode == .fast8 or d.w2.mode == .fast8) return true,
+            .moe => |m| if (m.shared_experts.w1.mode == .fast8 or m.routed_expert_up_proj.mode == .fast8) return true,
+            .none => {},
+        }
+    }
+    if (bound.mtp) |mt| {
+        if (mt.linear.mode == .fast8 or mt.attention.wq.mode == .fast8 or mt.moe.shared_experts.w1.mode == .fast8) return true;
+    }
+    return false;
+}
+
+fn warmFast8Pipelines(s: api.Stream, vocab: usize, has_fast8_output: bool, has_fast8_trunk: bool, has_g17: bool) !void {
     const scope = api.enter(s);
     defer scope.end();
     const fast8 = @import("../fast8_dense.zig");
-    // Dummy FAST8 weight (G=128) so gemvW8A16 takes NR=4/NR=2 for t=1 and NR=1 BM_V=2..4 for
-    // t=2..4 (covering t=5..8 via grid_y=2), plus t=9 to warm the smat Y=f32 PSO.
-    const n = fast8HeadWarmWidth(vocab);
-    const dw = try api.zeros(&.{ n, 128 }, .int8);
-    defer api.free(dw);
-    const dsc = try api.zeros(&.{ 1, n }, .float16);
-    defer api.free(dsc);
-    for ([_]c_int{ 1, 2, 3, 4, 9 }) |t| {
-        const x = try api.zeros(&.{ t, 128 }, .bfloat16);
-        defer api.free(x);
-        const y = try fast8.linearF32Out(s, x, dw, dsc);
-        defer api.free(y);
-        try api.evalAll(&.{y});
+    if (has_fast8_output) {
+        // Dummy FAST8 weight (G=128) so gemvW8A16 warms BM_V=1..8 (NR=4 for BM_V<=2, NR=2 for BM_V=3..8),
+        // plus t=9 to warm the smat Y=f32 PSO.
+        const n = fast8HeadWarmWidth(vocab);
+        const dw = try api.zeros(&.{ n, 128 }, .int8);
+        defer api.free(dw);
+        const dsc = try api.zeros(&.{ 1, n }, .float16);
+        defer api.free(dsc);
+        for ([_]c_int{ 1, 2, 3, 4, 5, 6, 7, 8, 9 }) |t| {
+            const x = try api.zeros(&.{ t, 128 }, .bfloat16);
+            defer api.free(x);
+            const y = try fast8.linearF32Out(s, x, dw, dsc);
+            defer api.free(y);
+            try api.evalAll(&.{y});
+        }
+        if (vocab == 262144) try fast8.warmGreedyHead(s);
+    }
+    if (has_fast8_output or has_fast8_trunk) {
+        // Warm BF16-out trunk GEMV PSOs across NR=4 (2560), NR=2 (1280), NR=1 (512):
+        // t=1..4 on NAX (W8A16 decode/verify) and t=1..9 on non-NAX (W8A16 BM_V=1..8 + smat_w8a16 at t=9).
+        const max_t: c_int = if (has_g17) 4 else 9;
+        for ([_]c_int{ 2560, 1280, 512 }) |wn| {
+            const tw = try api.zeros(&.{ wn, 128 }, .int8);
+            defer api.free(tw);
+            const tsc = try api.zeros(&.{ 1, wn }, .float16);
+            defer api.free(tsc);
+            var t: c_int = 1;
+            while (t <= max_t) : (t += 1) {
+                const x = try api.zeros(&.{ t, 128 }, .bfloat16);
+                defer api.free(x);
+                const y = try fast8.linear(s, x, tw, tsc);
+                defer api.free(y);
+                try api.evalAll(&.{y});
+            }
+        }
     }
 }
 
-fn warmNonNaxLatePipelines(s: api.Stream, c: *const config.Config, fast6_head: bool) !void {
+fn fast6WarmRegnaxK(dim: usize) c_int {
+    if (dim >= 1536) return 1536;
+    if (dim >= 768) return 768;
+    return 128;
+}
+
+fn warmFast6NaxPipelines(s: api.Stream, dim: usize) !void {
+    const scope = api.enter(s);
+    defer scope.end();
+    const fast6 = @import("../fast6_dense.zig");
+    const tables = @import("../fast6_g1_tables.zig");
+    // 1. Small N <= 4096, M=1..3 -> sushi_fast6_g1_gemv_w6a16_splitk (T=bf16, BM_V=1/2/3).
+    {
+        const k_words: c_int = @intCast(tables.wordsForK(128));
+        const dw = try api.zeros(&.{ 1024, k_words }, .int32);
+        defer api.free(dw);
+        const dsc = try api.zeros(&.{ 1, 1024 }, .float32);
+        defer api.free(dsc);
+        for ([_]c_int{ 1, 2, 3 }) |t| {
+            const x = try api.zeros(&.{ t, 128 }, .bfloat16);
+            defer api.free(x);
+            const y_bf = try fast6.linear(s, x, dw, dsc);
+            defer api.free(y_bf);
+            const y_f32 = try fast6.linearF32Out(s, x, dw, dsc);
+            defer api.free(y_f32);
+            try api.evalAll(&.{ y_bf, y_f32 });
+        }
+    }
+    // 2. Medium N > 1024, M=4..8 -> sushi_fast6_g1_gemv_w6a16 (T=bf16, BM_V=4..8).
+    {
+        const k_words: c_int = @intCast(tables.wordsForK(128));
+        const dw = try api.zeros(&.{ 1032, k_words }, .int32);
+        defer api.free(dw);
+        const dsc = try api.zeros(&.{ 1, 1032 }, .float32);
+        defer api.free(dsc);
+        for ([_]c_int{ 4, 5, 6, 7, 8 }) |t| {
+            const x = try api.zeros(&.{ t, 128 }, .bfloat16);
+            defer api.free(x);
+            const y_bf = try fast6.linear(s, x, dw, dsc);
+            defer api.free(y_bf);
+            const y_f32 = try fast6.linearF32Out(s, x, dw, dsc);
+            defer api.free(y_f32);
+            try api.evalAll(&.{ y_bf, y_f32 });
+        }
+    }
+    // 3. Large N > 4096, K >= 12*64 (768), M=1..2 -> gemv_w6a16 (BM_V=1) + sushi_fast6_g1_sg8x8_w6a16.
+    {
+        const k_words: c_int = @intCast(tables.wordsForK(768));
+        const dw = try api.zeros(&.{ 4104, k_words }, .int32);
+        defer api.free(dw);
+        const dsc = try api.zeros(&.{ 1, 4104 }, .float32);
+        defer api.free(dsc);
+        for ([_]c_int{ 1, 2 }) |t| {
+            const x = try api.zeros(&.{ t, 768 }, .bfloat16);
+            defer api.free(x);
+            const y_bf = try fast6.linear(s, x, dw, dsc);
+            defer api.free(y_bf);
+            const y_f32 = try fast6.linearF32Out(s, x, dw, dsc);
+            defer api.free(y_f32);
+            try api.evalAll(&.{ y_bf, y_f32 });
+        }
+    }
+    // 4. M=9 on G17 -> quantized sushi_fast6_g1_regnax16 (F32-out) using representative K so SPLITS matches `dim`.
+    {
+        const k: c_int = fast6WarmRegnaxK(dim);
+        const k_words: c_int = @intCast(tables.wordsForK(@intCast(k)));
+        const dw = try api.zeros(&.{ 1032, k_words }, .int32);
+        defer api.free(dw);
+        const dsc = try api.zeros(&.{ 1, 1032 }, .float32);
+        defer api.free(dsc);
+        const x = try api.zeros(&.{ 9, k }, .bfloat16);
+        defer api.free(x);
+        const y_f32 = try fast6.linearF32Out(s, x, dw, dsc);
+        defer api.free(y_f32);
+        try api.evalAll(&.{y_f32});
+    }
+}
+
+const RaggedWarmKey = struct {
+    l: c_int,
+    max_h: c_int,
+    topk: c_int,
+    clamp_bits: u32,
+};
+
+fn addUniqueRaggedWarmKey(keys: []RaggedWarmKey, count: *usize, key: RaggedWarmKey) bool {
+    for (keys[0..count.*]) |existing| {
+        if (std.meta.eql(existing, key)) return false;
+    }
+    if (count.* >= keys.len) return false;
+    keys[count.*] = key;
+    count.* += 1;
+    return true;
+}
+
+fn warmMoeAndGdpPipelines(
+    s: api.Stream,
+    c: *const config.Config,
+    bound: *const schema.ModelWeights,
+    has_g17: bool,
+    has_kv_offload: bool,
+) !void {
     const scope = api.enter(s);
     defer scope.end();
 
+    // Locate first pair1 MoE bank, all unique ragged MoE bank shapes, resident router expert counts, and first GDP block.
+    const ragged_mod = @import("mistral5_lossless_kernels.zig");
+    var first_pair1: ?@import("mistral5_pair1_moe.zig").Pair1MoeBank = null;
+    var ragged_keys: [config.max_blocks + 1]RaggedWarmKey = undefined;
+    var ragged_banks: [config.max_blocks + 1]ragged_mod.RaggedBank = undefined;
+    var ragged_count: usize = 0;
+    var resident_exps: [4]c_int = undefined;
+    var resident_exp_count: usize = 0;
+    const addResidentExp = struct {
+        fn add(dst: *[4]c_int, count: *usize, n_exp: c_int) void {
+            if (n_exp <= 0) return;
+            for (dst[0..count.*]) |existing| if (existing == n_exp) return;
+            if (count.* < dst.len) {
+                dst[count.*] = n_exp;
+                count.* += 1;
+            }
+        }
+    }.add;
+    var first_gdp: ?schema.GdpW = null;
+    var has_moe = false;
+    for (bound.blocks) |b| {
+        switch (b.ffn) {
+            .moe => |moe_w| {
+                has_moe = true;
+                if (moe_w.bank != .streamed) {
+                    const gsh = api.getShape(moe_w.gate.weight);
+                    if (gsh.len >= 1) addResidentExp(&resident_exps, &resident_exp_count, gsh[0]);
+                }
+                switch (moe_w.bank) {
+                    .pair1 => |bank| if (first_pair1 == null) {
+                        first_pair1 = bank;
+                    },
+                    .ragged => |bank| {
+                        const key: RaggedWarmKey = .{
+                            .l = @intCast(c.moe.latent_dim),
+                            .max_h = bank.max_h,
+                            .topk = @intCast(c.moe.top_k),
+                            .clamp_bits = @bitCast(c.clamp_scale),
+                        };
+                        if (addUniqueRaggedWarmKey(&ragged_keys, &ragged_count, key)) {
+                            ragged_banks[ragged_count - 1] = bank;
+                        }
+                    },
+                    else => {},
+                }
+            },
+            else => {},
+        }
+        switch (b.attention) {
+            .gdp => |g| if (first_gdp == null) {
+                first_gdp = g;
+            },
+            else => {},
+        }
+    }
+    if (bound.mtp) |mtp_w| {
+        has_moe = true;
+        if (mtp_w.moe.bank != .streamed) {
+            const gsh = api.getShape(mtp_w.moe.gate.weight);
+            if (gsh.len >= 1) addResidentExp(&resident_exps, &resident_exp_count, gsh[0]);
+        }
+        switch (mtp_w.moe.bank) {
+            .pair1 => |bank| if (first_pair1 == null) {
+                first_pair1 = bank;
+            },
+            .ragged => |bank| {
+                const key: RaggedWarmKey = .{
+                    .l = @intCast(c.moe.latent_dim),
+                    .max_h = bank.max_h,
+                    .topk = @intCast(c.moe.top_k),
+                    .clamp_bits = @bitCast(c.clamp_scale),
+                };
+                if (addUniqueRaggedWarmKey(&ragged_keys, &ragged_count, key)) {
+                    ragged_banks[ragged_count - 1] = bank;
+                }
+            },
+            else => {},
+        }
+    }
+
+    // 1. Router gate logits + fused gate-logits-router for resident MoE banks (t=2..4).
+    if (has_moe) {
+        const moe_mod = @import("mistral5_moe.zig");
+        const sc = try api.zeros(&.{ 1, 4 }, .bfloat16);
+        defer api.free(sc);
+        const gw = try api.zeros(&.{ 4, 4 }, .bfloat16);
+        defer api.free(gw);
+        const gl = try moe_mod.gateLogits(sc, gw);
+        defer api.free(gl);
+        try api.evalAll(&.{gl});
+
+        if (resident_exp_count > 0 and c.moe.top_k > 0 and c.moe.top_k <= moe_mod.max_top_k and
+            c.moe.routed_scale > 0 and std.math.isFinite(c.moe.routed_scale))
+        {
+            const route_opts: moe_mod.RouteOpts = .{
+                .bias_on_score = c.moe.bias_on_score,
+                .routed_scale = c.moe.routed_scale,
+                .top_k = c.moe.top_k,
+                .clamp_scale = c.clamp_scale,
+            };
+            const sc2 = try api.zeros(&.{ 2, 4 }, .bfloat16);
+            defer api.free(sc2);
+            for (resident_exps[0..resident_exp_count]) |n_exp| {
+                if (c.moe.top_k > @as(u32, @intCast(n_exp)) or !moe_mod.gateRouterFits(2, n_exp)) continue;
+                const rg = try api.zeros(&.{ n_exp, 4 }, .bfloat16);
+                defer api.free(rg);
+                const bias = try api.zeros(&.{n_exp}, .float32);
+                defer api.free(bias);
+                const routes = try moe_mod.gateLogitsRouter(sc2, rg, bias, route_opts);
+                defer api.free(routes[0]);
+                defer api.free(routes[1]);
+                try api.evalAll(&routes);
+            }
+        }
+    }
+
+    // 2. PAIR1 STQ MoE: warm decode (m=1) and NAX int8_single (m=decodeTokensG17+1).
+    if (first_pair1) |bank| {
+        const pair1 = @import("mistral5_pair1_moe.zig");
+        const l: c_int = bank.width;
+        const topk: c_int = @intCast(c.moe.top_k);
+        const t_int8: c_int = if (has_g17) pair1.decodeTokensG17(@intCast(bank.max_h)) + 1 else 0;
+        const max_t: usize = @intCast(@max(1, t_int8));
+        var id_buf = try std.heap.c_allocator.alloc(u32, max_t * @as(usize, @intCast(topk)));
+        defer std.heap.c_allocator.free(id_buf);
+        for (0..max_t) |row| {
+            for (0..@as(usize, @intCast(topk))) |k| {
+                id_buf[row * @as(usize, @intCast(topk)) + k] = @intCast(k % @as(usize, @intCast(bank.experts)));
+            }
+        }
+        const widths: [2]c_int = .{ 1, t_int8 };
+        for (widths) |t| {
+            if (t <= 0) continue;
+            const tu: usize = @intCast(t);
+            const ku: usize = @intCast(topk);
+            const latent = try api.zeros(&.{ t, l }, .bfloat16);
+            defer api.free(latent);
+            const ids = try api.newData(id_buf[0 .. tu * ku].ptr, &.{ t, topk }, .uint32);
+            defer api.free(ids);
+            const weights = try api.zeros(&.{ t, topk }, .float32);
+            defer api.free(weights);
+            const out = try pair1.forwardPair1Moe(latent, ids, weights, bank, topk);
+            defer api.free(out);
+            try api.evalAll(&.{out});
+        }
+    }
+
+    // 3. MXFP4 ragged MoE: warm decode (m=1), grouped decode (m=2), and sorted GEMM (m=naxMinRows) for every unique bank shape.
+    if (ragged_count > 0) {
+        const l: c_int = @intCast(c.moe.latent_dim);
+        const topk: c_int = @intCast(c.moe.top_k);
+        const ku: usize = @intCast(topk);
+        const sorted_t: c_int = ragged_mod.naxMinRows();
+        const max_t: usize = @intCast(@max(2, sorted_t));
+        var id_buf = try std.heap.c_allocator.alloc(u32, max_t * ku);
+        defer std.heap.c_allocator.free(id_buf);
+        for (ragged_banks[0..ragged_count]) |bank| {
+            const e: usize = api.size(bank.expert_h);
+            for (0..max_t) |row| {
+                for (0..ku) |k| id_buf[row * ku + k] = @intCast(k % e);
+            }
+            for ([_]c_int{ 1, 2, sorted_t }) |t| {
+                const tu: usize = @intCast(t);
+                const latent = try api.zeros(&.{ t, l }, .bfloat16);
+                defer api.free(latent);
+                const ids = try api.newData(id_buf[0 .. tu * ku].ptr, &.{ t, topk }, .uint32);
+                defer api.free(ids);
+                const weights = try api.zeros(&.{ t, topk }, .float32);
+                defer api.free(weights);
+                const out = try ragged_mod.forwardRagged(latent, ids, weights, bank, c.clamp_scale);
+                defer api.free(out);
+                try api.evalAll(&.{out});
+            }
+        }
+    }
+
+    // 4. Batched GDP speculative trace + GDP step_prefill (COLD=true and COLD=false).
+    if (first_gdp) |gw| {
+        const gdp = @import("mistral5_gdp.zig");
+        const trace = @import("mistral5_gdp_trace.zig");
+        const heads = c.gdp.n_v_heads;
+        const g = gdp.Geometry.init(heads);
+        var c0: gdp.Cache = .{};
+        defer c0.deinit();
+        c0.state = try api.zeros(&.{ @intCast(heads), gdp.dv, gdp.dk }, .float32);
+        c0.hist = try api.zeros(&.{ 3, @intCast(g.channels) }, .float32);
+        var c1: gdp.Cache = .{};
+        defer c1.deinit();
+        c1.state = try api.zeros(&.{ @intCast(heads), gdp.dv, gdp.dk }, .float32);
+        c1.hist = try api.zeros(&.{ 3, @intCast(g.channels) }, .float32);
+        var holds = [_]trace.Replay{ .{}, .{} };
+        defer for (&holds) |*h| h.deinit();
+        var hist_seqs = [_]Arr{ api.none, api.none };
+        defer for (hist_seqs) |h| api.free(h);
+        const params: gdp.Params = .{ .conv = gw.conv, .a_log = gw.A_log, .dt_bias = gw.dt_bias, .o_norm = gw.o_norm };
+        const caches = [_]*gdp.Cache{ &c0, &c1 };
+        const packed_w: c_int = @intCast(g.projected + g.gate_dim);
+        const opts: gdp.Options = .{ .eps = c.norm_eps, .lower_bound = c.gdp.lower_bound };
+        const prefill_rows: c_int = if (has_g17) 16 else 2;
+        if (gw.in_proj != null) {
+            const p_in = try api.zeros(&.{ 2, packed_w }, .bfloat16);
+            defer api.free(p_in);
+            const y = try trace.applyPackedTraceBatch(&caches, p_in, 1, params, opts, &holds, &hist_seqs);
+            defer api.free(y);
+            try api.evalAll(&.{y});
+
+            const p_pf = try api.zeros(&.{ prefill_rows, packed_w }, .bfloat16);
+            defer api.free(p_pf);
+            for ([_]bool{ true, false }) |cold| {
+                c0.cold = cold;
+                const yp = try gdp.applyPacked(&c0, p_pf, params, opts);
+                defer api.free(yp);
+                try api.evalAll(&.{yp});
+            }
+        } else {
+            const q = try api.zeros(&.{ 2, @intCast(g.q_dim) }, .bfloat16);
+            defer api.free(q);
+            const k = try api.zeros(&.{ 2, @intCast(g.k_dim) }, .bfloat16);
+            defer api.free(k);
+            const v = try api.zeros(&.{ 2, @intCast(g.output_dim * gdp.updates) }, .bfloat16);
+            defer api.free(v);
+            const gate = try api.zeros(&.{ 2, @intCast(g.output_dim) }, .bfloat16);
+            defer api.free(gate);
+            const db = try api.zeros(&.{ 2, @intCast(heads * gdp.updates) }, .bfloat16);
+            defer api.free(db);
+            const decay = try api.zeros(&.{ 2, @intCast(heads) }, .bfloat16);
+            defer api.free(decay);
+            const y = try trace.applySeparateTraceBatch(&caches, 1, q, k, v, gate, decay, db, params, opts, &holds, &hist_seqs);
+            defer api.free(y);
+            try api.evalAll(&.{y});
+
+            const qp = try api.zeros(&.{ prefill_rows, @intCast(g.q_dim) }, .bfloat16);
+            defer api.free(qp);
+            const kp = try api.zeros(&.{ prefill_rows, @intCast(g.k_dim) }, .bfloat16);
+            defer api.free(kp);
+            const vp = try api.zeros(&.{ prefill_rows, @intCast(g.output_dim * gdp.updates) }, .bfloat16);
+            defer api.free(vp);
+            const gp = try api.zeros(&.{ prefill_rows, @intCast(g.output_dim) }, .bfloat16);
+            defer api.free(gp);
+            const dbp = try api.zeros(&.{ prefill_rows, @intCast(heads * gdp.updates) }, .bfloat16);
+            defer api.free(dbp);
+            const decp = try api.zeros(&.{ prefill_rows, @intCast(heads) }, .bfloat16);
+            defer api.free(decp);
+            for ([_]bool{ true, false }) |cold| {
+                c0.cold = cold;
+                const yp = try gdp.applySeparate(&c0, qp, kp, vp, gp, decp, dbp, params, opts);
+                defer api.free(yp);
+                try api.evalAll(&.{yp});
+            }
+        }
+    }
+
+    // 5. Non-slab DSA single + batched wave kernels (when kv_offload is disabled; slab path is warmed by rt.warmKernels).
+    if (!has_kv_offload) {
+        const attn_mod = @import("mistral5_attn.zig");
+        const idx_mod = @import("mistral5_index.zig");
+        const fp8 = c.dsa.fp8_kv_cache;
+        const row_bytes: c_int = if (fp8) attn_mod.fp8_row_bytes else attn_mod.bf16_row_bytes;
+        const warmHeads = struct {
+            fn run(n_heads: u32, rb: c_int) !void {
+                if (n_heads == 0 or n_heads > 128) return;
+                const h: c_int = @intCast(n_heads);
+                const c0 = try api.zeros(&.{ 257, rb }, .uint8);
+                defer api.free(c0);
+                const c1 = try api.zeros(&.{ 257, rb }, .uint8);
+                defer api.free(c1);
+                if (@rem(h, 16) == 0) {
+                    const q1 = try api.zeros(&.{ 1, h * 256 }, .bfloat16);
+                    defer api.free(q1);
+                    const k1 = try api.zeros(&.{ 1, 256 }, .bfloat16);
+                    defer api.free(k1);
+                    const y = try attn_mod.attention(q1, k1, k1, c0, 256, null);
+                    defer api.free(y);
+                    try api.evalAll(&.{y});
+                }
+                const q2 = try api.zeros(&.{ 2, h * 256 }, .bfloat16);
+                defer api.free(q2);
+                const k2 = try api.zeros(&.{ 2, 256 }, .bfloat16);
+                defer api.free(k2);
+                const out2 = try api.zeros(&.{ 2, h * 256 }, .bfloat16);
+                defer api.free(out2);
+                const caches = [_]Arr{ c0, c1 };
+                const row_counts = [_]c_int{ 1, 1 };
+                const picks = [_]?Arr{ null, null };
+                const kv_meta_0 = try api.newData(&[_]i32{ 0, 0, 1, 0 }, &.{4}, .int32);
+                defer api.free(kv_meta_0);
+                try attn_mod.attentionWave(q2, k2, k2, &caches, &.{ 0, 0 }, &row_counts, &picks, kv_meta_0, out2, 0);
+                try api.evalAll(&.{out2});
+                if (@rem(h, 16) == 0) {
+                    const kv_meta_256 = try api.newData(&[_]i32{ 0, 256, 1, 256 }, &.{4}, .int32);
+                    defer api.free(kv_meta_256);
+                    try attn_mod.attentionWave(q2, k2, k2, &caches, &.{ 256, 256 }, &row_counts, &picks, kv_meta_256, out2, 0);
+                    try api.evalAll(&.{out2});
+                }
+            }
+        }.run;
+        try warmHeads(c.n_heads, row_bytes);
+        if (c.mtp) |m| {
+            const mtp_rb: c_int = if (m.dsa.fp8_kv_cache) attn_mod.fp8_row_bytes else attn_mod.bf16_row_bytes;
+            if (mtp_rb != row_bytes) try warmHeads(c.n_heads, mtp_rb);
+        }
+
+        const warmIndexWave = struct {
+            fn run(stream: api.Stream, idx_heads: u32) !void {
+                if (idx_heads == 0 or idx_heads > 64) return;
+                const ih: c_int = @intCast(idx_heads);
+                const p0: c_int = idx_mod.topk;
+                const ic0 = try api.zeros(&.{ p0 + 1, 132 }, .uint8);
+                defer api.free(ic0);
+                const ic1 = try api.zeros(&.{ p0 + 1, 132 }, .uint8);
+                defer api.free(ic1);
+                const kn = try api.zeros(&.{ 2, 128 }, .bfloat16);
+                defer api.free(kn);
+                const fq = try api.zeros(&.{ 2 * ih, 132 }, .uint8);
+                defer api.free(fq);
+                const iw = try api.zeros(&.{ 2, ih }, .bfloat16);
+                defer api.free(iw);
+                const kv_meta = try api.newData(&[_]i32{ 0, p0, 1, p0 }, &.{4}, .int32);
+                defer api.free(kv_meta);
+                const proj: idx_mod.BatchProj = .{ .kn = kn, .scores = .{ .fq = fq, .weights = iw } };
+                var picks_out = [_]?Arr{ null, null };
+                defer for (picks_out) |p| if (p) |a| api.free(a);
+                try idx_mod.selectWave(stream, &proj, 0, &.{ ic0, ic1 }, &.{ p0, p0 }, &.{ 1, 1 }, kv_meta, &picks_out);
+                try api.evalAll(&.{ picks_out[0].?, picks_out[1].? });
+            }
+        }.run;
+        var trunk_idx_heads: u32 = 0;
+        for (c.layerSlice()) |l| {
+            if (l.has_indexer) {
+                trunk_idx_heads = c.dsa.n_heads;
+                break;
+            }
+        }
+        if (trunk_idx_heads != 0) try warmIndexWave(s, trunk_idx_heads);
+        if (c.mtp) |m| {
+            if (m.dsa.n_heads != 0 and m.dsa.n_heads != trunk_idx_heads) try warmIndexWave(s, m.dsa.n_heads);
+        }
+    }
+
+    // 6. Batched shortlist draft kernels (coarse2_topk_batch CAP=4/8, fast8_rerank_batch, draft_pick_batch).
+    if (c.mtp != null) {
+        try @import("mistral5_shortlist.zig").warmBatchPipelines(s, bound.output.mode, c.vocab_size, c.dim);
+    }
+}
+
+fn isLargeFast6G1(lin: schema.DenseLin) bool {
+    if (lin.mode != .fast6_g1 or lin.weight.ctx == null) return false;
+    const sh = api.getShape(lin.weight);
+    return sh.len >= 1 and sh[0] >= 12288;
+}
+
+fn hasFast6G1LargeTrunk(bound: *const schema.ModelWeights) bool {
+    for (bound.blocks) |b| {
+        switch (b.attention) {
+            .gdp => |g| {
+                if (g.in_proj) |ip| if (isLargeFast6G1(ip)) return true;
+                for ([_]schema.DenseLin{ g.wq, g.wk, g.wv, g.wo, g.wo_gate, g.w_beta, g.w_decay }) |l| {
+                    if (isLargeFast6G1(l)) return true;
+                }
+            },
+            .dsa => |d| {
+                if (d.qkv_proj) |qkv| if (isLargeFast6G1(qkv)) return true;
+                for ([_]schema.DenseLin{ d.wq, d.wk, d.wv, d.wo, d.indexer.wq_b, d.indexer.wk, d.indexer.weights_proj }) |l| {
+                    if (isLargeFast6G1(l)) return true;
+                }
+            },
+        }
+        switch (b.ffn) {
+            .dense => |d| if (isLargeFast6G1(d.w1) or isLargeFast6G1(d.w2)) return true,
+            .moe => |m| if (isLargeFast6G1(m.shared_experts.w1) or isLargeFast6G1(m.shared_experts.w2) or isLargeFast6G1(m.routed_expert_up_proj) or isLargeFast6G1(m.routed_expert_down_proj)) return true,
+            .none => {},
+        }
+    }
+    if (bound.mtp) |mt| {
+        if (isLargeFast6G1(mt.linear)) return true;
+        if (mt.attention.qkv_proj) |qkv| if (isLargeFast6G1(qkv)) return true;
+        for ([_]schema.DenseLin{ mt.attention.wq, mt.attention.wk, mt.attention.wv, mt.attention.wo, mt.moe.shared_experts.w1, mt.moe.shared_experts.w2 }) |l| {
+            if (isLargeFast6G1(l)) return true;
+        }
+    }
+    return false;
+}
+
+fn warmNonNaxLatePipelines(s: api.Stream, c: *const config.Config, fast6_head: bool, fast6_large_trunk: bool) !void {
+    const scope = api.enter(s);
+    defer scope.end();
+
+    const fast6 = @import("../fast6_dense.zig");
+    const k_words: c_int = 26; // fast6_g1_tables.wordsForK(128)
     if (fast6_head) {
         const mlp = @import("mistral5_mlp.zig");
-        const fast6 = @import("../fast6_dense.zig");
-        // Dummy FAST6-G1 weight with N > 1024 so gemvG1W6A16 takes sushi_fast6_g1_gemv_w6a16
-        // (not the N <= 1024 split-K variant) for every verify/decode row width 1..rows_max,
-        // plus t=9 to warm the smat Y=f32 PSO.
-        const k_words: c_int = 26; // fast6_g1_tables.wordsForK(128)
+        // Dummy FAST6-G1 weight with N > 1024 so gemvG1W6A16 warms sushi_fast6_g1_gemv_bm1_w6a16 (t=1)
+        // and sushi_fast6_g1_gemv_w6a16 (t=2..rows_max) for smaller projections, plus t=9 to warm smat Y=f32.
         const dw = try api.zeros(&.{ 1032, k_words }, .int32);
         defer api.free(dw);
         const dsc = try api.zeros(&.{ 1, 1032 }, .float32);
         defer api.free(dsc);
         var t: c_int = 1;
-        while (t <= mlp.rows_max) : (t += 1) {
+        while (t <= mlp.rows_max + 1) : (t += 1) {
             const x = try api.zeros(&.{ t, 128 }, .bfloat16);
             defer api.free(x);
             const y = try fast6.linearF32Out(s, x, dw, dsc);
             defer api.free(y);
             try api.evalAll(&.{y});
         }
-        {
-            const x9 = try api.zeros(&.{ 9, 128 }, .bfloat16);
-            defer api.free(x9);
-            const y9 = try fast6.linearF32Out(s, x9, dw, dsc);
-            defer api.free(y9);
-            try api.evalAll(&.{y9});
+    }
+    // Non-NAX t=1 with N >= 12288 routes to sushi_fast6_g1_gemv_bm1_nr2_w6a16; precompile
+    // Y=f32 (LM head) and/or Y=bf16 (large trunk projections such as Nano 12288/18528, Flash 22528/30880).
+    const warm_large_head = fast6_head and c.vocab_size >= 12288;
+    if (warm_large_head or fast6_large_trunk) {
+        const dw = try api.zeros(&.{ 12288, k_words }, .int32);
+        defer api.free(dw);
+        const dsc = try api.zeros(&.{ 1, 12288 }, .float32);
+        defer api.free(dsc);
+        const x = try api.zeros(&.{ 1, 128 }, .bfloat16);
+        defer api.free(x);
+        if (warm_large_head) {
+            const y_f32 = try fast6.linearF32Out(s, x, dw, dsc);
+            defer api.free(y_f32);
+            try api.evalAll(&.{y_f32});
+        }
+        if (fast6_large_trunk) {
+            const y_bf = try fast6.linear(s, x, dw, dsc);
+            defer api.free(y_bf);
+            try api.evalAll(&.{y_bf});
         }
     }
-    try @import("../fast6_dense.zig").warmNonNaxGemmTile(s);
+    try fast6.warmNonNaxGemmTile(s);
 
     var trunk_heads: u32 = 0;
     for (c.layerSlice()) |l| {
@@ -360,7 +906,6 @@ pub const max_batch = 64;
 pub const max_group_rows: usize = max_batch;
 pub const GroupSpec = struct { req: *Request, ids: []const u32 };
 
-pub const Mistral5Model = Model;
 pub const Model = struct {
     allocator: Allocator,
     config: config.Config,
@@ -374,15 +919,61 @@ pub const Model = struct {
     plain_keep_hidden: bool = true,
     own: Request,
     greedy_head: bool = true,
-    last_captured_slot: ?u8 = null,
-    last_captured_pos: usize = 0,
-    last_restoring_req: ?*Request = null,
-    last_kvp_restored_entry: u64 = 0,
+    sidecar_slots: [offload.max_slots_cap]SidecarBinding = @splat(.{}),
+    restore_slots: [offload.max_slots_cap]RestoreBinding = @splat(.{}),
+
+    const SidecarBinding = struct { cache_key: usize = 0, captured_pos: usize = 0, slot_gen: u32 = 0 };
+    const RestoreBinding = struct { cache_key: usize = 0, request: ?*Request = null, entry_id: u64 = 0 };
+
+    pub fn unbindSidecarKey(self: *Model, cache_key: usize) void {
+        for (&self.sidecar_slots) |*entry| {
+            if (entry.cache_key == cache_key) entry.* = .{};
+        }
+    }
+
+    pub fn bindSidecarSlot(self: *Model, cache_key: usize, slot: ?u8, pos: usize) void {
+        if (cache_key == 0) return;
+        self.unbindSidecarKey(cache_key);
+        const idx = slot orelse return;
+        if (idx >= self.sidecar_slots.len) return;
+        self.sidecar_slots[idx] = .{
+            .cache_key = cache_key,
+            .captured_pos = pos,
+            .slot_gen = if (self.kv_offload) |rt| rt.slot_req_gen[idx] else 0,
+        };
+    }
+
+    pub fn lookupSidecarSlot(self: *const Model, cache_key: usize) ?u8 {
+        if (cache_key == 0) return null;
+        for (self.sidecar_slots, 0..) |entry, idx| {
+            if (entry.cache_key != cache_key) continue;
+            if (self.kv_offload) |rt| {
+                if (idx >= rt.max_slots or rt.slot_free[idx] or rt.slot_req_gen[idx] != entry.slot_gen) return null;
+            }
+            return @intCast(idx);
+        }
+        return null;
+    }
+
+    pub fn restoreBinding(self: *Model, key: usize) ?*RestoreBinding {
+        for (&self.restore_slots) |*entry| {
+            if (entry.cache_key == key) return entry;
+        }
+        return null;
+    }
+
+    pub fn bindRestore(self: *Model, key: usize, r: *Request) void {
+        r.offload_rt = self.kv_offload orelse return;
+        const entry = self.restoreBinding(key) orelse self.restoreBinding(0) orelse return;
+        entry.* = .{ .cache_key = key, .request = r };
+    }
 
     fn resolveOffloadDir(io: std.Io, buf: *[std.fs.max_path_bytes]u8) []const u8 {
         var override_buf: [std.fs.max_path_bytes]u8 = undefined;
         return @import("../disk_placement.zig").kvOffloadDir(@import("../server_state.zig").activeKvOffloadDir(io, &override_buf), buf);
     }
+
+    threadlocal var fail_warmup_for_test = false;
 
     pub fn init(a: Allocator, cfg: *const @import("../model.zig").ModelConfig, w: *trunk.Weights, s: api.Stream) !*Model {
         var c = cfg.mistral5 orelse return error.Mistral5ConfigMissing;
@@ -446,22 +1037,34 @@ pub const Model = struct {
             }) catch |err| return @import("../disk_placement.zig").kvOffloadInitError(dir, err);
         } else null;
         errdefer if (kv_off) |rt| rt.destroy();
+        if (api.streamIsGpu(s)) {
+            const has_g17 = @import("sushi_device").current().has(.matrix_g17);
+            _ = @import("../tensor/matmul.zig").matrixUnits();
+            try @import("../sparse_select.zig").probeTopk(s);
+            const has_f8_out = bound.output.mode == .fast8;
+            const has_f8_trunk = hasFast8Trunk(&bound);
+            if (has_f8_out or has_f8_trunk) {
+                try warmFast8Pipelines(s, c.vocab_size, has_f8_out, has_f8_trunk, has_g17);
+            }
+            if (bound.output.mode == .fast6_g1 and (c.vocab_size == 131072 or c.vocab_size == 262144)) {
+                try @import("../fast6_dense.zig").warmGreedyHead(s);
+            }
+            if (has_g17) {
+                if (bound.output.mode == .fast6_g1) try warmFast6NaxPipelines(s, c.dim);
+            } else {
+                try warmNonNaxLatePipelines(s, &c, bound.output.mode == .fast6_g1, hasFast6G1LargeTrunk(&bound));
+            }
+            try warmMoeAndGdpPipelines(s, &c, &bound, has_g17, kv_off != null);
+            if (kv_off) |rt| try rt.warmKernels(s);
+        } else if (@import("builtin").is_test and fail_warmup_for_test) {
+            return error.TestWarmupFailed;
+        }
+        // The shallow copy shares the caller's map until handoff. No fallible work may follow.
         var storage = w.*;
         for (vision_keys.items) |k| {
             if (storage.map.fetchRemove(k)) |kv| {
                 remaining.map.putAssumeCapacityNoClobber(kv.key, kv.value);
             }
-        }
-        if (api.streamIsGpu(s)) {
-            _ = @import("../tensor/matmul.zig").matrixUnits();
-            try @import("../sparse_select.zig").probeTopk(s);
-            if (bound.output.mode == .fast8) {
-                try warmFast8Head(s, c.vocab_size);
-            }
-            if (!@import("sushi_device").current().has(.matrix_g17)) {
-                try warmNonNaxLatePipelines(s, &c, bound.output.mode == .fast6_g1);
-            }
-            if (kv_off) |rt| try rt.warmKernels(s);
         }
         m.* = .{
             .allocator = a,
@@ -518,7 +1121,7 @@ pub const Model = struct {
         return self.embedIndices(idx);
     }
 
-    fn embedIndices(self: *Model, idx: Arr) !Arr {
+    pub fn embedIndices(self: *Model, idx: Arr) !Arr {
         const e = self.weights.tok_embeddings;
         if (e.mode == .fast6_g1) return @import("../fast6_dense.zig").gatherDequantRows(self.s, idx, e.weight, e.scales);
         if (e.mode == .fast8) return @import("../fast8_dense.zig").gatherDequantRows(self.s, e.weight, e.scales, idx);
@@ -589,7 +1192,7 @@ pub const Model = struct {
         return self.join(groups, true);
     }
 
-    fn join(self: *Model, groups: []const GroupSpec, keep_plain: bool) !Arr {
+    fn joinHidden(self: *Model, groups: []const GroupSpec, keep_plain: bool) !Arr {
         if (groups.len == 0 or groups.len > max_batch) return error.InvalidMistral5Input;
         var ids: [max_group_rows]u32 = undefined;
         var batch: [max_batch]fwd.Group = undefined;
@@ -617,7 +1220,7 @@ pub const Model = struct {
             if (g.req.verify != null) g.req.abortVerify() else g.req.reset();
         };
         const h = try fwd.forwardGroups(self, batch[0..groups.len], emb);
-        defer api.free(h);
+        errdefer api.free(h);
         var off: usize = 0;
         for (groups) |g| {
             const r = g.req;
@@ -632,14 +1235,58 @@ pub const Model = struct {
             try r.cache.advance(g.ids.len);
             off = end;
         }
+        return h;
+    }
+
+    fn join(self: *Model, groups: []const GroupSpec, keep_plain: bool) !Arr {
+        const h = try self.joinHidden(groups, keep_plain);
+        defer api.free(h);
         return self.lmHead(h);
     }
 
+    fn greedyHead(self: *Model, h: Arr, suppress: ?Arr) !Arr {
+        const o = self.weights.output;
+        return if (o.mode == .fast6_g1)
+            try @import("../fast6_dense.zig").greedyArgmax(self.s, h, o.weight, o.scales, suppress)
+        else
+            try @import("../fast8_dense.zig").greedyArgmax(self.s, h, o.weight, o.scales, suppress);
+    }
+
+    /// Plain joined decode (1 <= reqs.len <= 8) with fused greedy argmax head (`fast6_dense.greedyArgmax`
+    /// or `fast8_dense.greedyArgmax` per `greedyHeadSupported()`). Runs the exact same hidden/MTP
+    /// handover as `joinPlain`, bypassing the full-vocab `f32` `lmHead` + `argmax_float32` materialization.
+    pub fn joinPlainGreedy(self: *Model, reqs: []const *Request, ids: []const u32, keep: bool, suppress: ?Arr) !Arr {
+        if (reqs.len == 0 or reqs.len > 8 or reqs.len != ids.len) return error.InvalidMistral5Input;
+        if (!self.greedyHeadSupported()) return error.UnsupportedDtype;
+        var groups: [8]GroupSpec = undefined;
+        for (reqs, 0..) |r, i| {
+            if (r.verify != null) return error.Mistral5VerifyOpen;
+            groups[i] = .{ .req = r, .ids = ids[i..][0..1] };
+        }
+        const h = try self.joinHidden(groups[0..reqs.len], keep);
+        defer api.free(h);
+        return self.greedyHead(h, suppress);
+    }
+
+    /// Joined verify forward (`1 <= total_rows <= 8`) with fused greedy argmax head
+    /// (`fast6_dense.greedyArgmax` or `fast8_dense.greedyArgmax` per `greedyHeadSupported()`).
+    /// Runs the exact same hidden/MTP history recording as `forwardGroups`, returning `[total_rows]`
+    /// `uint32` argmax token IDs and bypassing the full-vocab `f32` `lmHead` materialization.
+    pub fn forwardGroupsGreedy(self: *Model, groups: []const GroupSpec, suppress: ?Arr) !Arr {
+        if (groups.len == 0 or groups.len > 8) return error.InvalidMistral5Input;
+        if (!self.greedyHeadSupported()) return error.UnsupportedDtype;
+        var total: usize = 0;
+        for (groups) |g| {
+            if (g.ids.len == 0 or g.ids.len > 8 - total) return error.InvalidMistral5Input;
+            total += g.ids.len;
+        }
+        const h = try self.joinHidden(groups, true);
+        defer api.free(h);
+        return self.greedyHead(h, suppress);
+    }
+
     fn discardHandover(r: *Request) !void {
-        const lo = r.cache.pos -| 1;
-        const hi = r.cache.pos;
-        try r.cache.dsa[r.spec.dsa_count].clearRows(lo, hi);
-        if (r.offload_rt) |rt| if (r.offload_slot) |slot| try rt.clearRows(slot, @intCast(r.spec.dsa_count), lo, hi);
+        try r.clearMtpRows(r.cache.pos -| 1, r.cache.pos);
         api.free(r.hidden);
         r.hidden = api.none;
     }
@@ -654,13 +1301,26 @@ pub const Model = struct {
         return logits;
     }
 
+    pub fn verifyPlainGreedy(self: *Model, r: *Request, id: u32, suppress: ?Arr) !Arr {
+        if (r.verify != null) return error.Mistral5VerifyOpen;
+        const keep = r.plain_keep_hidden;
+        r.plain_keep_hidden = false;
+        defer r.plain_keep_hidden = keep;
+        const picked = try self.forwardChunk(r, &.{id}, null, .greedy_rows, 0, suppress);
+        r.verify = .{ .mark_pos = r.cache.pos, .hidden = api.none, .n = 1 };
+        return picked;
+    }
+
+    pub fn forwardVerifyGreedy(self: *Model, r: *Request, ids: []const u32, suppress: ?Arr) !Arr {
+        return self.forwardChunk(r, ids, null, .greedy_rows, 0, suppress);
+    }
+
     /// At target position i, head row i-1 consumes (token[i], target_hidden[i-1]).
     fn primeAt(self: *Model, r: *Request, base: usize, emb: Arr, h: Arr, n: usize, skip: usize, comptime predict: anytype) !void {
         if (r.mtp_enabled) {
             const first = @max(skip, @as(usize, @intFromBool(base == 0 or r.hidden.ctx == null)));
             const pos = (base + first) -| 1;
-            try r.cache.dsa[r.spec.dsa_count].clearRows(base -| 1, pos);
-            if (r.offload_rt) |rt| if (r.offload_slot) |slot| try rt.clearRows(slot, @intCast(r.spec.dsa_count), base -| 1, pos);
+            try r.clearMtpRows(base -| 1, pos);
             if (n > first) {
                 const e = try rows(emb, first, n);
                 defer api.free(e);
@@ -699,11 +1359,32 @@ pub const Model = struct {
         return self.forwardChunk(r, ids, vision, mode, 0, null);
     }
 
-    fn greedyEnabled(self: *const Model) bool {
+    /// Whether this loaded model supports the fused greedy argmax LM head.
+    /// `fast6_g1` (W6A16 `g1_dot`) matches `fast6_g1_sg8x8_w6a16__f32` for both 131072 and 262144 vocabs
+    /// (verified bit-exact greedy SHA across Flash & Nano STQ `c=1/4/8`);
+    /// `fast8` stays restricted to 262144 so 131072-vocab MXFP4 remains bit-exact on its W8A8 head.
+    pub fn greedyHeadSupported(self: *const Model) bool {
         const mode = self.weights.output.mode;
-        // MTP/DFlash can enter the lazy plain pipeline between verify rounds. Keep
-        // their handover on the full-logit path, including the embedding read.
-        return !self.mtp_enabled and self.dflash == null and self.greedy_head and self.config.vocab_size == 262144 and (mode == .fast6_g1 or mode == .fast8);
+        if (self.dflash != null) return false;
+        return self.greedy_head and switch (mode) {
+            .fast6_g1 => self.config.vocab_size == 131072 or self.config.vocab_size == 262144,
+            .fast8 => self.config.vocab_size == 262144,
+            else => false,
+        };
+    }
+
+    fn greedyEnabled(self: *const Model) bool {
+        // Plain decode with MTP keeps hidden handover and priming in `updateHistory` before the head.
+        return self.greedyHeadSupported();
+    }
+
+    /// Whether a drafter verify or verifyPlain launch of `n` rows can return `[n]` u32 `pre_picked`
+    /// token IDs directly via the fused greedy argmax head instead of full `[1, n, vocab]` FP32 logits.
+    pub fn greedyVerifyEligible(self: *const Model, ctx: *const trunk.ForwardCtx, masked: bool, n: usize) bool {
+        if (n == 0 or n > 8) return false;
+        if (!ctx.argmax_only or ctx.want_logprobs or (masked and !ctx.allow_suppress)) return false;
+        if (!self.greedyHeadSupported()) return false;
+        return self.weights.output.mode == .fast8 or n == 1;
     }
 
     fn reserveForward(self: *Model, r: *Request, n: usize) !void {
@@ -737,11 +1418,17 @@ pub const Model = struct {
         if (n > 1 and rest == 0 and r.verify == null) {
             if (r.offload_rt) |rt| if (r.offload_slot) |slot| rt.warmPrefillTail(slot, r.cache.pos, r.cache.pos -| 1);
         }
-        const take = if (mode == .all) n else 1;
+        const take = if (mode == .all or mode == .greedy_rows) n else 1;
         const selected = try rows(h, n - take, n);
         defer api.free(selected);
         if (mode == .hidden) return api.copyOwned(selected);
         const o = self.weights.output;
+        if (mode == .greedy_rows and self.greedyHeadSupported() and take <= 8 and (o.mode == .fast8 or take == 1)) {
+            return if (o.mode == .fast6_g1)
+                try @import("../fast6_dense.zig").greedyArgmax(self.s, selected, o.weight, o.scales, suppress)
+            else
+                try @import("../fast8_dense.zig").greedyArgmax(self.s, selected, o.weight, o.scales, suppress);
+        }
         if (mode == .greedy and r.verify == null and self.greedyEnabled()) {
             const pick = if (o.mode == .fast6_g1)
                 try @import("../fast6_dense.zig").greedyArgmax(self.s, selected, o.weight, o.scales, suppress)
@@ -776,14 +1463,19 @@ pub const Model = struct {
         // Once a prefix has been replayed in place, abort cannot undo it.
         errdefer r.reset();
         for (r.cache.gdpSlice(), 0..) |*layer, slot| {
-            try restoreRow(2, layer.hist, v.gdp_hist_seq[slot], accepted + 1);
-            try v.gdp_state_seq[slot].commit(layer, accepted + 1, v.n);
+            const replay = &v.gdp_state_seq[slot];
+            if (accepted + 1 != v.n or replay.post_hist.ctx == null) {
+                try restoreRow(2, layer.hist, v.gdp_hist_seq[slot], accepted + 1);
+            }
+            try replay.commit(layer, accepted + 1, v.n);
         }
         r.cache.pos = pos;
         r.dropVerify();
         if (r.offload_rt) |rt| {
             if (r.offload_slot) |slot| try rt.truncateSlot(slot, pos, pos -| 1);
         }
+        // Submit prime + GDP rollback asynchronously so the GPU does not wait until draft setup.
+        if (api.streamIsGpu(self.s)) try api.asyncEval(&.{});
     }
 };
 
@@ -970,6 +1662,7 @@ test "mistral5 recorded verify restores GDP and hidden without target weights" {
         gdp.rowCpuFor(1, &cpu, &hist, row, &@splat(0), &filter, .{0}, .{0}, &@splat(0), .{}, &out);
     }
     var m: Model = undefined;
+    m.s = api.stream();
     try api.synchronize(api.stream());
     const dispatches = api.core_mod.stats().dispatches;
     try m.finishVerify(&r, accepted);
@@ -1059,6 +1752,7 @@ test "mistral5 deferred prime matches eager pairs and handover across verify wid
     defer scope.end();
 
     var m: Model = undefined;
+    m.s = api.stream();
     m.plain_keep_hidden = true;
     var r: Request = .{ .limit = 14, .mtp_enabled = true, .spec = .{ .gdp_count = 0, .dsa_count = 0 } };
     defer r.deinit();
@@ -1454,12 +2148,59 @@ test "mistral5 greedy head CPU gate" {
         weights.output = .{ .weight = api.none, .mode = mode };
         m.weights = weights;
         m.mtp_enabled = false;
+        try std.testing.expect(m.greedyHeadSupported());
         try std.testing.expect(m.greedyEnabled());
         m.mtp_enabled = true;
+        try std.testing.expect(m.greedyHeadSupported());
+        try std.testing.expect(m.greedyEnabled());
+    }
+    // 131072-vocab: enabled for fast6_g1 (W6A16 exact match), disabled for fast8 (MXFP4 stays on W8A8).
+    m.config.vocab_size = 131072;
+    {
+        var weights: schema.ModelWeights = undefined;
+        weights.output = .{ .weight = api.none, .mode = .fast6_g1 };
+        m.weights = weights;
+        m.mtp_enabled = false;
+        try std.testing.expect(m.greedyHeadSupported());
+        try std.testing.expect(m.greedyEnabled());
+        m.mtp_enabled = true;
+        try std.testing.expect(m.greedyHeadSupported());
+        try std.testing.expect(m.greedyEnabled());
+    }
+    {
+        var weights: schema.ModelWeights = undefined;
+        weights.output = .{ .weight = api.none, .mode = .fast8 };
+        m.weights = weights;
+        m.mtp_enabled = false;
+        try std.testing.expect(!m.greedyHeadSupported());
+        try std.testing.expect(!m.greedyEnabled());
+        m.mtp_enabled = true;
+        try std.testing.expect(!m.greedyHeadSupported());
         try std.testing.expect(!m.greedyEnabled());
     }
 
+    // Verify greedyVerifyEligible gates (fast8 supports 1..8, fast6_g1 supports 1 only; respects argmax_only/logprobs/suppress).
     var ctx: trunk.ForwardCtx = .{ .cache = undefined, .moe_seq_offset = undefined, .ssm_entries = null, .capture_hidden = null, .vision_embeddings = null };
+    m.config.vocab_size = 262144;
+    m.weights.output = .{ .weight = api.none, .mode = .fast8 };
+    try std.testing.expect(!m.greedyVerifyEligible(&ctx, false, 4));
+    ctx.argmax_only = true;
+    try std.testing.expect(m.greedyVerifyEligible(&ctx, false, 1));
+    try std.testing.expect(m.greedyVerifyEligible(&ctx, false, 8));
+    try std.testing.expect(!m.greedyVerifyEligible(&ctx, false, 0));
+    try std.testing.expect(!m.greedyVerifyEligible(&ctx, false, 9));
+    try std.testing.expect(m.greedyVerifyEligible(&ctx, true, 4));
+    ctx.allow_suppress = false;
+    try std.testing.expect(!m.greedyVerifyEligible(&ctx, true, 4));
+    ctx.allow_suppress = true;
+    ctx.want_logprobs = true;
+    try std.testing.expect(!m.greedyVerifyEligible(&ctx, false, 4));
+    ctx.want_logprobs = false;
+    m.weights.output = .{ .weight = api.none, .mode = .fast6_g1 };
+    try std.testing.expect(m.greedyVerifyEligible(&ctx, false, 1));
+    try std.testing.expect(!m.greedyVerifyEligible(&ctx, false, 2));
+
+    ctx = .{ .cache = undefined, .moe_seq_offset = undefined, .ssm_entries = null, .capture_hidden = null, .vision_embeddings = null };
     try std.testing.expectEqual(Mode.last, headMode(&ctx, true, false));
     ctx.argmax_only = true;
     try std.testing.expectEqual(Mode.last, headMode(&ctx, true, false));
@@ -1563,11 +2304,251 @@ test "mistral5 GDP verify waves share one replay store and match serial prefixes
             const expected = try trace.applyPackedTrace(&ref, input, p, opts, &saved, &hist);
             defer api.free(expected);
             const kept: usize = if (i == 7) t else t - 1;
+            var oracle_hist = api.none;
+            defer api.free(oracle_hist);
+            if (kept == t) {
+                var oracle = gdp.Cache{ .cold = batch[i].cold };
+                defer oracle.deinit();
+                oracle.state = try api.copyOwned(batch[i].state);
+                oracle.hist = try api.copyOwned(batch[i].hist);
+                const oracle_out = try gdp.applyPacked(&oracle, input, p, opts);
+                defer api.free(oracle_out);
+                oracle_hist = try api.copyOwned(oracle.hist);
+            }
+            const pre_hist_key = api.core_mod.storeKey(batch[i].hist);
+            const post_hist_key = api.core_mod.storeKey(holds[i].post_hist);
             try saved.commit(&ref, kept, t);
             try holds[i].commit(&batch[i], kept, t);
+            try std.testing.expectEqualSlices(c_int, &.{ t, 3, g.channels }, api.getShape(histories[i]));
             try std.testing.expectEqualSlices(u16, try api.data(u16, expected), (try api.data(u16, out))[i * t * g.output_dim ..][0 .. t * g.output_dim]);
             try std.testing.expectEqualSlices(f32, try api.data(f32, hist), try api.data(f32, histories[i]));
             try std.testing.expectEqualSlices(f32, try api.data(f32, ref.state), try api.data(f32, batch[i].state));
+            if (kept == t) {
+                try std.testing.expectEqual(post_hist_key, api.core_mod.storeKey(batch[i].hist));
+                try std.testing.expectEqualSlices(f32, try api.data(f32, oracle_hist), try api.data(f32, ref.hist));
+                try std.testing.expectEqualSlices(f32, try api.data(f32, oracle_hist), try api.data(f32, batch[i].hist));
+            } else {
+                try std.testing.expectEqual(pre_hist_key, api.core_mod.storeKey(batch[i].hist));
+                try std.testing.expectEqual(post_hist_key, api.core_mod.storeKey(holds[i].post_hist));
+            }
         }
     }
+}
+
+test "mistral5 GDP replay commit swaps standalone post_hist only on full accept" {
+    try api.requireGpu();
+    const trace = @import("mistral5_gdp_trace.zig");
+    const gdp = @import("mistral5_gdp.zig");
+    const core = api.core_mod;
+    const pre_s = [_]f32{ 1, 2 };
+    const post_s = [_]f32{ 10, 20 };
+    const pre_h = [_]f32{ 3, 4, 5, 6 };
+    const post_h = [_]f32{ 30, 40, 50, 60 };
+    const z_dummy = [_]f32{ 0, 0, 0 };
+
+    var cache: gdp.Cache = .{};
+    defer cache.deinit();
+    cache.state = try api.newData(&pre_s, &.{2}, .float32);
+    cache.hist = try api.newData(&pre_h, &.{ 2, 2 }, .float32);
+
+    var replay: trace.Replay = .{};
+    defer replay.deinit();
+    replay.post = try api.newData(&post_s, &.{2}, .float32);
+    replay.post_hist = try api.newData(&post_h, &.{ 2, 2 }, .float32);
+    replay.z = try api.newData(&z_dummy, &.{3}, .float32);
+
+    const post_s_key = core.storeKey(replay.post);
+    const post_h_key = core.storeKey(replay.post_hist);
+    const pre_s_key = core.storeKey(cache.state);
+    const pre_h_key = core.storeKey(cache.hist);
+
+    // Partial accept must leave standalone post_hist unswapped.
+    try @import("../test_expect.zig").expectError(error.TensorShape, replay.commit(&cache, 0, 3));
+    try std.testing.expectEqual(pre_h_key, core.storeKey(cache.hist));
+    try std.testing.expectEqual(post_h_key, core.storeKey(replay.post_hist));
+
+    // Full accept swaps both state and post_hist by handle without copying.
+    try replay.commit(&cache, 3, 3);
+    try std.testing.expectEqual(post_s_key, core.storeKey(cache.state));
+    try std.testing.expectEqual(post_h_key, core.storeKey(cache.hist));
+    try std.testing.expectEqual(pre_s_key, core.storeKey(replay.post));
+    try std.testing.expectEqual(pre_h_key, core.storeKey(replay.post_hist));
+    replay.deinit();
+    try std.testing.expectEqualSlices(f32, &post_s, try api.data(f32, cache.state));
+    try std.testing.expectEqualSlices(f32, &post_h, try api.data(f32, cache.hist));
+}
+
+test "mistral5 warmIndexScore launches score_mma with 256 threads (8 SIMD groups)" {
+    const idx = @import("mistral5_index.zig");
+    const mma = warm_index_rows[1];
+    try std.testing.expectEqualStrings(idx.specs[3].name, mma[1].name);
+    try std.testing.expectEqual(256, mma[2]);
+}
+
+test "mistral5 Model.init leaves caller weight map intact on warmup failure" {
+    const a = std.testing.allocator;
+    var c = try config.Config.parseParamsJson(a, @import("mistral5_fixtures.zig").config);
+    defer c.deinit(a);
+    c.n_blocks = 0;
+    c.n_sublayers = 0;
+
+    // Binding only reads shape and dtype. Keep the tensor headers on the stack.
+    const core = @import("../tensor/core.zig");
+    var table: api.Tensor = undefined;
+    table.dtype = .bfloat16;
+    try table.setShape(&.{ @intCast(c.vocab_size), @intCast(c.dim) });
+    var norm: api.Tensor = undefined;
+    norm.dtype = .bfloat16;
+    try norm.setShape(&.{@intCast(c.dim)});
+    var read: api.Tensor = undefined;
+    read.dtype = .float32;
+    try read.setShape(&.{@intCast(c.wide_res.num_streams)});
+
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var w = trunk.Weights.init(arena.allocator());
+    try w.map.put("tok_embeddings.weight", core.handle(&table));
+    try w.map.put("output.weight", core.handle(&table));
+    try w.map.put("norm.weight", core.handle(&norm));
+    try w.map.put("wide_residual_readout.read_logit", core.handle(&read));
+    const key = "vision_encoder.norm.weight";
+    try w.map.put(try arena.allocator().dupe(u8, key), api.none);
+    const count = w.map.count();
+
+    Model.fail_warmup_for_test = true;
+    defer Model.fail_warmup_for_test = false;
+    try expectError(error.TestWarmupFailed, Model.init(a, &.{ .model_type = "mistral5", .mistral5 = c }, &w, api.nonGpuStream()));
+    try std.testing.expect(w.map.contains(key));
+    try std.testing.expectEqual(count, w.map.count());
+}
+
+test "mistral5 fast6 warmup regnax K selects representative SPLITS" {
+    try std.testing.expectEqual(@as(c_int, 1536), fast6WarmRegnaxK(5632));
+    try std.testing.expectEqual(@as(c_int, 1536), fast6WarmRegnaxK(3072));
+    try std.testing.expectEqual(@as(c_int, 1536), fast6WarmRegnaxK(1536));
+    try std.testing.expectEqual(@as(c_int, 768), fast6WarmRegnaxK(1024));
+    try std.testing.expectEqual(@as(c_int, 768), fast6WarmRegnaxK(768));
+    try std.testing.expectEqual(@as(c_int, 128), fast6WarmRegnaxK(512));
+    try std.testing.expectEqual(@as(c_int, 128), fast6WarmRegnaxK(0));
+}
+
+test "mistral5 GDP warmup cache deinit handles partial initialization" {
+    try api.requireGpu();
+    const gdp = @import("mistral5_gdp.zig");
+    const scope = api.enter(api.stream());
+    defer scope.end();
+
+    var partial: gdp.Cache = .{};
+    defer partial.deinit();
+    partial.state = try api.zeros(&.{ 1, gdp.dv, gdp.dk }, .float32);
+    try std.testing.expect(partial.state.ctx != null);
+    try std.testing.expect(partial.hist.ctx == null);
+    partial.deinit();
+    try std.testing.expect(partial.state.ctx == null);
+    try std.testing.expect(partial.hist.ctx == null);
+}
+
+test "mistral5 finishRecorded handover initializes GPU stream cleanly" {
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const scope = api.enter(api.stream());
+    defer scope.end();
+
+    var m: Model = undefined;
+    m.s = api.stream();
+    m.plain_keep_hidden = true;
+    var r: Request = .{ .limit = 6, .mtp_enabled = true, .spec = .{ .gdp_count = 0, .dsa_count = 0 } };
+    defer r.deinit();
+    r.cache.spec = r.spec;
+    r.cache.mtp = true;
+    r.cache.capacity = r.limit;
+    r.cache.dsa[0].kv = try api.zeros(&.{ 6, 1 }, .uint8);
+    r.cache.dsa[0].index = try api.zeros(&.{ 6, 1 }, .uint8);
+    r.cache.pos = 1;
+    const states = [_]u8{ 10, 11, 12, 13 };
+    r.hidden = try api.newData(&states, &.{ 1, 1 }, .uint8);
+    try r.beginVerify(&.{ 1, 2, 3 });
+    const tokens = [_]u8{ 4, 5, 6 };
+    const e = try api.newData(&tokens, &.{ 3, 1 }, .uint8);
+    defer api.free(e);
+    const h = try api.newData(states[1..].ptr, &.{ 3, 1 }, .uint8);
+    defer api.free(h);
+    try m.updateHistory(&r, e, h, 3, 0, recordPairs);
+    try r.cache.advance(3);
+    try m.finishRecorded(&r, 1, recordPairs);
+    try std.testing.expect(r.verify == null);
+    try std.testing.expectEqual(@as(usize, 3), r.position());
+    try std.testing.expectEqual(states[2], (try api.data(u8, r.hidden))[0]);
+}
+
+test "mistral5 RaggedWarmKey deduplicates identical FC shapes and respects capacity" {
+    var keys: [2]RaggedWarmKey = undefined;
+    var count: usize = 0;
+    const a: RaggedWarmKey = .{ .l = 1536, .max_h = 4096, .topk = 10, .clamp_bits = @bitCast(@as(f32, 16.0)) };
+    const b: RaggedWarmKey = .{ .l = 1536, .max_h = 7168, .topk = 10, .clamp_bits = @bitCast(@as(f32, 16.0)) };
+    const c: RaggedWarmKey = .{ .l = 1536, .max_h = 4000, .topk = 10, .clamp_bits = @bitCast(@as(f32, 16.0)) };
+    try std.testing.expect(addUniqueRaggedWarmKey(&keys, &count, a));
+    try std.testing.expect(!addUniqueRaggedWarmKey(&keys, &count, a));
+    try std.testing.expect(addUniqueRaggedWarmKey(&keys, &count, b));
+    try std.testing.expect(!addUniqueRaggedWarmKey(&keys, &count, b));
+    try std.testing.expect(!addUniqueRaggedWarmKey(&keys, &count, c));
+    try std.testing.expectEqual(@as(usize, 2), count);
+    try std.testing.expectEqual(@as(c_int, 4096), keys[0].max_h);
+    try std.testing.expectEqual(@as(c_int, 7168), keys[1].max_h);
+
+    var full_keys: [config.max_blocks + 1]RaggedWarmKey = undefined;
+    var full_count: usize = 0;
+    for (0..config.max_blocks + 1) |i| {
+        const k: RaggedWarmKey = .{
+            .l = 1536,
+            .max_h = @intCast(32 * (i + 1)),
+            .topk = 10,
+            .clamp_bits = @bitCast(@as(f32, 16.0)),
+        };
+        try std.testing.expect(addUniqueRaggedWarmKey(&full_keys, &full_count, k));
+        try std.testing.expect(!addUniqueRaggedWarmKey(&full_keys, &full_count, k));
+    }
+    try std.testing.expectEqual(@as(usize, config.max_blocks + 1), full_count);
+    try std.testing.expect(full_count > 64);
+}
+
+test "mistral5 warmNonNaxLatePipelines precompiles FAST6-G1 bm1_nr2 with zero late compiles" {
+    try api.requireGpu();
+    const device = @import("sushi_device");
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const s = api.stream();
+    const scope = api.enter(s);
+    defer scope.end();
+
+    const dev_scope = device.withProfile(device.simdOnly());
+    defer dev_scope.end();
+
+    const a = std.testing.allocator;
+    var c = try config.Config.parseParamsJson(a, @import("mistral5_fixtures.zig").config);
+    defer c.deinit(a);
+    c.n_blocks = 0;
+    c.n_sublayers = 0;
+    c.vocab_size = 12288;
+
+    try warmNonNaxLatePipelines(s, &c, true, true);
+
+    const fast6 = @import("../fast6_dense.zig");
+    const dw = try api.zeros(&.{ 12288, 26 }, .int32);
+    defer api.free(dw);
+    const dsc = try api.zeros(&.{ 1, 12288 }, .float32);
+    defer api.free(dsc);
+    const x = try api.zeros(&.{ 1, 128 }, .bfloat16);
+    defer api.free(x);
+
+    const before = api.engine.pipelinesMade().count;
+    const y_f32 = try fast6.linearF32Out(s, x, dw, dsc);
+    defer api.free(y_f32);
+    const y_bf = try fast6.linear(s, x, dw, dsc);
+    defer api.free(y_bf);
+    try api.evalAll(&.{ y_f32, y_bf });
+    try std.testing.expectEqual(before, api.engine.pipelinesMade().count);
 }

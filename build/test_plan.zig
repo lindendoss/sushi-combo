@@ -127,7 +127,7 @@ pub const PlannedStep = struct {
 
 pub const host_buckets = [_]HostBucket{
     .{ .name = "test-host-text", .root = "src/tests_host_text.zig", .needs_engine_deps = false, .compile_gib = 3 },
-    .{ .name = "test-host-bills", .root = "src/tests_host_bills.zig", .has_arch_bills = true, .compile_gib = 6 },
+    .{ .name = "test-host-bills", .root = "src/tests_host_bills.zig", .has_arch_bills = true, .compile_gib = 9 },
     .{ .name = "test-host-core", .root = "src/tests_host_core.zig", .needs_version = true, .needs_webui = true, .compile_gib = 5 },
 };
 
@@ -734,7 +734,7 @@ pub fn dirMatchesUserFilter(b: *std.Build, rel_dir: []const u8, user: []const []
 }
 
 pub fn encoderMatchesUserFilter(b: *std.Build, user: []const []const u8) bool {
-    return dirMatchesUserFilter(b, "src/encoder", user);
+    return dirMatchesUserFilter(b, "src/bento", user);
 }
 
 /// Plans all run steps for one MLX domain from its manifest file list (zero full-repo scanning).

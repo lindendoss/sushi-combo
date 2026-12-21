@@ -94,10 +94,10 @@ fn bytesTotalPart(allocator: std.mem.Allocator, total: ?u64) ![]u8 {
 }
 
 pub fn streamingRowPart(buf: []u8, candidate: bool, required: bool, ssd_budget_gb: u32) []const u8 {
-    return streamingRowPartWith(buf, candidate, required, 0, ssd_budget_gb);
+    return streamingRowPartWith(buf, candidate, required, 0, 0, ssd_budget_gb);
 }
 
-pub fn streamingRowPartWith(buf: []u8, candidate: bool, required: bool, memory_budget_tenths: u32, ssd_budget_gb: u32) []const u8 {
+pub fn streamingRowPartWith(buf: []u8, candidate: bool, required: bool, memory_budget_tenths: u32, weight_budget_tenths: u32, ssd_budget_gb: u32) []const u8 {
     if (!candidate) return "";
     const head = if (required) ",\"streaming\":true,\"streaming_required\":true" else ",\"streaming\":true";
     var w = std.Io.Writer.fixed(buf);
@@ -105,6 +105,10 @@ pub fn streamingRowPartWith(buf: []u8, candidate: bool, required: bool, memory_b
     if (memory_budget_tenths > 0) {
         var mbuf: [16]u8 = undefined;
         w.print(",\"memory_budget_gb\":{s}", .{bills_refusal.formatTenthsGb(&mbuf, memory_budget_tenths)}) catch return head;
+    }
+    if (weight_budget_tenths > 0) {
+        var wbuf: [16]u8 = undefined;
+        w.print(",\"weight_budget_gb\":{s}", .{bills_refusal.formatTenthsGb(&wbuf, weight_budget_tenths)}) catch return head;
     }
     if (ssd_budget_gb > 0) {
         w.print(",\"ssd_budget_gb\":{d}", .{ssd_budget_gb}) catch return head;
@@ -369,6 +373,99 @@ test "a streaming row carries the marker and its ssd budget at top level" {
     try std.testing.expectEqualStrings(",\"streaming\":true,\"streaming_required\":true,\"ssd_budget_gb\":60", streamingRowPart(&buf, true, true, 60));
 }
 
+test "v2 deprecation: /v1/models rows mark retiring archs and MLX-only formats while leaving kept Cooler models unmarked" {
+    const t = std.testing;
+    const io = t.io;
+    const reg = @import("arch/registry.zig");
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var chat_cfg = chat_mod.ChatConfig{ .chat_template = "", .bos_token = null, .eos_token = null, .add_bos_token = false, .allocator = t.allocator };
+
+    inline for (comptime std.meta.tags(reg.Tag)) |tag| {
+        const mt = reg.Mod(tag).model_types[0];
+        var sub = try tmp.dir.createDirPathOpen(io, mt, .{});
+        defer sub.close(io);
+        var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const path_len = try sub.realPath(io, &path_buf);
+        const path = path_buf[0..path_len];
+        const stq_json = try std.fmt.allocPrint(
+            t.allocator,
+            "{{\"model_type\":\"{s}\",\"expert_quant\":{{\"format\":\"stq\",\"k\":4,\"codebook\":\"spec1\",\"window\":15,\"codebook_table\":\"spec1-w15\",\"codebook_digest\":\"37f72431\"}}}}",
+            .{mt},
+        );
+        defer t.allocator.free(stq_json);
+        try sub.writeFile(io, .{ .sub_path = "config.json", .data = stq_json });
+
+        var entry = model_registry_mod.LoadedModel{
+            .allocator = t.allocator,
+            .id = mt,
+            .path = path,
+            .bytes_on_disk = 0,
+            .arch_hint = .static(mt),
+            .config = null,
+            .weights = null,
+            .handle = null,
+            .tokenizer = null,
+            .chat_config = null,
+            .vision_encoder = null,
+            .drafter_path = "",
+            .drafter_block_size = 0,
+            .prefix_cache = null,
+            .refcount = std.atomic.Value(u32).init(0),
+            .last_used_ns = 0,
+            .bytes_resident = 0,
+            .state = .unloaded,
+            .error_name = null,
+        };
+        const stub_row = try renderModelEntry(t.allocator, io, &entry);
+        defer t.allocator.free(stub_row);
+        const want_dep = comptime reg.deprecatedInV2(tag);
+        try t.expectEqual(want_dep, std.mem.indexOf(u8, stub_row, "\"deprecated_in_v2\":true") != null);
+        if (want_dep) try t.expect(std.mem.indexOf(u8, stub_row, "sushi@1") != null);
+
+        var cfg: model_mod.ModelConfig = .{ .model_type = mt, .expert_layout = .exl3_k4, .expert_quant_codebook = .spec1, .cooler = .{ .for_test = true } };
+        entry.config = &cfg;
+        entry.chat_config = &chat_cfg;
+        entry.state = .ready;
+        const ready_row = try renderModelEntry(t.allocator, io, &entry);
+        defer t.allocator.free(ready_row);
+        try t.expectEqual(want_dep, std.mem.indexOf(u8, ready_row, "\"deprecated_in_v2\":true") != null);
+
+        if (comptime !want_dep and arch_config.coolerOptOut(tag) != null) {
+            cfg.cooler.ask = .flag;
+            const flag_row = try renderModelEntry(t.allocator, io, &entry);
+            defer t.allocator.free(flag_row);
+            try t.expect(std.mem.indexOf(u8, flag_row, "\"deprecated_in_v2\":true") != null);
+            try t.expect(std.mem.indexOf(u8, flag_row, "sushi@1") != null);
+
+            cfg.cooler.ask = .none;
+            cfg.expert_layout = .quantized_split;
+            cfg.quant_bits = 4;
+            if (reg.Mod(tag).coolerGap(&cfg) != null) {
+                const gap_ready = try renderModelEntry(t.allocator, io, &entry);
+                defer t.allocator.free(gap_ready);
+                try t.expect(std.mem.indexOf(u8, gap_ready, "\"deprecated_in_v2\":true") != null);
+
+                const affine_sub_name = mt ++ "_affine";
+                var affine_sub = try tmp.dir.createDirPathOpen(io, affine_sub_name, .{});
+                defer affine_sub.close(io);
+                var affine_path_buf: [std.fs.max_path_bytes]u8 = undefined;
+                const affine_path_len = try affine_sub.realPath(io, &affine_path_buf);
+                const affine_json = try std.fmt.allocPrint(t.allocator, "{{\"model_type\":\"{s}\",\"quantization\":{{\"bits\":4,\"group_size\":64}}}}", .{mt});
+                defer t.allocator.free(affine_json);
+                try affine_sub.writeFile(io, .{ .sub_path = "config.json", .data = affine_json });
+                entry.path = affine_path_buf[0..affine_path_len];
+                entry.config = null;
+                entry.chat_config = null;
+                entry.state = .unloaded;
+                const gap_stub = try renderModelEntry(t.allocator, io, &entry);
+                defer t.allocator.free(gap_stub);
+                try t.expect(std.mem.indexOf(u8, gap_stub, "\"deprecated_in_v2\":true") != null);
+            }
+        }
+    }
+}
+
 /// Render the JSON metadata fragment for one entry. For `.ready` entries
 /// Capability flags for a READY registry entry, kept as plain booleans so the
 /// JSON assembly below is hermetically testable without a LoadedModel.
@@ -444,6 +541,7 @@ const ModelRowSnapshot = union(enum) {
         defaults_str: []const u8,
         pack_revision_str: []const u8,
         from_hf_cache: bool = false,
+        deprecation_notice: ?[]const u8 = null,
         loop_props: LoopProps = .{},
     };
 
@@ -515,16 +613,23 @@ const ModelRowSnapshot = union(enum) {
             });
             const pack_revision_str = try packRevisionJson(arena, config);
 
-            var streaming_buf: [128]u8 = undefined;
+            var streaming_buf: [160]u8 = undefined;
             const row_memory_tenths: u32 = if (config.expert_memory_budget_tenths > 0) config.expert_memory_budget_tenths else config.overrides.memory_budget_tenths;
+            const row_weight_tenths: u32 = if (config.expert_weight_budget_tenths > 0) config.expert_weight_budget_tenths else config.overrides.weight_budget_tenths;
             const streaming_part = try arena.dupe(u8, streamingRowPartWith(
                 &streaming_buf,
                 config.expert_streaming or config.expertStreamingRequired(),
                 config.expertStreamingRequired(),
                 row_memory_tenths,
-                if (row_memory_tenths > 0) 0 else streaming_budget.rowSsdBudgetGb(config.expert_ssd_budget_bytes, config.overrides.ssd_budget_gb),
+                row_weight_tenths,
+                if (row_memory_tenths > 0 or row_weight_tenths > 0) 0 else streaming_budget.rowSsdBudgetGb(config.expert_ssd_budget_bytes, config.overrides.ssd_budget_gb),
             ));
             const kv_info = bills_policy.kvCacheFor(config);
+            var dep_buf: [384]u8 = undefined;
+            const deprecation_notice: ?[]const u8 = if (cooler_side.v2DeprecationNotice(&dep_buf, config)) |msg|
+                try arena.dupe(u8, msg)
+            else
+                null;
             return .{ .ready = .{
                 .path = try arena.dupe(u8, entry.path),
                 .model_id = model_id,
@@ -557,6 +662,7 @@ const ModelRowSnapshot = union(enum) {
                 .defaults_str = defaults_str,
                 .pack_revision_str = pack_revision_str,
                 .from_hf_cache = entry.from_hf_cache,
+                .deprecation_notice = deprecation_notice,
                 .loop_props = loopPropsFor(config),
             } };
         }
@@ -614,6 +720,11 @@ fn renderModelSnapshot(
             // Only a row that has not loaded its MTP head asks the disk whether the pack ships one.
             const pack_tail = try std.fmt.allocPrint(allocator, "{s},{s}{s},\"loop\":{s}", .{ s.pack_revision_str, s.defaults_str, pack_update_part, loop_json });
             defer allocator.free(pack_tail);
+            const streaming_dep_part: []const u8 = if (s.deprecation_notice) |msg|
+                try std.fmt.allocPrint(allocator, "{s},\"deprecated_in_v2\":true,\"deprecation_notice\":{f}", .{ s.streaming_part, json_text.Str{ .s = msg } })
+            else
+                s.streaming_part;
+            defer if (s.deprecation_notice != null) allocator.free(streaming_dep_part);
             return std.fmt.allocPrint(allocator,
                 \\{{"id":{f},"object":"model","created":{d},"owned_by":"sushi","loaded":true,"state":"ready","bytes_resident":{d},"bytes_on_disk":{s},"bytes_linked":{s},"context_length":{s},"max_model_len":{s}{s},"batched_decode":{s},"capabilities":{s}{s},"input_modalities":{s},"meta":{{"architecture":{f},"engine":"{s}","vocab_size":{d},"hidden_size":{d},"num_layers":{d},"quantization":{f},"context_length":{s},"model_max_tokens":{d},"is_moe":{s},"drafter_loaded":{s},"drafter_path":{s},"mtp_loaded":{s},"mtp_available":{s},"kv_quant":"{s}","kv_cache":{{"scheme":"{s}","source":"{s}"}},"gen_temperature":{s},"gen_top_p":{s},"gen_top_k":{s},"pack_revision":{s}}}}}
             , .{
@@ -624,7 +735,7 @@ fn renderModelSnapshot(
                 s.linked_part,
                 s.ctx_str,
                 s.ctx_str,
-                s.streaming_part,
+                streaming_dep_part,
                 if (s.batched_decode) "true" else "false",
                 s.caps,
                 s.efforts_part,
@@ -687,22 +798,26 @@ fn renderModelSnapshot(
                 streaming_geometry,
                 streaming_precheck and s.streaming_index_complete,
             );
-            var streaming_buf: [128]u8 = undefined;
+            var streaming_buf: [160]u8 = undefined;
             const effective_arch = if (s.arch_hint.len > 0) s.arch_hint else sm.modelType();
             const stub_override: model_settings.Override = if (shared_settings) |settings|
                 settings.lookup(s.path)
-            else if (streaming_candidate or arch_flags.archDeclaresLoop(effective_arch)) blk: {
+            else if (streaming_candidate or arch_flags.archDeclaresLoop(effective_arch) or arch_config.hasCoolerOptOutType(effective_arch)) blk: {
                 var path_buf: [std.fs.max_path_bytes]u8 = undefined;
                 const settings_path = if (server_state.global_registry) |r| r.settings_path orelse model_settings.defaultPath(&path_buf) else model_settings.defaultPath(&path_buf);
                 var settings = model_settings.load(allocator, io, settings_path);
                 defer settings.deinit();
                 break :blk settings.lookup(s.path);
             } else .{};
-            const stub_budgets: struct { mem_tenths: u32 = 0, ssd_gb: u32 = 0 } = if (streaming_candidate)
-                .{ .mem_tenths = stub_override.memory_budget_gb orelse 0, .ssd_gb = stub_override.ssd_budget_gb orelse 0 }
+            const stub_budgets: struct { mem_tenths: u32 = 0, weight_tenths: u32 = 0, ssd_gb: u32 = 0 } = if (streaming_candidate)
+                .{
+                    .mem_tenths = stub_override.memory_budget_gb orelse 0,
+                    .weight_tenths = stub_override.weight_budget_gb orelse 0,
+                    .ssd_gb = stub_override.ssd_budget_gb orelse 0,
+                }
             else
                 .{};
-            const streaming_part = streamingRowPartWith(&streaming_buf, streaming_candidate, streaming_required, stub_budgets.mem_tenths, stub_budgets.ssd_gb);
+            const streaming_part = streamingRowPartWith(&streaming_buf, streaming_candidate, streaming_required, stub_budgets.mem_tenths, stub_budgets.weight_tenths, stub_budgets.ssd_gb);
 
             const strip_vision = streaming_required and !(arch_config.factsOfType(s.arch_hint) orelse arch_config.Facts{}).vision_on_streamed;
             const caps_part: []const u8 = blk: {
@@ -798,9 +913,30 @@ fn renderModelSnapshot(
             const stub_loop_json = try loopPropsJson(allocator, stub_loop);
             defer allocator.free(stub_loop_json);
 
+            const stub_cooler_off: bool = blk: {
+                const stub_cfg: model_mod.ModelConfig = .{ .model_type = effective_arch };
+                break :blk arch_flags.coolerSettingOf(&stub_cfg, stub_override) == false;
+            };
+            var stub_dep_buf: [384]u8 = undefined;
+            const stub_dep_part: []const u8 = if (cooler_side.stubV2DeprecationNotice(&stub_dep_buf, effective_arch, .{
+                .found = sm.found,
+                .quant_bits = sm.quant_bits,
+                .expert_quant_present = sm.expert_quant_present,
+                .expert_quant_codebook = sm.expert_quant_codebook,
+                .trunk_quant_present = sm.trunk_quant_present,
+                .trunk_quant_codebook = sm.trunk_quant_codebook,
+                .mtp_quant_present = sm.mtp_quant_present,
+                .mtp_quant_codebook = sm.mtp_quant_codebook,
+                .cooler_setting_off = stub_cooler_off,
+            })) |msg|
+                try std.fmt.allocPrint(allocator, ",\"deprecated_in_v2\":true,\"deprecation_notice\":{f}", .{json_text.Str{ .s = msg }})
+            else
+                &[_]u8{};
+            defer if (stub_dep_part.len > 0) allocator.free(stub_dep_part);
+
             return std.fmt.allocPrint(allocator,
-                \\{{"id":{f},"object":"model","created":0,"owned_by":"sushi","loaded":false,"state":"{s}","bytes_resident":0,"bytes_on_disk":{s},"bytes_linked":{d}{s}{s}{s}{s}{s}{s}{s},"meta":{{{s}{s}{s}"bytes_on_disk":{s},"loop":{s}}}}}
-            , .{ json_text.Str{ .s = s.id }, state_str, bytes_on_disk_str, s.bytes_linked, bytes_total_part, streaming_part, err_part, top_ctx_part, caps_part, efforts_part, mods_part, arch_part, engine_part, dims_part, bytes_on_disk_str, stub_loop_json });
+                \\{{"id":{f},"object":"model","created":0,"owned_by":"sushi","loaded":false,"state":"{s}","bytes_resident":0,"bytes_on_disk":{s},"bytes_linked":{d}{s}{s}{s}{s}{s}{s}{s}{s},"meta":{{{s}{s}{s}"bytes_on_disk":{s},"loop":{s}}}}}
+            , .{ json_text.Str{ .s = s.id }, state_str, bytes_on_disk_str, s.bytes_linked, bytes_total_part, streaming_part, stub_dep_part, err_part, top_ctx_part, caps_part, efforts_part, mods_part, arch_part, engine_part, dims_part, bytes_on_disk_str, stub_loop_json });
         },
     }
 }
@@ -990,15 +1126,18 @@ fn estimateForPreview(
     const on_ledger = bills_ledger.ledgerArch(&probe_cfg);
 
     const sch_mem_tenths: u32 = if (server_state.global_scheduler) |sch| sch.memory_budget_tenths else 0;
+    const sch_weight_tenths: u32 = if (server_state.global_scheduler) |sch| sch.weight_budget_tenths else 0;
     const sch_ssd_bytes: u64 = if (server_state.global_scheduler) |sch| sch.ssd_budget_bytes else 0;
     const supports_streaming = expert_quant.isExpertStreamingArch(effective_arch) and streaming_index_complete;
-    const budget = streaming_budget.resolveBudget(
+    const budget = streaming_budget.resolveBudgetDual(
         sch_mem_tenths,
+        sch_weight_tenths,
         sch_ssd_bytes,
         o.memory_budget_gb orelse 0,
+        o.weight_budget_gb orelse 0,
         o.ssd_budget_gb orelse 0,
         supports_streaming,
-    );
+    ) catch streaming_budget.SsdBudgetChoice{ .bytes = 0, .origin = .none, .setting_ignored = false };
     var parsed_cfg_opt: ?model_mod.ModelConfig = null;
     defer if (parsed_cfg_opt) |*c| c.deinit(allocator);
     const kv_offload_check = server_state.activeKvOffloadMode().value == .on and arch_kv_offload.archDeclared(effective_arch);
@@ -1682,6 +1821,8 @@ const PropsSettings = struct {
     prefix_cache_ram_enabled: bool = true,
     /// The byte figures are a streamed load's (0 resident or off).
     vision: struct { loaded: bool = false, source: []const u8 = "default", tower_bytes: u64 = 0, encode_bytes: u64 = 0 } = .{},
+    memory_budget_tenths: u32 = 0,
+    weight_budget_tenths: u32 = 0,
     loop: LoopProps = .{},
 };
 
@@ -1725,6 +1866,8 @@ fn mlxPropsSettings(lm: *LoadedModel) PropsSettings {
             .tower_bytes = config.expert_vision_tower_bytes,
             .encode_bytes = config.expert_vision_encode_bytes,
         },
+        .memory_budget_tenths = if (config.expert_memory_budget_tenths > 0) config.expert_memory_budget_tenths else config.overrides.memory_budget_tenths,
+        .weight_budget_tenths = if (config.expert_weight_budget_tenths > 0) config.expert_weight_budget_tenths else config.overrides.weight_budget_tenths,
         .loop = loopPropsFor(config),
     };
 }
@@ -1754,7 +1897,17 @@ pub fn settingsPropsJson(allocator: std.mem.Allocator, st: PropsSettings) ![]u8 
     defer allocator.free(vision);
     const loop_json = try loopPropsJson(allocator, st.loop);
     defer allocator.free(loop_json);
-    return std.fmt.allocPrint(allocator, ",\"settings\":{{\"version\":{f},\"engine\":{f},\"kv_quant\":{f},\"kv_cache\":{{\"scheme\":{f},\"source\":{f}}},\"prefill_chunk\":{d},\"mtp\":{{\"loaded\":{},\"default_on\":{},\"source\":{f},\"depth\":{d},\"depth_source\":{f},\"adaptive\":{},\"max_ctx\":{d}}},\"drafter\":{f},\"max_concurrent\":{d},\"max_kv_tokens\":{d},\"reserved_tokens\":{d},\"prefill_decode_share\":{d},\"prefix_cache\":{{\"ram_enabled\":{},\"mem_bytes\":{d},\"disk_bytes\":{d},\"disk_used_bytes\":{d},\"disk_written_bytes\":{d},\"disk_entries\":{d}{s}}},\"vision\":{s},\"loop\":{s}}}", .{
+    var budget_buf: [80]u8 = undefined;
+    var bw = std.Io.Writer.fixed(&budget_buf);
+    if (st.memory_budget_tenths > 0) {
+        var mbuf: [16]u8 = undefined;
+        bw.print(",\"memory_budget_gb\":{s}", .{bills_refusal.formatTenthsGb(&mbuf, st.memory_budget_tenths)}) catch {};
+    }
+    if (st.weight_budget_tenths > 0) {
+        var wbuf: [16]u8 = undefined;
+        bw.print(",\"weight_budget_gb\":{s}", .{bills_refusal.formatTenthsGb(&wbuf, st.weight_budget_tenths)}) catch {};
+    }
+    return std.fmt.allocPrint(allocator, ",\"settings\":{{\"version\":{f},\"engine\":{f},\"kv_quant\":{f},\"kv_cache\":{{\"scheme\":{f},\"source\":{f}}},\"prefill_chunk\":{d},\"mtp\":{{\"loaded\":{},\"default_on\":{},\"source\":{f},\"depth\":{d},\"depth_source\":{f},\"adaptive\":{},\"max_ctx\":{d}}},\"drafter\":{f},\"max_concurrent\":{d},\"max_kv_tokens\":{d},\"reserved_tokens\":{d},\"prefill_decode_share\":{d},\"prefix_cache\":{{\"ram_enabled\":{},\"mem_bytes\":{d},\"disk_bytes\":{d},\"disk_used_bytes\":{d},\"disk_written_bytes\":{d},\"disk_entries\":{d}{s}}},\"vision\":{s},\"loop\":{s}{s}}}", .{
         js(version_mod.current),            js(st.engine),
         js(st.kv_quant),                    js(st.kv_cache.label()),
         js(st.kv_cache.sourceName()),       st.prefill_chunk,
@@ -1768,7 +1921,7 @@ pub fn settingsPropsJson(allocator: std.mem.Allocator, st: PropsSettings) ![]u8 
         st.prefix_cache_disk_bytes,         st.prefix_cache_disk_used_bytes,
         st.prefix_cache_disk_written_bytes, st.prefix_cache_disk_entries,
         st.prefix_cache_volume_json,        vision,
-        loop_json,
+        loop_json,                          bw.buffered(),
     });
 }
 
@@ -2626,21 +2779,79 @@ test "models row: meta.pack_update appears only for a pack with a newer publishe
     try t.expect(std.mem.indexOf(u8, after, "pack_update") == null);
 }
 
-test "models_api: streamingRowPartWith emits memory_budget_gb with 1 decimal digit when set" {
+test "models_api: streamingRowPartWith emits memory_budget_gb and weight_budget_gb cleanly" {
     const t = std.testing;
     var buf: [160]u8 = undefined;
     try t.expectEqualStrings(
-        ",\"streaming\":true,\"memory_budget_gb\":45.5,\"ssd_budget_gb\":40",
-        streamingRowPartWith(&buf, true, false, 455, 40),
+        ",\"streaming\":true,\"memory_budget_gb\":45.5,\"weight_budget_gb\":40.5,\"ssd_budget_gb\":40",
+        streamingRowPartWith(&buf, true, false, 455, 405, 40),
     );
     try t.expectEqualStrings(
-        ",\"streaming\":true,\"streaming_required\":true,\"memory_budget_gb\":46",
-        streamingRowPartWith(&buf, true, true, 460, 0),
+        ",\"streaming\":true,\"streaming_required\":true,\"memory_budget_gb\":46,\"weight_budget_gb\":40",
+        streamingRowPartWith(&buf, true, true, 460, 400, 0),
     );
     try t.expectEqualStrings(
         ",\"streaming\":true,\"ssd_budget_gb\":41",
-        streamingRowPartWith(&buf, true, false, 0, 41),
+        streamingRowPartWith(&buf, true, false, 0, 0, 41),
     );
+    const props = try settingsPropsJson(t.allocator, .{
+        .engine = "sushi-cooler",
+        .kv_quant = "8",
+        .prefill_chunk = 2048,
+        .mtp_loaded = false,
+        .mtp_default_on = false,
+        .mtp_depth = 0,
+        .mtp_adaptive = false,
+        .max_mtp_ctx = 0,
+        .drafter = "none",
+        .max_concurrent = 1,
+        .prefix_cache_mem_bytes = 0,
+        .prefix_cache_disk_bytes = 0,
+        .memory_budget_tenths = 530,
+        .weight_budget_tenths = 405,
+    });
+    defer t.allocator.free(props);
+    try t.expect(std.mem.indexOf(u8, props, ",\"memory_budget_gb\":53,\"weight_budget_gb\":40.5}") != null);
+
+    // P2-1: ready model loaded with --memory-budget-gb 53 only (solved expert_ssd_budget_bytes > 0) must NOT emit "ssd_budget_gb".
+    var cfg = model_mod.ModelConfig{ .model_type = "qwen4_exp" };
+    cfg.expert_streaming = true;
+    cfg.expert_memory_budget_tenths = 530;
+    cfg.expert_weight_budget_tenths = 0;
+    cfg.expert_ssd_budget_bytes = 42 << 30;
+    var chat_cfg = chat_mod.ChatConfig{
+        .chat_template = "",
+        .bos_token = null,
+        .eos_token = null,
+        .add_bos_token = false,
+        .allocator = t.allocator,
+    };
+    var entry = model_registry_mod.LoadedModel{
+        .allocator = t.allocator,
+        .id = "qwen-mem-only",
+        .path = "/tmp/qwen-mem-only",
+        .bytes_on_disk = 96 << 30,
+        .arch_hint = .static("qwen4_exp"),
+        .config = &cfg,
+        .weights = null,
+        .handle = null,
+        .tokenizer = null,
+        .chat_config = &chat_cfg,
+        .vision_encoder = null,
+        .drafter_path = "",
+        .drafter_block_size = 0,
+        .prefix_cache = null,
+        .refcount = std.atomic.Value(u32).init(0),
+        .last_used_ns = 0,
+        .bytes_resident = 42 << 30,
+        .state = .ready,
+        .error_name = null,
+    };
+    const row_json = try renderModelEntry(t.allocator, t.io, &entry);
+    defer t.allocator.free(row_json);
+    try t.expect(std.mem.indexOf(u8, row_json, "\"memory_budget_gb\":53") != null);
+    try t.expect(std.mem.indexOf(u8, row_json, "\"ssd_budget_gb\"") == null);
+    try t.expect(std.mem.indexOf(u8, row_json, "\"weight_budget_gb\"") == null);
 }
 
 test "models_api: renderLoadPreviewEntry emits valid JSON for donor cede, unload, and pinned refusal" {

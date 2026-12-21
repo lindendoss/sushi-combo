@@ -26,7 +26,7 @@ const all_domain = "sushi-engine-all-v1\x00";
 /// dispatch, function-constant specialization, or D97 static-bill arena planning.
 pub const excluded_top_dirs = [_][]const u8{
     "assets",
-    "encoder",
+    "bento",
     "exl3_ubench",
     "fixtures",
     "litegpu",
@@ -576,9 +576,9 @@ fn planDigest(tree: *const TreeHashes, knobs: BuildKnobs, index: usize) [64]u8 {
 // value (e.g. a parsed tile size) must be hashed until the module is re-audited.
 const embedded_metal = [_]struct { []const u8, []const u8 }{
     .{ "exl3/project_rows_source.zig", "d19aed2c502b3416e46b2476629f6364b654f61ec1fc0175f32accd39a24a19e" },
-    .{ "exl3/kernels_source_i8.zig", "6d8f4001e4044dc7622ccef2c52d4e983a44fb7c92f3ef09d0848500a0772394" },
-    .{ "exl3/rate_groups_kernels.zig", "e00d99fcdec8558c10eb5dadcad169e10c4cacd82c989e3bce81602cf10fe3c4" },
-    .{ "tensor/metallib_exl3_rg.zig", "992babdf1b89ab4a011796f478a4d434d0d3134f71373bb0eca1578f4ac8fe6c" },
+    .{ "exl3/kernels_source_i8.zig", "e2b40ac9923ae9081d0638e8dff21780a9cdd6f9750b6029f35bf90338d58ce5" },
+    .{ "exl3/rate_groups_kernels.zig", "cf4b9c47b0fe8777703731ac4d950ef0a64026c398c5c57db2aca270c242812d" },
+    .{ "tensor/metallib_exl3_rg.zig", "e72506f7af3d695cc96c455da2b72b5618c08fd500b58a31ed03c322636ffe83" },
 };
 
 fn hashHostFile(host: *Sha256, rel: []const u8, bytes: []u8) void {

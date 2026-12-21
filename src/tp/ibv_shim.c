@@ -504,6 +504,64 @@ void ibv_shim_bf16_sum4_sw(const uint16_t* a, const uint16_t* b, const uint16_t*
     }
 }
 
+// Rank order a+b, then +c, rounding to bf16 after each add (bit-exact with allReduceDirect for TP=3).
+static __attribute__((target("arch=armv8.6-a"), noinline))
+void bf16_sum3_hw(const uint16_t* a, const uint16_t* b, const uint16_t* c, uint16_t* out, size_t n) {
+    size_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        const bfloat16x8_t a0 = vreinterpretq_bf16_u16(vld1q_u16(a + i));
+        const bfloat16x8_t a1 = vreinterpretq_bf16_u16(vld1q_u16(a + i + 8));
+        const bfloat16x8_t b0 = vreinterpretq_bf16_u16(vld1q_u16(b + i));
+        const bfloat16x8_t b1 = vreinterpretq_bf16_u16(vld1q_u16(b + i + 8));
+        const bfloat16x8_t c0 = vreinterpretq_bf16_u16(vld1q_u16(c + i));
+        const bfloat16x8_t c1 = vreinterpretq_bf16_u16(vld1q_u16(c + i + 8));
+
+        const bfloat16x8_t ab0 = vcvtq_high_bf16_f32(
+            vcvtq_low_bf16_f32(vaddq_f32(vcvtq_low_f32_bf16(a0), vcvtq_low_f32_bf16(b0))),
+            vaddq_f32(vcvtq_high_f32_bf16(a0), vcvtq_high_f32_bf16(b0)));
+        const bfloat16x8_t ab1 = vcvtq_high_bf16_f32(
+            vcvtq_low_bf16_f32(vaddq_f32(vcvtq_low_f32_bf16(a1), vcvtq_low_f32_bf16(b1))),
+            vaddq_f32(vcvtq_high_f32_bf16(a1), vcvtq_high_f32_bf16(b1)));
+
+        const bfloat16x8_t r0 = vcvtq_high_bf16_f32(
+            vcvtq_low_bf16_f32(vaddq_f32(vcvtq_low_f32_bf16(ab0), vcvtq_low_f32_bf16(c0))),
+            vaddq_f32(vcvtq_high_f32_bf16(ab0), vcvtq_high_f32_bf16(c0)));
+        const bfloat16x8_t r1 = vcvtq_high_bf16_f32(
+            vcvtq_low_bf16_f32(vaddq_f32(vcvtq_low_f32_bf16(ab1), vcvtq_low_f32_bf16(c1))),
+            vaddq_f32(vcvtq_high_f32_bf16(ab1), vcvtq_high_f32_bf16(c1)));
+
+        vst1q_u16(out + i, vreinterpretq_u16_bf16(r0));
+        vst1q_u16(out + i + 8, vreinterpretq_u16_bf16(r1));
+    }
+    for (; i + 4 <= n; i += 4) {
+        const float32x4_t x = vcvt_f32_bf16(vreinterpret_bf16_u16(vld1_u16(a + i)));
+        const float32x4_t y = vcvt_f32_bf16(vreinterpret_bf16_u16(vld1_u16(b + i)));
+        const float32x4_t z = vcvt_f32_bf16(vreinterpret_bf16_u16(vld1_u16(c + i)));
+        const bfloat16x4_t xy = vcvt_bf16_f32(vaddq_f32(x, y));
+        vst1_u16(out + i, vreinterpret_u16_bf16(vcvt_bf16_f32(vaddq_f32(vcvt_f32_bf16(xy), z))));
+    }
+    for (; i < n; i++) {
+        const __bf16 xy = ((const __bf16*)a)[i] + ((const __bf16*)b)[i];
+        ((__bf16*)out)[i] = xy + ((const __bf16*)c)[i];
+    }
+}
+
+__attribute__((noinline))
+void ibv_shim_bf16_sum3_sw(const uint16_t* a, const uint16_t* b, const uint16_t* c, uint16_t* out, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        const uint16_t xy = f32_to_bf16_sw(bf16_to_f32_sw(a[i]) + bf16_to_f32_sw(b[i]));
+        out[i] = f32_to_bf16_sw(bf16_to_f32_sw(xy) + bf16_to_f32_sw(c[i]));
+    }
+}
+
+void ibv_shim_bf16_sum3(const uint16_t* a, const uint16_t* b, const uint16_t* c, uint16_t* out, size_t n) {
+    if (ibv_shim_has_bf16()) {
+        bf16_sum3_hw(a, b, c, out, n);
+    } else {
+        ibv_shim_bf16_sum3_sw(a, b, c, out, n);
+    }
+}
+
 void ibv_shim_bf16_sum4(const uint16_t* a, const uint16_t* b, const uint16_t* c, const uint16_t* d, uint16_t* out, size_t n) {
     if (ibv_shim_has_bf16()) {
         bf16_sum4_hw(a, b, c, d, out, n);

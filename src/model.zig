@@ -12,6 +12,7 @@ const flag_value = @import("flag_value.zig");
 const model_settings_mod = @import("model_settings.zig");
 const effort_mod = @import("effort.zig");
 const prefix_policy = @import("prefix_policy.zig");
+const prefetch_plan = @import("prefetch_plan.zig");
 const loop_spec = @import("loop_spec.zig");
 const arch_config = @import("arch/config.zig");
 const registry = @import("arch/registry.zig");
@@ -30,8 +31,10 @@ pub fn parseQwenGdn(value: []const u8) ?bool {
 /// `parseConfig` copies it into every load's config.
 pub var drop_expert: u16 = 0;
 
-/// `--ssd-prefetch`: the percent of the SSD's read rate the expert prefetch may spend; null = not given.
-pub var ssd_prefetch: ?u8 = null;
+/// `--ssd-prefetch`: the percent of the SSD's read rate the expert prefetch may spend, or `auto`
+/// for the prefetch credit that adapts its percent to observed claim outcomes
+/// (start `prefetch_plan.auto_start_pct`, range 10..100); null = not given.
+pub var ssd_prefetch: ?SsdPrefetchMode = null;
 pub var engram_flags: flag_value.TableCacheFlags = .{};
 
 pub const default_ssd_prefetch: u8 = 0;
@@ -45,6 +48,15 @@ pub fn parseSsdPrefetch(value: []const u8) ?u8 {
     for (value) |c| if (c < '0' or c > '9') return null;
     const pct = std.fmt.parseInt(u8, value, 10) catch return null;
     return if (pct <= 100) pct else null;
+}
+
+pub const SsdPrefetchMode = union(enum) { pct: u8, auto };
+
+/// `--ssd-prefetch` value: an integer 0..100, or `auto` for the adaptive credit.
+pub fn parseSsdPrefetchMode(value: []const u8) ?SsdPrefetchMode {
+    if (std.mem.eql(u8, value, "auto")) return .auto;
+    const pct = parseSsdPrefetch(value) orelse return null;
+    return .{ .pct = pct };
 }
 
 pub const HiddenAct = enum { gelu_approx, gelu, silu, relu_sq };
@@ -114,9 +126,11 @@ pub const LoadOverrides = struct {
     mtp: ?bool = null,
     /// Per-model `memory_budget_gb` (tenths of GiB, the `--memory-budget-gb` unit) from model-settings.json; 0 = none.
     memory_budget_tenths: u32 = 0,
-    /// Per-model `ssd_budget_gb` (GiB, the deprecated `--ssd-budget-gb` unit) from model-settings.json; 0 = none.
+    /// Per-model `weight_budget_gb` (tenths of GiB, the `--weight-budget-gb` unit) from model-settings.json; 0 = none.
+    weight_budget_tenths: u32 = 0,
+    /// Per-model `ssd_budget_gb` (GiB, alias for `weight_budget_gb` / `--ssd-budget-gb`) from model-settings.json; 0 = none.
     ssd_budget_gb: u32 = 0,
-    /// True when model-settings.json sets BOTH `memory_budget_gb` and `ssd_budget_gb` on this model entry.
+    /// True when model-settings.json sets BOTH `weight_budget_gb` and `ssd_budget_gb` on this model entry.
     budget_settings_conflict: bool = false,
     preserve_thinking: ?bool = null,
     /// model-settings.json `expert_cache_bias`; `expertCacheBias` resolves it under the flag.
@@ -405,7 +419,7 @@ pub const ModelConfig = struct {
     engram_env: engram_store.EnvOverrides = .{},
 
     /// `--ssd-prefetch` as given; `overrides.ssd_prefetch` holds the model-settings.json override (`ssdPrefetchPct`).
-    ssd_prefetch: ?u8 = null,
+    ssd_prefetch: ?SsdPrefetchMode = null,
     /// Sushi Cooler side policy and lifecycle state; `overrides.cooler` holds the model-settings.json override.
     cooler: CoolerPolicy = .{},
     /// A test load that asserts nothing of the warm skips it (read only in test builds); a served load never sets it.
@@ -413,6 +427,10 @@ pub const ModelConfig = struct {
     expert_ssd_budget_bytes: u64 = 0,
     /// Total RAM budget (tenths of GiB) when loaded via `--memory-budget-gb` or `memory_budget_gb`; 0 otherwise.
     expert_memory_budget_tenths: u32 = 0,
+    /// Weight budget cap (tenths of GiB) when loaded via `--weight-budget-gb`, `weight_budget_gb`, or legacy `--ssd-budget-gb`; 0 otherwise.
+    expert_weight_budget_tenths: u32 = 0,
+    /// Resident GPU bytes currently counted for this model in `ModelRegistry.off_ledger_resident_bytes` (0 for static-ledger or unloaded models); accessed atomically.
+    off_ledger_resident_bytes: u64 = 0,
     expert_workspace_bytes: u64 = 0,
     /// What the streamed store bills beyond its mean expert, set by the streaming plan.
     expert_shape: expert_quant.StoreShape = .{},
@@ -624,6 +642,10 @@ pub const ModelConfig = struct {
     /// of exactly these rows and one shorter tail, and the arena is planned for it. 0 = not fixed: the chunk is chosen
     /// as before.
     static_prefill_chunk: u32 = 0,
+    /// Whether `bills.fixStaticPrefillChunk` relied on wide-arena tail-aliasing credit to fit `static_prefill_chunk`.
+    /// Defaults to `true` so direct non-ledger/test `planBuild` calls keep existing tail-alias behavior;
+    /// `fixStaticPrefillChunk` stamps `false` whenever the unaliased wide arena fits cleanly in budget (#1345).
+    tail_alias_wide_arena: bool = true,
     /// The widest chunk a prefill runs beside a decoding request, fixed with the load's chunk
     /// (`bills.fixInterleaveChunk`): how long the streams decoding wait for one chunk. 0 = a chunk keeps its width.
     interleave_prefill_chunk: u32 = 0,
@@ -911,8 +933,8 @@ pub const ModelConfig = struct {
     /// everywhere else so no arch's number moves without its bytes moving.
     pub fn layerKvBytes(self: *const ModelConfig, li: u32) u64 {
         if (self.fact("latent_kv")) return if (self.isKvPerTokenLayer(li)) @as(u64, self.mla_kv_lora_rank) * 2 else 0;
-        return @as(u64, self.layerKVHeads(li)) *
-            (@as(u64, self.layerHeadDim(li)) + @as(u64, self.layerVHeadDim(li))) * 2;
+        return @as(u64, self.layerKVHeads(li)) *|
+            (@as(u64, self.layerHeadDim(li)) +| @as(u64, self.layerVHeadDim(li))) *| 2;
     }
 
     /// Rows a ringed sliding layer holds past its window before it compacts.
@@ -988,7 +1010,7 @@ pub const ModelConfig = struct {
 
     pub fn kvBytesPerToken(self: *const ModelConfig) u64 {
         if (arch_config.kvBytesPerToken(self)) |bytes| return bytes;
-        if (self.fact("latent_kv")) return @as(u64, self.attnCacheLayerCount()) * self.mla_kv_lora_rank * 2;
+        if (self.fact("latent_kv")) return @as(u64, self.attnCacheLayerCount()) *| self.mla_kv_lora_rank *| 2;
         // A ringed arch pays per token only on its global layers; the sliding
         // half is `swaRingBytes`, a constant. Both halves land in the same
         // commit — billing the ring before the storage rings is an under-bill,
@@ -997,14 +1019,14 @@ pub const ModelConfig = struct {
             var total: u64 = 0;
             var li: u32 = 0;
             while (li < self.num_hidden_layers) : (li += 1) {
-                if (self.isGlobalLayer(li)) total += self.layerKvBytes(li);
+                if (self.isGlobalLayer(li)) total +|= self.layerKvBytes(li);
             }
             return total;
         }
         const widths: u64 = if (self.isMla())
-            @as(u64, self.mlaQkHeadDim()) + @as(u64, self.mla_v_head_dim)
+            @as(u64, self.mla_qk_nope_head_dim) +| self.mla_qk_rope_head_dim +| self.mla_v_head_dim
         else
-            2 * @as(u64, self.head_dim);
+            2 *| @as(u64, self.head_dim);
         // MLA decompresses its latent to EVERY attention head before the write
         // (`mlaAttnWith` broadcasts the MQA rope key to `num_attention_heads`
         // and caches `[B, num_attention_heads, S, qk_dim]`), so its cache has
@@ -1017,7 +1039,7 @@ pub const ModelConfig = struct {
             @as(u64, self.num_attention_heads)
         else
             @as(u64, self.num_key_value_heads);
-        return @as(u64, self.attnCacheLayerCount()) * heads * widths * 2;
+        return @as(u64, self.attnCacheLayerCount()) *| heads *| widths *| 2;
     }
 
     /// Dense bf16 bytes of QSA indexer history ONE token occupies: the pooled
@@ -1054,11 +1076,13 @@ pub const ModelConfig = struct {
     pub fn qsaScoreBankBytesPerToken(self: *const ModelConfig) u64 {
         if (self.fact("latent_kv")) return 0;
         if (self.indexer_budget == 0 or self.indexer_head_dim == 0) return 0;
-        if (@import("arch/config.zig").scoreFusedFor(self, 1, @intCast(self.indexer_n_heads), @intCast(self.indexer_head_dim))) return 0;
-        const n = @as(u64, self.attnCacheLayerCount());
-        const hd = @as(u64, self.indexer_head_dim);
-        const ratio = @max(@as(u64, self.indexer_compress_ratio), 1);
-        return n * hd * 4 / ratio;
+        const heads = std.math.cast(c_int, self.indexer_n_heads);
+        const dim = std.math.cast(c_int, self.indexer_head_dim);
+        if (heads != null and dim != null and arch_config.scoreFusedFor(self, 1, heads.?, dim.?)) return 0;
+        const n = @as(u128, self.attnCacheLayerCount());
+        const hd = @as(u128, self.indexer_head_dim);
+        const ratio = @max(@as(u128, self.indexer_compress_ratio), 1);
+        return @intCast(@min((n * hd * 4) / ratio, std.math.maxInt(u64)));
     }
 
     /// Bytes one SSM checkpoint holds: recurrent state + conv window of every linear layer.
@@ -1067,12 +1091,20 @@ pub const ModelConfig = struct {
         if (self.linear_num_value_heads == 0) return 0;
         const linear_layers: u64 = @as(u64, self.num_hidden_layers) -| self.attnCacheLayerCount();
         if (linear_layers == 0) return 0;
-        const state: u64 = @as(u64, self.linear_num_value_heads) *
-            @as(u64, self.linear_value_head_dim) * @as(u64, self.linear_key_head_dim) * self.recurrentStateBytes();
-        const conv_dim: u64 = 2 * @as(u64, self.linear_num_key_heads) * self.linear_key_head_dim +
-            @as(u64, self.linear_num_value_heads) * self.linear_value_head_dim;
-        const conv: u64 = @as(u64, self.linear_conv_kernel_dim) -| 1;
-        return linear_layers * (state + conv * conv_dim * 2);
+        const state = @as(u64, self.linear_num_value_heads) *|
+            @as(u64, self.linear_value_head_dim) *| @as(u64, self.linear_key_head_dim) *| self.recurrentStateBytes();
+        const conv_dim = (2 *| @as(u64, self.linear_num_key_heads) *| self.linear_key_head_dim) +|
+            (@as(u64, self.linear_num_value_heads) *| self.linear_value_head_dim);
+        const conv = @as(u64, self.linear_conv_kernel_dim) -| 1;
+        return linear_layers *| (state +| (conv *| conv_dim *| 2));
+    }
+
+    /// Bytes of the per-position PLE conv window held in every SSM checkpoint when the model has a
+    /// PLE layer. Kept separate from `ssmCheckpointBytes()` so callers that already account for it
+    /// (e.g. `heldPointBytes`) do not double-count.
+    pub fn pleCheckpointBytes(self: *const ModelConfig) u64 {
+        if (self.ple_layer_idx < 0) return 0;
+        return (@as(u64, self.ple_conv_kernel) -| 1) *| self.ngram_size *| self.hc_count *| self.hidden_size *| 2;
     }
 
     /// The one place that names the GatedDeltaNet state's storage dtype; the recurrence computes in f32 either way.
@@ -1160,7 +1192,23 @@ pub const ModelConfig = struct {
 
     /// Percent of the SSD read rate the expert prefetch may use: the launch flag, else the model setting, else the default.
     pub fn ssdPrefetchPct(self: *const ModelConfig) u8 {
-        return self.ssd_prefetch orelse self.overrides.ssd_prefetch orelse default_ssd_prefetch;
+        const mode = self.ssd_prefetch orelse return self.overrides.ssd_prefetch orelse default_ssd_prefetch;
+        return switch (mode) {
+            .pct => |p| p,
+            // `auto` starts the adaptive credit at the plan's percent; the launch flag outranks the model setting.
+            .auto => prefetch_plan.auto_start_pct,
+        };
+    }
+
+    /// Whether the launch flag was `--ssd-prefetch auto` (the adaptive credit).
+    pub fn ssdPrefetchAuto(self: *const ModelConfig) bool {
+        return if (self.ssd_prefetch) |mode| mode == .auto else false;
+    }
+
+    /// Whether a streamed load runs the expert prefetch: any nonzero percent, or `--ssd-prefetch auto`
+    /// (which starts at `prefetch_plan.auto_start_pct` and adapts).
+    pub fn ssdPrefetchOn(self: *const ModelConfig) bool {
+        return self.ssdPrefetchPct() > 0;
     }
 
     /// The unresolved `--expert-cache-bias` setting: the launch flag, else the model setting, else `off`.
@@ -1169,25 +1217,38 @@ pub const ModelConfig = struct {
     }
 
     /// The SSD prefix-cache layout discriminator for `--expert-cache-bias`: 0 where the layout does not bias picks
-    /// or bias is off, `-bias` (strictly negative, sign bit 1) for auto-calibrated presets (`low|medium|high|max`)
+    /// or bias is off, `-bias` (strictly negative, in `[-2, 0)`) for auto-calibrated presets (`low|medium|high|max`)
     /// so auto profiles live in a namespace mathematically disjoint from every legal raw float in `[0, 2]`,
-    /// otherwise `+bias` (strictly positive) for explicit raw scalar overrides.
+    /// `-(bias + 4)` (strictly below `-4`) for `auto`, whose target mean moves live and must never share
+    /// cached picks with any pinned bracket, otherwise `+bias` (strictly positive) for explicit raw overrides.
     pub fn expertCacheBiasLayoutKey(self: *const ModelConfig) f32 {
         const traits = @import("arch/config.zig").expertStream(self);
         if (!traits.cache_bias) return 0;
         const bias = self.expertCacheBias();
         if (!(bias > 0)) return 0;
-        if (traits.cache_bias_auto and self.expertCacheBiasAuto()) return -bias;
+        if (traits.cache_bias_auto) {
+            if (self.expertCacheBiasAdaptive()) return -(bias + 4.0);
+            if (self.expertCacheBiasAuto()) return -bias;
+        }
         return bias;
     }
 
     /// Whether per-layer router-gap auto calibration is active: true on arches with `traits.cache_bias_auto == true`
-    /// for every active named preset (`low|medium|high|max`; legacy `"auto"` aliases to `.medium`), false for `off`
-    /// and explicit raw float overrides (`.raw`).
+    /// for every active named preset (`low|medium|high|max|auto`), false for `off` and explicit raw float overrides (`.raw`).
     pub fn expertCacheBiasAuto(self: *const ModelConfig) bool {
         if (!@import("arch/config.zig").expertStream(self).cache_bias_auto) return false;
         return switch (self.expertCacheBiasSetting()) {
             .preset => |p| p != .off,
+            .raw => false,
+        };
+    }
+
+    /// Whether the adaptive target-mean controller runs: only the `auto` preset on arches with
+    /// `traits.cache_bias_auto == true`.
+    pub fn expertCacheBiasAdaptive(self: *const ModelConfig) bool {
+        if (!@import("arch/config.zig").expertStream(self).cache_bias_auto) return false;
+        return switch (self.expertCacheBiasSetting()) {
+            .preset => |p| p == .auto,
             .raw => false,
         };
     }

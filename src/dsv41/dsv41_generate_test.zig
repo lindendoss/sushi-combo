@@ -1284,7 +1284,7 @@ const WidthProbe = struct {
     }
 };
 /// A cache of 1.5 MB is under the tiny pack's experts, so the load streams; 64 MB holds them all.
-fn prefetchAt(dir: []const u8, budget_gb: u64, pct: ?u8, cache_bytes: u64) !bool {
+fn prefetchAt(dir: []const u8, budget_gb: u64, mode: ?model_mod.SsdPrefetchMode, cache_bytes: u64) !bool {
     try mlx.requireGpu();
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
@@ -1293,7 +1293,7 @@ fn prefetchAt(dir: []const u8, budget_gb: u64, pct: ?u8, cache_bytes: u64) !bool
     config.expert_streaming = true;
     config.expert_cache_bytes = cache_bytes;
     config.expert_ssd_budget_bytes = budget_gb << 30;
-    config.ssd_prefetch = pct;
+    config.ssd_prefetch = mode;
     config.expert_source_dir = try a.dupe(u8, dir);
     config.test_skip_warm = true;
     var weights = try model_weights.loadWeightsForConfig(io, a, dir, &config, false);
@@ -1661,7 +1661,7 @@ fn expectOneTextAtEveryCost(fx: *EngineFixture, sampling: SamplingParams) !void 
             try fx.xfm.resetCache();
             var gen = try prefill_job.initWithOptions(io, a, &fx.xfm, &tok, &buf, 12, sampling, &.{}, .{ .drafter_enabled = true });
             defer gen.deinit(a);
-            gen.drafter_policy.cost = if (dear) .{ .plain_ms = 900, .step_ms = 3, .draft_ms = 1, .prior = 3 } else .{ .plain_ms = 5, .step_ms = 40, .draft_ms = 1, .prior = 40 };
+            gen.drafter_policy.cost = if (dear) .{ .plain_ms = 900, .step_ms = 3, .draft_ms = 1, .prior = 3, .streamed = false } else .{ .plain_ms = 5, .step_ms = 40, .draft_ms = 1, .prior = 40, .streamed = false };
             gen.drafter_timing = gen.drafter_policy.cost;
             while (try spec_dispatch.nextDrafterRound(&gen, a)) |r| {
                 defer a.free(r.tokens);
@@ -2692,10 +2692,12 @@ test "dsv41 DSpark: on the real pack each row of a wide verify is the bits of it
 test "dsv41 prefetch: --ssd-prefetch 0 and the default create no prefetch machinery, any other value does on a streamed load at any budget (DSV41_STQ_TINY)" {
     const dir = std.mem.span(std.c.getenv("DSV41_STQ_TINY") orelse return error.SkipZigTest);
     const streamed: u64 = 3 << 19;
-    try testing.expect(!try prefetchAt(dir, 108, 0, streamed));
+    try testing.expect(!try prefetchAt(dir, 108, .{ .pct = 0 }, streamed));
     try testing.expect(!try prefetchAt(dir, 108, null, streamed));
-    try testing.expect(try prefetchAt(dir, 1, 65, streamed));
-    try testing.expect(!try prefetchAt(dir, 108, 65, 64 << 20));
+    try testing.expect(try prefetchAt(dir, 1, .{ .pct = 65 }, streamed));
+    try testing.expect(try prefetchAt(dir, 1, .auto, streamed));
+    try testing.expect(!try prefetchAt(dir, 108, .{ .pct = 65 }, 64 << 20));
+    try testing.expect(!try prefetchAt(dir, 108, .auto, 64 << 20));
 }
 
 test "dsv41 engine: a restore point the MLX route wrote to the SSD tier restores on a Cooler load as its own cold state (DSV41_STQ_TINY)" {
@@ -6388,7 +6390,7 @@ test "dsv41 engine: a seeded sampled request takes the adaptive widths and copy 
         try fx.xfm.resetCache();
         var gen = try prefill_job.initWithOptions(io, a, &fx.xfm, &tok, prompt, want, seeded, &.{}, .{ .drafter_enabled = true });
         defer gen.deinit(a);
-        gen.drafter_policy.cost = if (dear) .{ .plain_ms = 900, .step_ms = 3, .draft_ms = 1, .prior = 3 } else .{ .plain_ms = 5, .step_ms = 40, .draft_ms = 1, .prior = 40 };
+        gen.drafter_policy.cost = if (dear) .{ .plain_ms = 900, .step_ms = 3, .draft_ms = 1, .prior = 3, .streamed = false } else .{ .plain_ms = 5, .step_ms = 40, .draft_ms = 1, .prior = 40, .streamed = false };
         gen.drafter_timing = gen.drafter_policy.cost;
         var got: std.ArrayList(u32) = .empty;
         defer got.deinit(a);

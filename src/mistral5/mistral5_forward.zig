@@ -95,6 +95,11 @@ fn projections(o: *Ops, x: Arr, comptime n: usize, layers: [n]W.DenseLin) ![n]Ar
 
 fn block(b: anytype, ffn: cfg.FfnType, sink: anytype) !void {
     const shortcut = if (ffn == .moe) try b.readShortcut() else null;
+    // shortcut_moe_pos1 concurrency (shortcut-moe-mixer-concurrency-metal):
+    // Routed MoE depends ONLY on pre-mixer `shortcut` (zero dependency on GDP/DSA mixer!).
+    // Building the routed-MoE DAG branch before `b.mix()` keeps `shortcut` hot in L2/SLC and lets
+    // Metal/MLX overlap DRAM-bound MoE streaming with register-bound GDP/DSA mixer work.
+    if (ffn == .moe) try b.preMixMoe(shortcut.?, sink);
     try b.mix();
     switch (ffn) {
         .none => {},
@@ -114,6 +119,10 @@ const Block = struct {
     slot: usize,
     layer_i: usize = 0,
     mixer: ?Arr = null,
+    routed_pre: ?Arr = null,
+    mixer_rot: ?Arr = null,
+    shortcut_rot: ?Arr = null,
+    pending: ?*?wide.PendingWrite = null,
 
     fn reader(self: *Block, logits: Arr, weight: Arr) wide.Read {
         return .{ .logits = logits, .weight = weight, .eps = self.c.norm_eps };
@@ -126,21 +135,74 @@ const Block = struct {
         };
     }
 
-    fn input(self: *Block, shortcut: ?wide.Read, rot_first: bool) !Arr {
+    fn dsaQkvRotates(self: *const Block) bool {
+        return switch (self.w.attention) {
+            .dsa => |w| if (w.qkv_proj) |p| canFuseRotate(self.streams, p) else false,
+            .gdp => false,
+        };
+    }
+
+    fn flushPending(self: *Block) !void {
+        const slot = self.pending orelse return;
+        const p = slot.* orelse return;
+        slot.* = null;
+        var owned = p;
+        defer owned.deinit();
+        try wide.writeWithForget(self.streams, owned.update, owned.extra, owned.wr, owned.ret, self.c.wide_res.max_forget);
+    }
+
+    fn readWide(self: *Block, first: wide.Read, shortcut: ?wide.Read, rot_first: bool, rot_second: bool, rot_extra: i32) !Arr {
+        if (wide.fused_write_read_enabled) {
+            if (self.pending) |slot| {
+                if (slot.*) |p| {
+                    slot.* = null;
+                    var owned = p;
+                    defer owned.deinit();
+                    return self.o.own(try wide.writeReadRotated(self.streams, owned, self.c.wide_res.max_forget, first, shortcut, rot_first, rot_second, rot_extra));
+                }
+            }
+        }
+        return self.o.own(try wide.readWithExtra(self.streams, first, shortcut, rot_first, rot_second, rot_extra));
+    }
+
+    fn input(self: *Block, shortcut: ?wide.Read, rot_first: bool, rot_extra: i32) !Arr {
         const first = self.reader(self.w.attention_connection.read_logit, self.w.attention_norm);
-        return self.o.own(try wide.readRotated(self.streams, first, shortcut, rot_first, false));
+        return self.readWide(first, shortcut, rot_first, false, rot_extra);
     }
 
     fn readShortcut(self: *Block) !Arr {
         const w = self.w.ffn.moe;
-        const pair = try self.input(self.reader(w.shortcut_read_logit.?, w.shortcut_moe_pre_norm.?), self.mixRotates());
+        const rot_qkv = self.dsaQkvRotates();
+        const rot_down = canFuseRotate(self.streams, w.routed_expert_down_proj);
+        const rot_extra: i32 = (if (rot_qkv) @as(i32, 1) else 0) | (if (rot_down) @as(i32, 2) else 0);
+        const pair = try self.input(self.reader(w.shortcut_read_logit.?, w.shortcut_moe_pre_norm.?), self.mixRotates(), rot_extra);
         const shape = api.getShape(pair);
-        const flat = try self.o.reshape(pair, &.{ 2 * shape[1], shape[2] });
-        self.mixer = try self.o.slice(flat, 0, 0, shape[1]);
-        return self.o.slice(flat, 0, shape[1], 2 * shape[1]);
+        const rows_n = shape[1];
+        const flat = try self.o.reshape(pair, &.{ shape[0] * rows_n, shape[2] });
+        self.mixer = try self.o.slice(flat, 0, 0, rows_n);
+        const shortcut = try self.o.slice(flat, 0, rows_n, 2 * rows_n);
+        var next_slot: c_int = 2;
+        if (rot_qkv) {
+            self.mixer_rot = try self.o.slice(flat, 0, next_slot * rows_n, (next_slot + 1) * rows_n);
+            next_slot += 1;
+        }
+        if (rot_down) {
+            self.shortcut_rot = try self.o.slice(flat, 0, next_slot * rows_n, (next_slot + 1) * rows_n);
+        }
+        return shortcut;
     }
 
     fn write(self: *Block, c: W.WideConnW, update: Arr, extra: ?Arr) !void {
+        if (wide.fused_write_read_enabled) {
+            if (self.pending) |slot| {
+                try self.flushPending();
+                const u = try Ops.share(update);
+                errdefer api.free(u);
+                const e = if (extra) |ex| try Ops.share(ex) else null;
+                slot.* = .{ .update = u, .extra = e, .wr = c.write_logit, .ret = c.retention_logit };
+                return;
+            }
+        }
         try wide.writeWithForget(self.streams, update, extra, c.write_logit, c.retention_logit, self.c.wide_res.max_forget);
     }
 
@@ -148,6 +210,7 @@ const Block = struct {
         if (self.mixer == null and self.w.attention == .gdp) {
             const w = self.w.attention.gdp;
             if (w.in_proj) |proj| if (canFuseQuantStreams(self.streams, proj)) {
+                try self.flushPending();
                 const first = self.reader(self.w.attention_connection.read_logit, self.w.attention_norm);
                 const qa = try wide.readQuantized(self.streams, first);
                 defer qa.deinit();
@@ -161,23 +224,31 @@ const Block = struct {
             };
         }
         const rot = self.mixRotates();
-        const x = self.mixer orelse try self.input(null, rot);
+        const x = if (self.mixer) |m| m else if (self.dsaQkvRotates()) blk: {
+            const pair = try self.input(null, false, 1);
+            const shape = api.getShape(pair);
+            const rows_n = shape[1];
+            const flat = try self.o.reshape(pair, &.{ 2 * rows_n, shape[2] });
+            self.mixer_rot = try self.o.slice(flat, 0, rows_n, 2 * rows_n);
+            break :blk try self.o.slice(flat, 0, 0, rows_n);
+        } else try self.input(null, rot, 0);
         const y = if (self.batch) |reqs| switch (self.w.attention) {
             .gdp => |w| try gdpBatch(self.o, reqs, self.slot, x, w, self.c, rot),
-            .dsa => |w| try attentionGroups(self.o, reqs, self.slot, x, w, self.c.dsa),
+            .dsa => |w| try attentionGroupsImpl(self.o, reqs, self.slot, x, self.mixer_rot, w, self.c.dsa),
         } else switch (self.w.attention) {
             .gdp => |w| try gdpForward(self.o, self.r, self.slot, x, w, self.c, rot),
-            .dsa => |w| try attention(self.o, self.r, self.slot, self.r.cache.pos, x, w, self.c.dsa),
+            .dsa => |w| try attentionImpl(self.o, self.r, self.slot, self.r.cache.pos, x, self.mixer_rot, w, self.c.dsa),
         };
         try self.write(self.w.attention_connection, y, null);
     }
 
     fn ffnInput(self: *Block, rot: bool) !Arr {
         const read = self.reader(self.w.ffn_connection.?.read_logit, self.w.ffn_norm.?);
-        return self.o.own(try wide.readRotated(self.streams, read, null, rot, false));
+        return self.readWide(read, null, rot, false, 0);
     }
 
     fn ffnInputQuantized(self: *Block) !fast6.QuantizedActivation {
+        try self.flushPending();
         const read = self.reader(self.w.ffn_connection.?.read_logit, self.w.ffn_norm.?);
         return wide.readQuantized(self.streams, read);
     }
@@ -204,6 +275,13 @@ const Block = struct {
         try self.write(self.w.ffn_connection.?, out, null);
     }
 
+    fn preMixMoe(self: *Block, shortcut: Arr, sink: anytype) !void {
+        if (@TypeOf(sink) != @TypeOf(null)) return;
+        const n_rows = api.getShape(self.streams)[0];
+        if (m5_ane.canOffload(self.o.s, self.layer_i, n_rows, self.c.dim)) return;
+        self.routed_pre = try expertsRoutedOnly(self.o, self.w.ffn.moe, shortcut, self.c, self.stream);
+    }
+
     fn moe(self: *Block, shortcut: Arr, sink: anytype) !void {
         const w = self.w.ffn.moe;
         const n_rows = api.getShape(self.streams)[0];
@@ -222,7 +300,25 @@ const Block = struct {
         defer if (shared_qa) |qa| qa.deinit();
         const rot_shared = shared_qa == null and canFuseRotate(self.streams, w.shared_experts.w1);
         const shared_in = if (shared_qa == null) try self.ffnInput(rot_shared) else api.none;
-        const y = try expertsImpl(sink, self.o, w, shared_in, shared_qa, shortcut, self.c, self.stream, rot_shared);
+        if (self.routed_pre) |routed| {
+            self.routed_pre = null;
+            const up = if (shared_qa) |qa|
+                try linearPreQuant(self.o, qa, w.shared_experts.w1)
+            else
+                try linearMaybeRotated(self.o, shared_in, w.shared_experts.w1, rot_shared);
+            const shared_out = if (canFuseQuant(up, w.shared_experts.w2)) blk: {
+                const qa = try mlp.activateScaledQuantized(up, self.c.clamp_scale);
+                defer qa.deinit();
+                break :blk try linearPreQuant(self.o, qa, w.shared_experts.w2);
+            } else blk: {
+                const rot_w2 = canFuseRotate(up, w.shared_experts.w2);
+                const act = try self_act(self.o, up, self.c.clamp_scale, rot_w2);
+                break :blk try linearMaybeRotated(self.o, act, w.shared_experts.w2, rot_w2);
+            };
+            try self.write(self.w.ffn_connection.?, routed, shared_out);
+            return;
+        }
+        const y = try expertsImpl(sink, self.o, w, shared_in, shared_qa, shortcut, self.shortcut_rot, self.c, self.stream, rot_shared);
         try self.write(self.w.ffn_connection.?, y.routed, y.shared);
     }
 };
@@ -284,7 +380,7 @@ fn readoutUnnorm(streams: Arr, read_logit: Arr, dim: c_int) !Arr {
     var gates: [3]f32 = undefined;
     for (0..3) |s| gates[s] = 1.0 / (1.0 + @exp(-logits[s]));
     var acc = api.none;
-    errdefer api.free(acc);
+    defer api.free(acc);
     for (0..3) |s| {
         const col0: c_int = @intCast(s * @as(usize, @intCast(dim)));
         const sl = try api.slice(streams, &.{ 0, col0 }, &.{ n_rows, col0 + dim }, &.{ 1, 1 });
@@ -301,7 +397,6 @@ fn readoutUnnorm(streams: Arr, read_logit: Arr, dim: c_int) !Arr {
             acc = next;
         }
     }
-    defer api.free(acc);
     return api.astype(acc, .bfloat16);
 }
 
@@ -330,6 +425,8 @@ fn run(m: *model.Model, r: *model.Request, groups: ?[]const Group, embeddings: A
     defer api.free(x);
     const streams = try api.concat(&.{ x, x, x }, 1);
     defer api.free(streams);
+    var pending: ?wide.PendingWrite = null;
+    defer if (pending) |*p| p.deinit();
     var gdp_idx: usize = 0;
     var dsa_idx: usize = 0;
     const tap: ?*DflashTap = if (groups == null) r.dflash_tap else null;
@@ -341,7 +438,7 @@ fn run(m: *model.Model, r: *model.Request, groups: ?[]const Group, embeddings: A
         var o: Ops = .{ .s = m.s };
         defer o.deinit();
         const cursor = if (spec.mixer == .gdp) &gdp_idx else &dsa_idx;
-        var b: Block = .{ .o = &o, .r = r, .batch = groups, .c = &m.config, .stream = m.stream, .streams = streams, .w = weights, .slot = cursor.*, .layer_i = layer_i };
+        var b: Block = .{ .o = &o, .r = r, .batch = groups, .c = &m.config, .stream = m.stream, .streams = streams, .w = weights, .slot = cursor.*, .layer_i = layer_i, .pending = &pending };
         try block(&b, spec.ffn, sink);
         cursor.* += 1;
         if (tap) |t| {
@@ -356,8 +453,23 @@ fn run(m: *model.Model, r: *model.Request, groups: ?[]const Group, embeddings: A
             }
         }
     }
+    const final: wide.Read = .{ .logits = m.weights.read_logit, .weight = m.weights.norm, .eps = m.config.norm_eps };
+    if (pending) |p| {
+        pending = null;
+        var owned = p;
+        defer owned.deinit();
+        if (wide.fused_write_read_enabled) {
+            const out_r = try wide.writeReadout(streams, owned, final, m.config.wide_res.max_forget);
+            if (final_reuse.ctx != null) {
+                api.free(out_r);
+                return final_reuse;
+            }
+            return out_r;
+        }
+        try wide.writeWithForget(streams, owned.update, owned.extra, owned.wr, owned.ret, m.config.wide_res.max_forget);
+    }
     if (final_reuse.ctx != null) return final_reuse;
-    return wide.wideResidualReadout(streams, .{ .logits = m.weights.read_logit, .weight = m.weights.norm, .eps = m.config.norm_eps });
+    return wide.wideResidualReadout(streams, final);
 }
 
 const gdp = @import("mistral5_gdp.zig");
@@ -502,9 +614,12 @@ fn indexPicks(o: *Ops, x: Arr, w: W.DsaW, index: Arr, p: c_int, dsa_cfg: cfg.Dsa
     return @import("mistral5_index.zig").forwardWithEps(o.s, x, idxWeights(w), index, p, dsa_cfg.norm_eps);
 }
 
-fn projectQkv(o: *Ops, x: Arr, w: W.DsaW) ![3]Arr {
+fn projectQkv(o: *Ops, x: Arr, x_rot: ?Arr, w: W.DsaW) ![3]Arr {
     return if (w.qkv_proj) |proj| blk: {
-        const joined = try fast6.linear(o.s, x, proj.weight, proj.scales);
+        const joined = if (x_rot) |xr|
+            try fast6.linearRotated(o.s, xr, proj.weight, proj.scales)
+        else
+            try fast6.linear(o.s, x, proj.weight, proj.scales);
         defer api.free(joined);
         if (o.values.len - o.count < 3) return error.GraphTooLarge;
         const split = try mlp.splitQkv(joined);
@@ -515,10 +630,10 @@ fn projectQkv(o: *Ops, x: Arr, w: W.DsaW) ![3]Arr {
 
 pub fn attentionBatch(o: *Ops, reqs: []const *model.Request, slot: usize, x: Arr, w: W.DsaW, dsa_cfg: cfg.DsaConfig) !Arr {
     var buf: [model.max_batch]Group = undefined;
-    return attentionGroups(o, try singleRows(reqs, &buf, api.getShape(x)), slot, x, w, dsa_cfg);
+    return attentionGroupsImpl(o, try singleRows(reqs, &buf, api.getShape(x)), slot, x, null, w, dsa_cfg);
 }
 
-fn attentionGroups(o: *Ops, groups: []const Group, slot: usize, x: Arr, w: W.DsaW, dsa_cfg: cfg.DsaConfig) !Arr {
+fn attentionGroupsImpl(o: *Ops, groups: []const Group, slot: usize, x: Arr, x_rot: ?Arr, w: W.DsaW, dsa_cfg: cfg.DsaConfig) !Arr {
     const idx_mod = @import("mistral5_index.zig");
     const attn_mod = @import("mistral5_attn.zig");
     const offload = @import("mistral5_offload.zig");
@@ -571,7 +686,7 @@ fn attentionGroups(o: *Ops, groups: []const Group, slot: usize, x: Arr, w: W.Dsa
                 off += g.rows;
             }
             if (qkv_opt == null) {
-                qkv_opt = try projectQkv(o, x, w);
+                qkv_opt = try projectQkv(o, x, x_rot, w);
                 out = try o.own(api.core_mod.handle(try api.core_mod.fresh(.bfloat16, api.getShape(qkv_opt.?[0]))));
             }
             const qkv = qkv_opt.?;
@@ -599,28 +714,104 @@ fn attentionGroups(o: *Ops, groups: []const Group, slot: usize, x: Arr, w: W.Dsa
         return linear(o, out, w.wo);
     }
 
-    const qkv = try projectQkv(o, x, w);
+    const qkv = try projectQkv(o, x, x_rot, w);
     var proj = try idx_mod.projectBatch(o.s, x, idxWeights(w), dsa_cfg.norm_eps, need_scores);
     defer proj.deinit();
     const out = try o.own(api.core_mod.handle(try api.core_mod.fresh(.bfloat16, api.getShape(qkv[0]))));
-    var off: usize = 0;
-    for (groups) |g| {
-        const r = g.req;
-        const end = off + g.rows;
+    var base_off: usize = 0;
+    var base_g: usize = 0;
+    while (base_g < groups.len) {
+        const end_g = @min(base_g + attn_mod.batch_wave, groups.len);
+        const sub = groups[base_g..end_g];
+        if (sub.len == 1) {
+            const g = sub[0];
+            const r = g.req;
+            const end = base_off + g.rows;
+            var tmp: Ops = .{ .s = o.s };
+            defer tmp.deinit();
+            const cache = &r.cache.dsaSlice()[slot];
+            const p: c_int = @intCast(r.cache.pos);
+            const picks = try idx_mod.selectFromBatch(o.s, &proj, @intCast(base_off), @intCast(g.rows), cache.index, p);
+            defer if (picks) |ids| api.free(ids);
+            const a = try rowViews(&tmp, qkv, base_off, end);
+            try attn_mod.attentionInto(a[0], a[1], a[2], cache.kv, p, picks, out, @intCast(base_off));
+            base_off = end;
+            base_g = end_g;
+            continue;
+        }
+        var idx_caches: [attn_mod.batch_wave]Arr = undefined;
+        var kv_caches: [attn_mod.batch_wave]Arr = undefined;
+        var positions: [attn_mod.batch_wave]c_int = undefined;
+        var row_counts: [attn_mod.batch_wave]c_int = undefined;
+        var sub_rows: usize = 0;
+        var row_bytes: c_int = 0;
+        var uniform_kv = true;
+        for (sub, 0..) |g, s| {
+            const cache = &g.req.cache.dsaSlice()[slot];
+            idx_caches[s] = cache.index;
+            kv_caches[s] = cache.kv;
+            positions[s] = @intCast(g.req.cache.pos);
+            row_counts[s] = @intCast(g.rows);
+            sub_rows += g.rows;
+            const c_shape = api.getShape(cache.kv);
+            if (c_shape.len != 2 or (c_shape[1] != attn_mod.fp8_row_bytes and c_shape[1] != attn_mod.bf16_row_bytes)) {
+                uniform_kv = false;
+            } else if (s == 0) {
+                row_bytes = c_shape[1];
+            } else if (c_shape[1] != row_bytes) {
+                uniform_kv = false;
+            }
+        }
+        if (!uniform_kv) {
+            var off = base_off;
+            for (sub) |g| {
+                const r = g.req;
+                const end = off + g.rows;
+                var tmp: Ops = .{ .s = o.s };
+                defer tmp.deinit();
+                const cache = &r.cache.dsaSlice()[slot];
+                const p: c_int = @intCast(r.cache.pos);
+                const picks = try idx_mod.selectFromBatch(o.s, &proj, @intCast(off), @intCast(g.rows), cache.index, p);
+                defer if (picks) |ids| api.free(ids);
+                const a = try rowViews(&tmp, qkv, off, end);
+                try attn_mod.attentionInto(a[0], a[1], a[2], cache.kv, p, picks, out, @intCast(off));
+                off = end;
+            }
+            base_off = off;
+            base_g = end_g;
+            continue;
+        }
+        const meta_buf = try std.heap.c_allocator.alloc(i32, sub_rows * 2);
+        defer std.heap.c_allocator.free(meta_buf);
+        var mr: usize = 0;
+        for (sub, 0..) |g, s| {
+            const p0 = positions[s];
+            for (0..g.rows) |lt| {
+                meta_buf[mr * 2 + 0] = @intCast(s);
+                meta_buf[mr * 2 + 1] = p0 + @as(c_int, @intCast(lt));
+                mr += 1;
+            }
+        }
+        const kv_meta = try api.newData(meta_buf.ptr, &.{@intCast(sub_rows * 2)}, .int32);
+        defer api.free(kv_meta);
+        var picks_arr: [attn_mod.batch_wave]?Arr = @splat(null);
+        defer for (picks_arr[0..sub.len]) |p| if (p) |ids| api.free(ids);
+        try idx_mod.selectWave(o.s, &proj, @intCast(base_off), idx_caches[0..sub.len], positions[0..sub.len], row_counts[0..sub.len], kv_meta, picks_arr[0..sub.len]);
         var tmp: Ops = .{ .s = o.s };
         defer tmp.deinit();
-        const cache = &r.cache.dsaSlice()[slot];
-        const p: c_int = @intCast(r.cache.pos);
-        const picks = try idx_mod.selectFromBatch(o.s, &proj, @intCast(off), @intCast(g.rows), cache.index, p);
-        defer if (picks) |ids| api.free(ids);
-        const a = try rowViews(&tmp, qkv, off, end);
-        try attn_mod.attentionInto(a[0], a[1], a[2], cache.kv, p, picks, out, @intCast(off));
-        off = end;
+        const a = try rowViews(&tmp, qkv, base_off, base_off + sub_rows);
+        try attn_mod.attentionWave(a[0], a[1], a[2], kv_caches[0..sub.len], positions[0..sub.len], row_counts[0..sub.len], picks_arr[0..sub.len], kv_meta, out, @intCast(base_off));
+        base_off += sub_rows;
+        base_g = end_g;
     }
     return linear(o, out, w.wo);
 }
 
 pub fn attention(o: *Ops, req: *model.Request, slot: usize, pos: usize, x: Arr, w: W.DsaW, dsa_cfg: cfg.DsaConfig) !Arr {
+    return attentionImpl(o, req, slot, pos, x, null, w, dsa_cfg);
+}
+
+fn attentionImpl(o: *Ops, req: *model.Request, slot: usize, pos: usize, x: Arr, x_rot: ?Arr, w: W.DsaW, dsa_cfg: cfg.DsaConfig) !Arr {
     const p: c_int = @intCast(pos);
     const cache = &req.cache.dsaSlice()[slot];
     const picks = try indexPicks(o, x, w, cache.index, p, dsa_cfg);
@@ -632,11 +823,11 @@ pub fn attention(o: *Ops, req: *model.Request, slot: usize, pos: usize, x: Arr, 
         const is_prefill = n_rows > 1 and !is_verify;
         var prep = try rt.prepareAttention(req_slot, @intCast(slot), pos, n_rows, picks, is_prefill, is_verify);
         defer prep.deinit();
-        const qkv = try projectQkv(o, x, w);
+        const qkv = try projectQkv(o, x, x_rot, w);
         const y = try o.own(try rt.finishAttention(&prep, qkv[0], qkv[1], qkv[2], picks, api.none, is_prefill, is_verify));
         return linear(o, y, w.wo);
     }
-    const qkv = try projectQkv(o, x, w);
+    const qkv = try projectQkv(o, x, x_rot, w);
     const y = try o.own(try @import("mistral5_attn.zig").attention(qkv[0], qkv[1], qkv[2], cache.kv, p, picks));
     return linear(o, y, w.wo);
 }
@@ -648,10 +839,10 @@ pub fn experts(o: *Ops, w: W.LatentMoeW, shared: Arr, shortcut: Arr, c: *const c
 }
 
 pub fn expertsRotated(o: *Ops, w: W.LatentMoeW, shared: Arr, shortcut: Arr, c: *const cfg.Config, stream: ?*stream_mod.StreamEngine, shared_rotated: bool) !moe_mod.Result {
-    return expertsImpl(null, o, w, shared, null, shortcut, c, stream, shared_rotated);
+    return expertsImpl(null, o, w, shared, null, shortcut, null, c, stream, shared_rotated);
 }
 
-fn expertsRoutedOnly(o: *Ops, w: W.LatentMoeW, shortcut: Arr, c: *const cfg.Config, stream: ?*stream_mod.StreamEngine) !Arr {
+pub fn expertsRoutedOnly(o: *Ops, w: W.LatentMoeW, shortcut: Arr, c: *const cfg.Config, stream: ?*stream_mod.StreamEngine) !Arr {
     const logits = try o.own(try moe_mod.gateLogits(shortcut, w.gate.weight));
     const latent = try linear(o, shortcut, w.routed_expert_down_proj);
     const route_opts: moe_mod.RouteOpts = .{
@@ -668,23 +859,68 @@ fn expertsRoutedOnly(o: *Ops, w: W.LatentMoeW, shortcut: Arr, c: *const cfg.Conf
     return linearMaybeRotated(o, y, w.routed_expert_up_proj, rot_up);
 }
 
-fn expertsImpl(sink: anytype, o: *Ops, w: W.LatentMoeW, shared: Arr, shared_qa: ?fast6.QuantizedActivation, shortcut: Arr, c: *const cfg.Config, stream: ?*stream_mod.StreamEngine, shared_rotated: bool) !moe_mod.Result {
-    const logits = try o.own(try moe_mod.gateLogits(shortcut, w.gate.weight));
-    const latent = try linear(o, shortcut, w.routed_expert_down_proj);
+pub fn sharedExpertOnly(o: *Ops, w: W.LatentMoeW, shared: Arr, c: *const cfg.Config) !Arr {
+    const up = try linear(o, shared, w.shared_experts.w1);
+    const rot_w2 = canFuseRotate(up, w.shared_experts.w2);
+    const act = try self_act(o, up, c.clamp_scale, rot_w2);
+    return linearMaybeRotated(o, act, w.shared_experts.w2, rot_w2);
+}
+
+/// Trunk `Block.moe` passes distinct `shared` and `shortcut` tensors across `mix()`
+/// (and Nano normalizes its shortcut separately), so it must not share inputs.
+/// Flash MTP passes `routed == shared`, letting `projections` deduplicate
+/// `rotateA16Rows`/`quantizeRowsG1` across `routed_expert_down_proj` and
+/// `shared_experts.w1` when both use unrotated `.fast6_g1` or `.fast8`.
+fn canShareExpertInput(
+    shared: Arr,
+    has_shared_qa: bool,
+    shared_rotated: bool,
+    shortcut: Arr,
+    down: W.DenseLin,
+    up: W.DenseLin,
+) bool {
+    if (has_shared_qa or shared_rotated) return false;
+    if (shared.ctx == null or shared.ctx != shortcut.ctx) return false;
+    return down.mode == up.mode and (down.mode == .fast6_g1 or down.mode == .fast8);
+}
+
+fn expertsImpl(sink: anytype, o: *Ops, w: W.LatentMoeW, shared: Arr, shared_qa: ?fast6.QuantizedActivation, shortcut: Arr, shortcut_rot: ?Arr, c: *const cfg.Config, stream: ?*stream_mod.StreamEngine, shared_rotated: bool) !moe_mod.Result {
     const route_opts: moe_mod.RouteOpts = .{
         .bias_on_score = c.moe.bias_on_score,
         .routed_scale = c.moe.routed_scale,
         .top_k = c.moe.top_k,
         .clamp_scale = c.clamp_scale,
     };
+    const t_rows = api.getShape(shortcut)[0];
+    const n_exp = api.getShape(w.gate.weight)[0];
+    const fuse_router = @TypeOf(sink) == @TypeOf(null) and w.bank != .streamed and
+        t_rows >= 2 and t_rows <= 4 and moe_mod.gateRouterFits(t_rows, n_exp);
+    const logits: Arr = if (fuse_router) api.none else try o.own(try moe_mod.gateLogits(shortcut, w.gate.weight));
+    const fused_routes: ?[2]Arr = if (fuse_router) try moe_mod.gateLogitsRouter(shortcut, w.gate.weight, w.router_biases, route_opts) else null;
+    defer if (fused_routes) |r| {
+        api.free(r[0]);
+        api.free(r[1]);
+    };
+    const share_input = shortcut_rot == null and canShareExpertInput(shared, shared_qa != null, shared_rotated, shortcut, w.routed_expert_down_proj, w.shared_experts.w1);
+    const shared_proj = if (share_input) try projections(o, shortcut, 2, .{ w.routed_expert_down_proj, w.shared_experts.w1 }) else undefined;
+    const latent = if (share_input)
+        shared_proj[0]
+    else if (shortcut_rot) |sr|
+        try linearMaybeRotated(o, sr, w.routed_expert_down_proj, true)
+    else
+        try linear(o, shortcut, w.routed_expert_down_proj);
     const rot_up = w.bank != .streamed and canFuseRotate(latent, w.routed_expert_up_proj);
     const y = try o.own(if (@TypeOf(sink) != @TypeOf(null))
         try sink.routed(latent, logits, w, c.norm_eps, route_opts, rot_up)
+    else if (fused_routes) |routes|
+        try moe_mod.routedLatentFromRoutes(latent, routes, api.getShape(w.gate.weight)[0], w.bank, w.routed_expert_norm, c.norm_eps, route_opts, rot_up)
     else switch (w.bank) {
         .streamed => |moe_idx| try (stream orelse return error.MissingExpertStream).routedLatent(moe_idx, latent, logits, w.router_biases, w.routed_expert_norm, c.norm_eps, route_opts),
         .dense, .ragged, .pair1 => try moe_mod.routedLatentRotated(latent, logits, w.router_biases, w.bank, w.routed_expert_norm, c.norm_eps, route_opts, rot_up),
     });
-    const up = if (shared_qa) |qa|
+    const up = if (share_input)
+        shared_proj[1]
+    else if (shared_qa) |qa|
         try linearPreQuant(o, qa, w.shared_experts.w1)
     else
         try linearMaybeRotated(o, shared, w.shared_experts.w1, shared_rotated);
@@ -713,6 +949,7 @@ test "mistral5 shortcut precedes mixer write and shared expert sees updated stre
         fn readShortcut(self: *@This()) !u32 {
             return self.x;
         }
+        fn preMixMoe(_: *@This(), _: u32, _: @TypeOf(null)) !void {}
         fn mix(self: *@This()) !void {
             self.x += 4;
         }
@@ -737,6 +974,121 @@ test "mistral5 single-row requests must cover the joined attention output" {
     var req: model.Request = undefined;
     try expectError(error.InvalidMistral5Input, singleRows(&.{&req}, &buf, &.{ 2, 128 }));
     try std.testing.expectEqual(1, (try singleRows(&.{&req}, &buf, &.{ 1, 128 })).len);
+}
+
+test "mistral5 canShareExpertInput requires identical unrotated quantized-mode input" {
+    var dummy_a: u8 = 0;
+    var dummy_b: u8 = 0;
+    const a: Arr = .{ .ctx = &dummy_a };
+    const b: Arr = .{ .ctx = &dummy_b };
+    const f6: W.DenseLin = .{ .weight = api.none, .mode = .fast6_g1 };
+    const f8: W.DenseLin = .{ .weight = api.none, .mode = .fast8 };
+    const bf: W.DenseLin = .{ .weight = api.none, .mode = .bf16 };
+    const mx: W.DenseLin = .{ .weight = api.none, .mode = .mxfp8 };
+    try std.testing.expect(canShareExpertInput(a, false, false, a, f6, f6));
+    try std.testing.expect(canShareExpertInput(a, false, false, a, f8, f8));
+    try std.testing.expect(!canShareExpertInput(a, false, false, b, f6, f6));
+    try std.testing.expect(!canShareExpertInput(api.none, false, false, api.none, f6, f6));
+    try std.testing.expect(!canShareExpertInput(a, true, false, a, f6, f6));
+    try std.testing.expect(!canShareExpertInput(a, false, true, a, f6, f6));
+    try std.testing.expect(!canShareExpertInput(a, false, false, a, f6, f8));
+    try std.testing.expect(!canShareExpertInput(a, false, false, a, bf, bf));
+    try std.testing.expect(!canShareExpertInput(a, false, false, a, mx, mx));
+}
+
+test "mistral5 shared expert projections match separate FAST6-G1 and FAST8 linears bit-exactly" {
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const scope = api.enter(api.stream());
+    defer scope.end();
+
+    const k: usize = 512;
+    const n0: usize = 128;
+    const n1: usize = 256;
+    const g_cnt = k / 128;
+    const k_words = @import("../fast6_g1_tables.zig").wordsForK(k);
+    const al = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x5157);
+    const r = prng.random();
+
+    const makeF6 = struct {
+        fn build(alloc: std.mem.Allocator, rng: std.Random, n: usize, words: usize) !W.DenseLin {
+            const w_host = try alloc.alloc(i32, n * words);
+            defer alloc.free(w_host);
+            for (w_host) |*v| v.* = @bitCast(rng.int(u32));
+            const s_host = try alloc.alloc(f32, n);
+            defer alloc.free(s_host);
+            for (s_host) |*v| v.* = 0.002 + 0.01 * rng.float(f32);
+            const w_arr = try api.newData(w_host.ptr, &.{ @intCast(n), @intCast(words) }, .int32);
+            errdefer api.free(w_arr);
+            const s_arr = try api.newData(s_host.ptr, &.{ 1, @intCast(n) }, .float32);
+            return .{ .weight = w_arr, .scales = s_arr, .mode = .fast6_g1 };
+        }
+    }.build;
+
+    const makeF8 = struct {
+        fn build(alloc: std.mem.Allocator, rng: std.Random, n: usize, groups: usize, dim: usize) !W.DenseLin {
+            const w_host = try alloc.alloc(i8, n * dim);
+            defer alloc.free(w_host);
+            for (w_host) |*v| v.* = @intCast(@as(i32, @intCast(rng.uintLessThan(u32, 255))) - 127);
+            const s_host = try alloc.alloc(f16, groups * n);
+            defer alloc.free(s_host);
+            for (s_host) |*v| v.* = @floatCast(0.002 + 0.02 * rng.float(f32));
+            const w_arr = try api.newData(w_host.ptr, &.{ @intCast(n), @intCast(dim) }, .int8);
+            errdefer api.free(w_arr);
+            const s_arr = try api.newData(s_host.ptr, &.{ @intCast(groups), @intCast(n) }, .float16);
+            return .{ .weight = w_arr, .scales = s_arr, .mode = .fast8 };
+        }
+    }.build;
+
+    const f6_0 = try makeF6(al, r, n0, k_words);
+    defer {
+        api.free(f6_0.weight);
+        api.free(f6_0.scales);
+    }
+    const f6_1 = try makeF6(al, r, n1, k_words);
+    defer {
+        api.free(f6_1.weight);
+        api.free(f6_1.scales);
+    }
+    const f6_pair = [2]W.DenseLin{ f6_0, f6_1 };
+
+    const f8_0 = try makeF8(al, r, n0, g_cnt, k);
+    defer {
+        api.free(f8_0.weight);
+        api.free(f8_0.scales);
+    }
+    const f8_1 = try makeF8(al, r, n1, g_cnt, k);
+    defer {
+        api.free(f8_1.weight);
+        api.free(f8_1.scales);
+    }
+    const f8_pair = [2]W.DenseLin{ f8_0, f8_1 };
+
+    for ([_]usize{ 1, 4, 8 }) |rows| {
+        const x_f32 = try al.alloc(f32, rows * k);
+        defer al.free(x_f32);
+        for (x_f32) |*v| v.* = (r.float(f32) - 0.5) * 2.0;
+        const x_arr_f32 = try api.newData(x_f32.ptr, &.{ @intCast(rows), @intCast(k) }, .float32);
+        defer api.free(x_arr_f32);
+        const x = try api.astype(x_arr_f32, .bfloat16);
+        defer api.free(x);
+
+        inline for (.{ f6_pair, f8_pair }) |pair| {
+            try std.testing.expect(canShareExpertInput(x, false, false, x, pair[0], pair[1]));
+            var o_shared: Ops = .{ .s = api.stream() };
+            defer o_shared.deinit();
+            var o_sep: Ops = .{ .s = api.stream() };
+            defer o_sep.deinit();
+            const got = try projections(&o_shared, x, 2, pair);
+            const ref0 = try linear(&o_sep, x, pair[0]);
+            const ref1 = try linearMaybeRotated(&o_sep, x, pair[1], false);
+            try std.testing.expectEqualSlices(u16, try api.data(u16, ref0), try api.data(u16, got[0]));
+            try std.testing.expectEqualSlices(u16, try api.data(u16, ref1), try api.data(u16, got[1]));
+        }
+    }
 }
 
 test "mistral5 A8 fusion preserves the non-NAX dense path and Flash width fallback" {

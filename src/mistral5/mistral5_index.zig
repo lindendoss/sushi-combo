@@ -54,13 +54,14 @@ pub const norm_source =
     \\    return;
     \\}
     \\threadgroup float red[8];
-    \\float4 buf[8], sum=0, sq=0;
+    \\bfloat4 buf[8];
+    \\float4 sum=0, sq=0;
     \\#pragma clang loop unroll(full)
     \\for(uint k=0;k<8;k++) {
     \\    uint i=tid+256*k;
     \\    if(i<n/4) {
-    \\        buf[k]=float4(reinterpret_cast<const device bfloat4*>(x+base)[i]);
-    \\        sum+=buf[k];
+    \\        buf[k]=reinterpret_cast<const device bfloat4*>(x+base)[i];
+    \\        sum+=float4(buf[k]);
     \\    }
     \\}
     \\float partial=simd_sum((sum.x+sum.y)+(sum.z+sum.w));
@@ -69,8 +70,8 @@ pub const norm_source =
     \\float mean=simd_sum(lane<8?red[lane]:0.f)/float(n);
     \\#pragma clang loop unroll(full)
     \\for(uint k=0;k<8;k++) if(tid+256*k<n/4) {
-    \\    buf[k]-=mean;
-    \\    sq=fma(buf[k],buf[k],sq);
+    \\    float4 v=float4(buf[k])-mean;
+    \\    sq=fma(v,v,sq);
     \\}
     \\partial=simd_sum((sq.x+sq.y)+(sq.z+sq.w));
     \\// All groups must finish reading the mean before reusing red.
@@ -84,7 +85,7 @@ pub const norm_source =
     \\    if(i<n/4) {
     \\        float4 scale=float4(reinterpret_cast<const device bfloat4*>(w)[i]);
     \\        float4 shift=float4(reinterpret_cast<const device bfloat4*>(bias)[i]);
-    \\        reinterpret_cast<device bfloat4*>(out+base)[i]=bfloat4(buf[k]*inv*scale+shift);
+    \\        reinterpret_cast<device bfloat4*>(out+base)[i]=bfloat4((float4(buf[k])-mean)*inv*scale+shift);
     \\    }
     \\}
 ;
@@ -148,8 +149,10 @@ const stage_keys =
     \\threadgroup float ks_s[32], qw_s[16];
     \\for(uint i=tid/32;i<32;i+=4) {
     \\    const device uchar* p=keys+size_t(min(s0+i,end_key-1))*132;
-    \\    half4 v=half4(m5_decode(reinterpret_cast<const device uchar4*>(p)[c]));
-    \\    *reinterpret_cast<threadgroup half4*>(&K_s[i][4*c])=v;
+    \\    uchar4 raw=reinterpret_cast<const device uchar4*>(p)[c];
+    \\    ushort4 m=ushort4(raw)&ushort(127);
+    \\    ushort4 bits=(m<<7)|((ushort4(raw)&ushort(128))<<8);
+    \\    *reinterpret_cast<threadgroup half4*>(&K_s[i][4*c])=select(as_type<half4>(bits)*half(256.h),half4(NAN),m==ushort(127));
     \\    if(c==0) ks_s[i]=*reinterpret_cast<const device float*>(p+128);
     \\}
 ;
@@ -158,8 +161,10 @@ const stage_query =
     \\    for(uint r=tid/32;r<16;r+=4) {
     \\        size_t id=size_t(min(t0+r,rows-1))*heads+h;
     \\        const device uchar* p=q+id*132;
-    \\        half4 v=half4(m5_decode(reinterpret_cast<const device uchar4*>(p)[c]));
-    \\        *reinterpret_cast<threadgroup half4*>(&Q_s[r][4*c])=v;
+    \\        uchar4 raw=reinterpret_cast<const device uchar4*>(p)[c];
+    \\        ushort4 m=ushort4(raw)&ushort(127);
+    \\        ushort4 bits=(m<<7)|((ushort4(raw)&ushort(128))<<8);
+    \\        *reinterpret_cast<threadgroup half4*>(&Q_s[r][4*c])=select(as_type<half4>(bits)*half(256.h),half4(NAN),m==ushort(127));
     \\        if(c==0) qw_s[r]=float(weights[id])*(*reinterpret_cast<const device float*>(p+128))*as_type<float>(WSCALE);
     \\    }
     \\    threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -184,7 +189,7 @@ pub const score_nax_source = stage_keys ++ "\n" ++
     \\        auto rc=acc.get_multidimensional_index(i);
     \\        sums[i]+=qw_s[rc[1]]*max(acc[i],0.f);
     \\    }
-    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    if(h+1u<heads) threadgroup_barrier(mem_flags::mem_threadgroup);
     \\}
     \\#pragma unroll
     \\for(ushort i=0;i<sums.get_capacity();i++) {
@@ -261,12 +266,66 @@ pub const score_mma_source =
     \\    }
     \\}
 ;
+pub const quant_batch_source =
+    \\uint lane = thread_position_in_threadgroup.x, h = threadgroup_position_in_grid.y;
+    \\uint slot_id = uint(meta[h*2u]), dst_row = uint(meta[h*2u+1u]);
+    \\device uchar* out = slot_id==0u?slot0:slot_id==1u?slot1:slot_id==2u?slot2:slot_id==3u?slot3:slot_id==4u?slot4:slot_id==5u?slot5:slot_id==6u?slot6:slot7;
+    \\device uchar* dst = out + size_t(dst_row)*132u;
+    \\float a[4], peak = 1e-10f;
+    \\for(uint i=0;i<4;i++) {
+    \\    a[i]=float(x[size_t(h)*128+lane+i*32]);
+    \\    peak=max(peak,abs(a[i]));
+    \\}
+    \\float scale=m5_scale(simd_max(peak));
+    \\if(lane==0) reinterpret_cast<device float*>(dst+128)[0]=scale;
+    \\for(uint i=0;i<4;i++) dst[lane+i*32]=m5_encode(a[i]/scale);
+;
+pub const score_batch_source =
+    \\uint lane=thread_index_in_simdgroup, j=8*threadgroup_position_in_grid.x;
+    \\uint t=threadgroup_position_in_grid.y, heads=uint(N_HEADS);
+    \\uint n=uint(meta[0]);
+    \\int4 m=reinterpret_cast<const device int4*>(meta)[1u+t];
+    \\uint slot_id=uint(m.x), visible=uint(m.y), q_row=uint(m.z);
+    \\if(j>=visible) {
+    \\    if(lane<8 && j+lane<n) scores[size_t(t)*n+j+lane]=-INFINITY;
+    \\    return;
+    \\}
+    \\const device uchar* keys=slot_id==0u?keys0:slot_id==1u?keys1:slot_id==2u?keys2:slot_id==3u?keys3:slot_id==4u?keys4:slot_id==5u?keys5:slot_id==6u?keys6:keys7;
+    \\// A 132-byte stride guarantees uchar4 alignment, but not uint4 alignment.
+    \\float4 key[8];
+    \\#pragma unroll
+    \\for(uint i=0;i<8;i++) {
+    \\    const device uchar* p=keys+size_t(min(j+i,visible-1u))*132;
+    \\    key[i]=m5_decode(reinterpret_cast<const device uchar4*>(p)[lane]);
+    \\}
+    \\float ks=lane<8 && j+lane<visible ? *reinterpret_cast<const device float*>(keys+size_t(j+lane)*132+128) : 0.f;
+    \\float4 lo=0, hi=0;
+    \\for(uint h=0;h<heads;h++) {
+    \\    size_t id=size_t(q_row)*heads+h;
+    \\    const device uchar* p=q+id*132;
+    \\    float4 query=m5_decode(reinterpret_cast<const device uchar4*>(p)[lane]);
+    \\    float weight=float(weights[id])*(*reinterpret_cast<const device float*>(p+128))*as_type<float>(WSCALE);
+    \\    float4 a,b;
+    \\    #pragma unroll
+    \\    for(uint i=0;i<4;i++) {
+    \\        a[i]=dot(query,key[i]);
+    \\        b[i]=dot(query,key[i+4]);
+    \\    }
+    \\    lo+=weight*max(simd_sum(a),0.f);
+    \\    hi+=weight*max(simd_sum(b),0.f);
+    \\}
+    \\if(lane<8 && j+lane<n)
+    \\    scores[size_t(t)*n+j+lane]=j+lane<visible ? (lane<4?lo:hi)[lane&3]*ks : -INFINITY;
+;
+pub const batch_wave = 8;
 pub const specs: []const mlp.custom.KernelSpec = &.{
     .{ .name = "sushi_m5_layer_norm", .source = norm_source, .inputs = &.{ input("x", .bfloat16), input("w", .bfloat16), input("bias", .bfloat16) }, .outputs = &.{output("out", .bfloat16)}, .params = &.{.{ .name = "EPS", .kind = .fc_int, .default_int = @bitCast(@as(f32, 1e-6)) }} },
     .{ .name = "sushi_m5_quant", .source = quant_source, .header = fp8_header, .inputs = &.{ input("x", .bfloat16), input("start", .int32) }, .outputs = &.{output("out", .uint8)} },
     .{ .name = "sushi_m5_score", .source = score_source, .header = fp8_header, .inputs = &.{ input("q", .uint8), input("keys", .uint8), input("weights", .bfloat16), input("start", .int32) }, .outputs = &.{output("scores", .float32)}, .params = &.{ .{ .name = "N_HEADS", .kind = .fc_int }, .{ .name = "WSCALE", .kind = .fc_int } } },
     .{ .name = "sushi_m5_score_mma", .source = score_mma_source, .header = fp8_header, .inputs = &.{ input("q", .uint8), input("keys", .uint8), input("weights", .bfloat16), input("start", .int32) }, .outputs = &.{output("scores", .float32)}, .params = &.{ .{ .name = "N_HEADS", .kind = .fc_int }, .{ .name = "WSCALE", .kind = .fc_int } } },
     .{ .name = "sushi_m5_score_nax", .source = score_nax_source, .nax = true, .header = fp8_header, .inputs = &.{ input("q", .uint8), input("keys", .uint8), input("weights", .bfloat16), input("start", .int32) }, .outputs = &.{output("scores", .float32)}, .params = &.{ .{ .name = "N_HEADS", .kind = .fc_int }, .{ .name = "WSCALE", .kind = .fc_int } } },
+    .{ .name = "sushi_m5_quant_batch", .source = quant_batch_source, .header = fp8_header, .inputs = &.{ input("x", .bfloat16), input("meta", .int32) }, .outputs = &.{ output("slot0", .uint8), output("slot1", .uint8), output("slot2", .uint8), output("slot3", .uint8), output("slot4", .uint8), output("slot5", .uint8), output("slot6", .uint8), output("slot7", .uint8) } },
+    .{ .name = "sushi_m5_score_batch", .source = score_batch_source, .header = fp8_header, .inputs = &.{ input("q", .uint8), input("keys0", .uint8), input("keys1", .uint8), input("keys2", .uint8), input("keys3", .uint8), input("keys4", .uint8), input("keys5", .uint8), input("keys6", .uint8), input("keys7", .uint8), input("weights", .bfloat16), input("meta", .int32) }, .outputs = &.{output("scores", .float32)}, .params = &.{ .{ .name = "N_HEADS", .kind = .fc_int }, .{ .name = "WSCALE", .kind = .fc_int } } },
 };
 
 pub const Norm = struct { w: A, bias: A };
@@ -385,16 +444,28 @@ fn quantizeSlice(keys: A, row_off: c_int, t: c_int, cache: A, start: A) !void {
     try api.launchInPlace(quant, &.{ kn, start }, &cfg, &.{cache});
 }
 
-pub fn selectFromBatch(s: api.Stream, proj: *const BatchProj, row_off: c_int, rows: c_int, cache: A, p0: c_int) !?A {
-    const t = rows;
-    try capacity(cache, 132, p0, t);
-    const n = p0 + t;
-    if (n > topk and proj.scores == null) return error.MissingIndices;
+pub fn quantizeBatch(keys: A, row_off: c_int, rows: c_int, caches: []const A, meta_arr: A) !void {
+    if (caches.len < 2 or caches.len > batch_wave or rows <= 0) return error.TensorShape;
+    const dims = api.getShape(keys);
+    if (dims.len != 2 or dims[1] != 128 or api.dtype(keys) != .bfloat16 or row_off < 0 or row_off > dims[0] - rows) return error.TensorShape;
+    const view = @import("mistral5_model.zig").rows;
+    const kn = try view(keys, @intCast(row_off), @intCast(row_off + rows));
+    defer api.free(kn);
+    var dsts: [batch_wave]A = undefined;
+    var cfg: api.KernelConfig = .{ .grid = .{ 32, rows, 1 }, .group = .{ 32, 1, 1 } };
+    for (0..batch_wave) |i| {
+        const c = caches[@min(i, caches.len - 1)];
+        dsts[i] = c;
+        try cfg.addOutput(api.getShape(c), .uint8);
+    }
+    try api.launchInPlace(try mlp.kernel(specs[5]), &.{ kn, meta_arr }, &cfg, &dsts);
+}
+
+fn selectScoresForSlot(s: api.Stream, proj: *const BatchProj, row_off: c_int, t: c_int, cache: A, p0: c_int) !A {
     const view = @import("mistral5_model.zig").rows;
     const start = try api.newData(&p0, &.{1}, .int32);
     defer api.free(start);
-    try quantizeSlice(proj.kn, row_off, t, cache, start);
-    if (n <= topk) return null;
+    const n = p0 + t;
     const scores = proj.scores.?;
     const n_heads = api.getShape(scores.weights)[1];
     const fq = try view(scores.fq, @intCast(row_off * n_heads), @intCast((row_off + t) * n_heads));
@@ -425,6 +496,127 @@ pub fn selectFromBatch(s: api.Stream, proj: *const BatchProj, row_off: c_int, ro
         row += chunk;
     }
     return try api.concat(parts, 0);
+}
+
+/// Quantize all wave index keys in one dispatch and batch short sparse score+topk passes.
+pub fn selectWave(
+    s: api.Stream,
+    proj: *const BatchProj,
+    row_off: c_int,
+    caches: []const A,
+    positions: []const c_int,
+    row_counts: []const c_int,
+    kv_meta: A,
+    picks_out: []?A,
+) !void {
+    if (caches.len < 2 or caches.len > batch_wave or positions.len != caches.len or row_counts.len != caches.len or picks_out.len != caches.len) return error.TensorShape;
+    var req_offs: [batch_wave]c_int = undefined;
+    var total_rows: c_int = 0;
+    for (0..caches.len) |i| {
+        try capacity(caches[i], 132, positions[i], row_counts[i]);
+        if (positions[i] + row_counts[i] > topk and proj.scores == null) return error.MissingIndices;
+        req_offs[i] = total_rows;
+        total_rows += row_counts[i];
+        picks_out[i] = null;
+    }
+    errdefer for (picks_out) |*p| {
+        if (p.*) |a| api.free(a);
+        p.* = null;
+    };
+    try mlp.check(kv_meta, .int32, &.{total_rows * 2});
+    try quantizeBatch(proj.kn, row_off, total_rows, caches, kv_meta);
+
+    var n_cand: usize = 0;
+    var cand_rows: c_int = 0;
+    var max_n: c_int = 0;
+    var sum_area: usize = 0;
+    var is_cand: [batch_wave]bool = @splat(false);
+    for (0..caches.len) |i| {
+        const p0 = positions[i];
+        const t = row_counts[i];
+        if (p0 + t > topk and t < 8 and p0 >= topk - 1) {
+            const w = scoreWidth(p0, t);
+            if (w <= std.math.maxInt(c_int) / 32) {
+                is_cand[i] = true;
+                n_cand += 1;
+                cand_rows += t;
+                max_n = @max(max_n, w);
+                sum_area += @as(usize, @intCast(t)) * @as(usize, @intCast(w));
+            }
+        }
+    }
+    const batch_area: usize = @as(usize, @intCast(cand_rows)) * @as(usize, @intCast(max_n));
+    // Bound padded scratch and compute on mixed-context waves (e.g. 128k + 4k) to <= 2x serial sum.
+    const use_batch_score = n_cand >= 2 and batch_area <= max_score_floats and batch_area <= sum_area * 2;
+    if (use_batch_score) {
+        const sc = proj.scores.?;
+        const n_heads = api.getShape(sc.weights)[1];
+        const allocator = std.heap.c_allocator;
+        const meta_len = 4 + @as(usize, @intCast(cand_rows)) * 4;
+        const meta_buf = try allocator.alloc(i32, meta_len);
+        defer allocator.free(meta_buf);
+        meta_buf[0] = max_n;
+        meta_buf[1] = 0;
+        meta_buf[2] = 0;
+        meta_buf[3] = 0;
+        var b_row: usize = 0;
+        var cand_off: [batch_wave]usize = undefined;
+        for (0..caches.len) |i| {
+            if (!is_cand[i]) continue;
+            cand_off[i] = b_row;
+            const p0 = positions[i];
+            const t = row_counts[i];
+            for (0..@intCast(t)) |r| {
+                const base = 4 + b_row * 4;
+                meta_buf[base + 0] = @intCast(i);
+                meta_buf[base + 1] = p0 + @as(c_int, @intCast(r)) + 1;
+                meta_buf[base + 2] = row_off + req_offs[i] + @as(c_int, @intCast(r));
+                meta_buf[base + 3] = 0;
+                b_row += 1;
+            }
+        }
+        const meta_arr = try api.newData(meta_buf.ptr, &.{@intCast(meta_len)}, .int32);
+        defer api.free(meta_arr);
+        var inputs: [11]A = undefined;
+        inputs[0] = sc.fq;
+        for (0..batch_wave) |i| inputs[1 + i] = caches[@min(i, caches.len - 1)];
+        inputs[9] = sc.weights;
+        inputs[10] = meta_arr;
+        const wscale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(@as(u32, @intCast(n_heads)) * 128)));
+        var cfg: api.KernelConfig = .{
+            .grid = .{ @divTrunc(max_n + 7, 8) * 32, cand_rows, 1 },
+            .group = .{ 32, 1, 1 },
+        };
+        try cfg.addOutput(&.{ cand_rows, max_n }, .float32);
+        try cfg.addTemplate("N_HEADS", .{ .int = n_heads });
+        try cfg.addTemplate("WSCALE", .{ .int = @bitCast(wscale) });
+        const scores_all = try api.launch1(try mlp.kernel(specs[6]), &inputs, &cfg);
+        defer api.free(scores_all);
+        const picks_all = try sparse.topkIndices(s, scores_all, topk);
+        defer api.free(picks_all);
+        const view = @import("mistral5_model.zig").rows;
+        for (0..caches.len) |i| {
+            if (!is_cand[i]) continue;
+            picks_out[i] = try view(picks_all, cand_off[i], cand_off[i] + @as(usize, @intCast(row_counts[i])));
+        }
+    }
+    for (0..caches.len) |i| {
+        if (use_batch_score and is_cand[i]) continue;
+        if (positions[i] + row_counts[i] <= topk) continue;
+        picks_out[i] = try selectScoresForSlot(s, proj, row_off + req_offs[i], row_counts[i], caches[i], positions[i]);
+    }
+}
+
+pub fn selectFromBatch(s: api.Stream, proj: *const BatchProj, row_off: c_int, rows: c_int, cache: A, p0: c_int) !?A {
+    const t = rows;
+    try capacity(cache, 132, p0, t);
+    const n = p0 + t;
+    if (n > topk and proj.scores == null) return error.MissingIndices;
+    const start = try api.newData(&p0, &.{1}, .int32);
+    defer api.free(start);
+    try quantizeSlice(proj.kn, row_off, t, cache, start);
+    if (n <= topk) return null;
+    return try selectScoresForSlot(s, proj, row_off, t, cache, p0);
 }
 
 const q_tile: c_int = 512;
@@ -671,5 +863,118 @@ test "mistral5_index joined projections match serial dense, crossing and decode 
             try std.testing.expectEqualSlices(i32, try api.data(i32, expected.?), try api.data(i32, actual.?));
         }
         off += t;
+    }
+
+    // Direct selectWave parity across partial wave (4 < 8): dense + crossing + two heterogeneous sparse slots.
+    const w_rc = [_]c_int{ 1, 2, 1, 2 };
+    const w_pos = [_]c_int{ topk - 3, topk - 2, topk + 1, topk + 2 };
+    var c_ser: [4]A = undefined;
+    var c_wav: [4]A = undefined;
+    var n_c: usize = 0;
+    defer for (0..n_c) |ci| {
+        api.free(c_ser[ci]);
+        api.free(c_wav[ci]);
+    };
+    for (0..4) |ci| {
+        c_ser[ci] = try api.newData(&prefix, &.{ prefix.len, 132 }, .uint8);
+        c_wav[ci] = try api.newData(&prefix, &.{ prefix.len, 132 }, .uint8);
+        n_c += 1;
+    }
+    var kv_meta_buf: [6 * 2]i32 = undefined;
+    var w_off: usize = 0;
+    for (0..4) |ci| {
+        for (0..@intCast(w_rc[ci])) |r| {
+            kv_meta_buf[w_off * 2 + 0] = @intCast(ci);
+            kv_meta_buf[w_off * 2 + 1] = w_pos[ci] + @as(c_int, @intCast(r));
+            w_off += 1;
+        }
+    }
+    const kv_meta = try api.newData(&kv_meta_buf, &.{@intCast(kv_meta_buf.len)}, .int32);
+    defer api.free(kv_meta);
+    var wave_picks: [4]?A = .{ null, null, null, null };
+    defer for (wave_picks) |p| if (p) |a| api.free(a);
+    try selectWave(s, &batch, 0, &c_wav, &w_pos, &w_rc, kv_meta, &wave_picks);
+
+    var s_off: c_int = 0;
+    for (0..4) |ci| {
+        const ser_pick = try selectFromBatch(s, &batch, s_off, w_rc[ci], c_ser[ci], w_pos[ci]);
+        defer if (ser_pick) |a| api.free(a);
+        try std.testing.expectEqualSlices(u8, try api.data(u8, c_ser[ci]), try api.data(u8, c_wav[ci]));
+        if (w_pos[ci] + w_rc[ci] <= topk) {
+            try std.testing.expect(ser_pick == null and wave_picks[ci] == null);
+        } else {
+            try std.testing.expectEqualSlices(i32, try api.data(i32, ser_pick.?), try api.data(i32, wave_picks[ci].?));
+        }
+        s_off += w_rc[ci];
+    }
+}
+
+test "mistral5_index score_nax matches scoreRef across heads and partial key tiles" {
+    try api.requireGpu();
+    if (!@import("sushi_device").current().has(.matrix_g17)) return error.SkipZigTest;
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const scope = api.enter(api.stream());
+    defer scope.end();
+    var rng = std.Random.DefaultPrng.init(42);
+    const rand = rng.random();
+    const max_keys: usize = 2049;
+    const max_rows: usize = 17;
+    const max_heads: usize = 8;
+    var key_blocks: [max_keys]Block = undefined;
+    var tmp: [128]f32 = undefined;
+    for (&key_blocks) |*b| {
+        for (&tmp) |*v| v.* = (rand.float(f32) - 0.5) * 2.0;
+        b.* = quantRef(&tmp, 1e-6);
+    }
+    var q_blocks: [max_rows * max_heads]Block = undefined;
+    for (&q_blocks) |*b| {
+        for (&tmp) |*v| v.* = (rand.float(f32) - 0.5) * 2.0;
+        b.* = quantRef(&tmp, 1e-6);
+    }
+    var w_bits: [max_rows * max_heads]u16 = undefined;
+    for (&w_bits) |*w| {
+        const val: f32 = (rand.float(f32) - 0.3) * 4.0;
+        w.* = @truncate(@as(u32, @bitCast(mlp.bf(val))) >> 16);
+    }
+    const keys = try api.newData(&key_blocks, &.{ max_keys, 132 }, .uint8);
+    defer api.free(keys);
+    const nax_kernel = try mlp.kernel(specs[4]);
+    inline for (.{ 4, 8 }) |n_heads| {
+        inline for (.{ 8, 17 }) |t| {
+            const p0: c_int = max_keys - t;
+            const n = scoreWidth(p0, t);
+            const q_count = t * n_heads;
+            const q = try api.newData(q_blocks[0..q_count], &.{ q_count, 132 }, .uint8);
+            defer api.free(q);
+            const weights = try api.newData(w_bits[0..q_count], &.{ t, n_heads }, .bfloat16);
+            defer api.free(weights);
+            const start = try api.newData(&p0, &.{1}, .int32);
+            defer api.free(start);
+            const wscale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(n_heads * 128)));
+            var cfg: api.KernelConfig = .{ .grid = scoreGridFor(t, n, true), .group = .{ 128, 1, 1 } };
+            try cfg.addOutput(&.{ t, n }, .float32);
+            try cfg.addTemplate("N_HEADS", .{ .int = n_heads });
+            try cfg.addTemplate("WSCALE", .{ .int = @bitCast(wscale) });
+            const out = try api.launch1(nax_kernel, &.{ q, keys, weights, start }, &cfg);
+            defer api.free(out);
+            const got = try api.data(f32, out);
+            var w_f32: [n_heads]f32 = undefined;
+            for (0..t) |row| {
+                for (0..n_heads) |h| w_f32[h] = @bitCast(@as(u32, w_bits[row * n_heads + h]) << 16);
+                const causal_end: usize = @intCast(p0 + @as(c_int, @intCast(row)));
+                for (0..@intCast(n)) |col| {
+                    const actual = got[row * @as(usize, @intCast(n)) + col];
+                    if (col > causal_end) {
+                        try std.testing.expect(actual == -std.math.inf(f32));
+                    } else {
+                        const expected = scoreRef(q_blocks[row * n_heads ..][0..n_heads], &key_blocks[col], &w_f32);
+                        const tol = @max(@as(f32, 1e-4), @abs(expected) * 1e-3);
+                        try std.testing.expectApproxEqAbs(expected, actual, tol);
+                    }
+                }
+            }
+        }
     }
 }

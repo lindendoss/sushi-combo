@@ -54,6 +54,7 @@ pub fn applyModelSettings(config: *ModelConfig, o: model_settings.Override) void
     };
     config.overrides.mtp = o.mtp;
     config.overrides.memory_budget_tenths = o.memory_budget_gb orelse 0;
+    config.overrides.weight_budget_tenths = o.weight_budget_gb orelse 0;
     config.overrides.ssd_budget_gb = o.ssd_budget_gb orelse 0;
     config.overrides.budget_settings_conflict = o.budget_conflict;
     config.overrides.ssd_prefetch = o.ssd_prefetch;
@@ -68,6 +69,18 @@ pub fn applyModelSettings(config: *ModelConfig, o: model_settings.Override) void
     config.overrides.top_p = o.top_p;
     config.overrides.top_k = o.top_k;
     config.overrides.expert_cache_bias = o.expert_cache_bias;
+    if (o.expert_cache_bias) |b| if (b == .preset and b.preset == .auto) {
+        const traits = admission.expertStream(config);
+        if (!traits.cache_bias_auto) {
+            if (traits.cache_bias) {
+                config.overrides.expert_cache_bias = .{ .preset = .medium };
+                log.warn("[model-settings] expert_cache_bias auto fell back to medium: this model has no per-layer auto calibration\n", .{});
+            } else {
+                config.overrides.expert_cache_bias = null;
+                log.warn("[model-settings] expert_cache_bias auto ignored: this model has no cache-favoring pick\n", .{});
+            }
+        }
+    };
     config.overrides.prefill_chunk_max = o.prefill_chunk_max;
     config.overrides.prefill_chunk_min = o.prefill_chunk_min;
     config.overrides.max_concurrent = o.max_concurrent;
@@ -96,12 +109,23 @@ pub fn applyModelSettings(config: *ModelConfig, o: model_settings.Override) void
         config.loop.spec.exit_cos_given = false;
     }
     if (yarnFactorIgnoredLine(config, o.yarn_factor)) |line| log.warn("{s}\n", .{line});
-    if (streaming_budget_mod.resolveBudget(0, 0, config.overrides.memory_budget_tenths, config.overrides.ssd_budget_gb, config.supportsExpertStreaming()).setting_ignored) {
+    const resolved_budget = streaming_budget_mod.resolveBudgetDual(
+        0,
+        0,
+        0,
+        config.overrides.memory_budget_tenths,
+        config.overrides.weight_budget_tenths,
+        config.overrides.ssd_budget_gb,
+        config.supportsExpertStreaming(),
+    ) catch null;
+    if (resolved_budget) |rb| if (rb.setting_ignored) {
         if (config.overrides.memory_budget_tenths > 0)
             log.warn("[model-settings] memory_budget_gb ignored: this checkpoint does not stream experts from SSD\n", .{});
+        if (config.overrides.weight_budget_tenths > 0)
+            log.warn("[model-settings] weight_budget_gb ignored: this checkpoint does not stream experts from SSD\n", .{});
         if (config.overrides.ssd_budget_gb > 0)
             log.warn("[model-settings] ssd_budget_gb ignored: this checkpoint does not stream experts from SSD\n", .{});
-    }
+    };
 }
 
 /// Total load-time Metal-resident weight + expert-streaming cache/scratch bytes held before serving.
@@ -615,6 +639,34 @@ test "a model-settings kv_quant the MLA latent cannot store is dropped at stampi
     var qwen = ModelConfig{ .model_type = "qwen4_exp" };
     applyModelSettings(&qwen, .{ .kv_quant = KVQuantConfig.affine(4) });
     try testing.expectEqual(@as(u8, 4), qwen.overrides.kv_quant.?.bits);
+}
+
+test "a saved expert_cache_bias auto on a model without cache_bias_auto falls back to medium (or null without cache_bias)" {
+    if (@import("../arch/registry.zig").ofModelType("hy_v4_flash") != null) {
+        var hy = ModelConfig{ .model_type = "hy_v4_flash", .expert_layout = .exl3_k4 };
+        applyModelSettings(&hy, .{ .expert_cache_bias = .{ .preset = .auto } });
+        try testing.expectEqual(@as(?model_settings.ExpertCacheBias, .{ .preset = .medium }), hy.overrides.expert_cache_bias);
+        applyModelSettings(&hy, .{ .expert_cache_bias = .{ .preset = .low } });
+        try testing.expectEqual(@as(?model_settings.ExpertCacheBias, .{ .preset = .low }), hy.overrides.expert_cache_bias);
+        var hy_bf16 = ModelConfig{ .model_type = "hy_v4_flash", .expert_layout = .bf16_fused };
+        applyModelSettings(&hy_bf16, .{ .expert_cache_bias = .{ .preset = .auto } });
+        try testing.expect(hy_bf16.overrides.expert_cache_bias == null);
+    }
+    if (@import("../arch/registry.zig").ofModelType("step5_vl") != null) {
+        var s5 = ModelConfig{ .model_type = "step5_vl", .expert_layout = .exl3_k4 };
+        applyModelSettings(&s5, .{ .expert_cache_bias = .{ .preset = .auto } });
+        try testing.expectEqual(@as(?model_settings.ExpertCacheBias, .{ .preset = .medium }), s5.overrides.expert_cache_bias);
+    }
+    if (@import("../arch/registry.zig").ofModelType("glm5_next") != null) {
+        var glm = ModelConfig{ .model_type = "glm5_next" };
+        applyModelSettings(&glm, .{ .expert_cache_bias = .{ .preset = .auto } });
+        try testing.expect(glm.overrides.expert_cache_bias == null);
+    }
+    if (@import("../arch/registry.zig").ofModelType("qwen4_exp") != null) {
+        var qw = ModelConfig{ .model_type = "qwen4_exp", .expert_layout = .exl3_k4 };
+        applyModelSettings(&qw, .{ .expert_cache_bias = .{ .preset = .auto } });
+        try testing.expectEqual(@as(?model_settings.ExpertCacheBias, .{ .preset = .auto }), qw.overrides.expert_cache_bias);
+    }
 }
 
 test "a saved yarn_factor an arch cannot read is ignored with a line naming why; one the parse applied says nothing" {

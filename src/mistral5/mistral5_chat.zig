@@ -11,9 +11,8 @@ const testing = std.testing;
 pub const model_types = [_][]const u8{ "mistral5", "mistral_large5" };
 pub const fixtures = @import("mistral5_fixtures.zig");
 pub const default_effort: eff.Effort = .high;
-pub const think_off_refusal = "Mistral 5 supports low, high and max reasoning effort. Thinking cannot be disabled.";
-pub const effort: eff.Offer = .{ .table = eff.makeSpec("mistral5", "Mistral 5", &.{ .low, .high, .max }, &.{}, false, .{ .default = .high, .rows = .{
-    .{ .offered = false },
+pub const effort: eff.Offer = .{ .table = eff.makeSpec("mistral5", "Mistral 5", &.{ .low, .high, .max }, &.{}, true, .{ .default = .high, .rows = .{
+    .{ .offered = true },
     .{ .offered = true, .sends = .{ .word = .low } },
     .{ .offered = false },
     .{ .offered = true, .sends = .{ .word = .high } },
@@ -41,7 +40,8 @@ pub const pin: @import("../arch/chat.zig").Pin = .{ .template = release_template
 /// render as mistral_common's `Tool` dump and call arguments as `json.dumps`.
 pub const release_template =
     \\<s>
-    \\{%- set level = reasoning_effort | default('high', true) -%}
+    \\{%- set thinking_off = (enable_thinking is defined and enable_thinking is false) or (reasoning_effort is defined and reasoning_effort in ['off', 'none']) -%}
+    \\{%- set level = 'low' if thinking_off else (reasoning_effort | default('high', true)) -%}
     \\{%- if level not in ['low','high','max'] -%}{{ raise_exception('Unsupported Mistral reasoning effort') }}{%- endif -%}
     \\{%- set ns = namespace(first=true, start=0, pending=false, sep=false, images=0, before=false, after=false) -%}
     \\{%- for m in messages -%}
@@ -149,6 +149,7 @@ pub const release_template =
     \\  {%- endif -%}
     \\  [MODEL_SETTINGS]{"reasoning_effort": "{{ level }}"}[/MODEL_SETTINGS]
     \\{%- endif -%}
+    \\{%- if add_generation_prompt and thinking_off -%}[THINK][/THINK]{%- endif -%}
 ;
 
 /// Render OpenAI JSON in the caller's request arena. Serving uses the same
@@ -271,8 +272,8 @@ test "Mistral v15 effort and prompt bytes" {
         \\[{"role":"system","content":"Be brief."},{"role":"user","content":"Hi"}]
     ;
     const arms = effort.table.table.offeredArms();
-    try testing.expectEqual(@as(usize, 3), arms.len);
-    try testing.expect(!effort.table.off_offerable);
+    try testing.expectEqual(@as(usize, 4), arms.len);
+    try testing.expect(effort.table.off_offerable);
     try testing.expectEqual(eff.Effort.high, effort.table.table.default);
     for ([_]?eff.Effort{ null, .low, .high, .max }) |word| {
         var arena = std.heap.ArenaAllocator.init(testing.allocator);
@@ -280,6 +281,13 @@ test "Mistral v15 effort and prompt bytes" {
         const a = arena.allocator();
         const expected = try std.fmt.allocPrint(a, "<s>[SYSTEM_PROMPT]Be brief.[/SYSTEM_PROMPT][MODEL_SETTINGS]{{\"reasoning_effort\": \"{s}\"}}[/MODEL_SETTINGS][INST]Hi[/INST]", .{@tagName(word orelse .high)});
         try testing.expectEqualStrings(expected, try renderPrompt(a, messages, null, word));
+    }
+    {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const expected = "<s>[SYSTEM_PROMPT]Be brief.[/SYSTEM_PROMPT][MODEL_SETTINGS]{\"reasoning_effort\": \"low\"}[/MODEL_SETTINGS][INST]Hi[/INST][THINK][/THINK]";
+        try testing.expectEqualStrings(expected, try renderPrompt(a, messages, null, .off));
     }
     try expectError(error.UnsupportedEffort, renderPrompt(testing.allocator, messages, null, .medium));
 }

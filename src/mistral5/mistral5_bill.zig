@@ -121,7 +121,7 @@ pub fn offloadAdmittedConcurrency(c: *const Config, mtp_on: bool, pool_bytes: u6
 /// Exact worst-case `.kvp` spill bytes for one Mistral 5 slot at `ctx_tokens` (handles heterogeneous
 /// FP8 trunk + BF16 MTP packing densities accurately).
 pub fn spillBytesPerRequestFor(c: *const Config, mtp_on: bool, ctx_tokens: u64) u64 {
-    if (ctx_tokens == 0 or c.num_dsa_blocks == 0) return 0;
+    if (ctx_tokens == 0 or pageGeometryFor(c, mtp_on).offloaded_layers == 0) return 0;
     const trunk_layout = slab_layout.SlabLayout.init(c.dsa.fp8_kv_cache);
     var total_pages: u64 = @as(u64, c.num_dsa_blocks) *| trunk_layout.pagesForRows(ctx_tokens);
     if (mtp_on) {
@@ -262,7 +262,7 @@ fn isMultiWave(config: *const ModelConfig, c: *const Config) bool {
     return !c.hybridProbe() and config.expert_streaming and !config.expert_resident;
 }
 
-fn pair1Scratch(chunk: u64, ranks: u64, h: u64, l: u64) u64 {
+fn pair1ScratchFor(chunk: u64, ranks: u64, h: u64, l: u64) u64 {
     const rows = chunk *| ranks;
     const per_route = 8 * @sizeOf(u32); // order, window and descriptor
     const metadata = rows *| per_route;
@@ -270,8 +270,10 @@ fn pair1Scratch(chunk: u64, ranks: u64, h: u64, l: u64) u64 {
     const plane = 4 * l;
     const pair = @import("mistral5_pair1_moe.zig");
     const nax = @import("sushi_device").current().has(.matrix_g17);
-    // Decode runs on every device for one token. Short tails can peak at either split boundary.
-    const decode = @min(chunk, if (nax) @as(u64, 1) else pair.decode_tokens);
+    // Decode runs up to decodeTokensG17(h) on NAX (16 for <=4096 hidden e.g. Nano, 4 for Flash)
+    // and decode_tokens otherwise. Short tails can peak at either split boundary.
+    const decode_limit: u64 = if (nax) @intCast(pair.decodeTokensG17(h)) else pair.decode_tokens;
+    const decode = @min(chunk, decode_limit);
     const live = @max(up * ranks, plane); // staged hidden rows during W2 or mixed output during finish
     var peak = metadata +| chunk *| (live + plane * ranks);
     inline for (pair.decode_splits) |split| {
@@ -293,6 +295,14 @@ fn pair1Scratch(chunk: u64, ranks: u64, h: u64, l: u64) u64 {
     return @max(peak, metadata +| @max(stage, down, split));
 }
 
+fn pair1Scratch(chunk: u64, ranks: u64, h: u64, l: u64) u64 {
+    const full = pair1ScratchFor(chunk, ranks, h, l);
+    if (h <= 4096) return full;
+    // Ragged PAIR1 banks can have bank.max_h <= 4096 even when configured h > 4096,
+    // which stays on FP32 decode through decodeTokensG17(4096) = 16 tokens.
+    return @max(full, pair1ScratchFor(chunk, ranks, 4096, l));
+}
+
 fn prefillScratchBytesFor(c: *const Config, chunk: u64, multi_wave: bool) u64 {
     if (chunk == 0) return 0;
     const streams = chunk *| c.wide_res.num_streams *| c.dim *| @sizeOf(f32);
@@ -305,22 +315,23 @@ fn prefillScratchBytesFor(c: *const Config, chunk: u64, multi_wave: bool) u64 {
     const gdp_peak = chunk *| (proj *| 4 +| ch *| 4 +| v *| 8);
     const h: u64 = if (isPair1(c)) std.mem.alignForward(u64, c.moe.expert_hidden_dim, 128) else c.moe.expert_hidden_dim;
     const l: u64 = c.moe.latent_dim;
-    // Routed MoE peak per (token, rank) pair:
-    // - MXFP4 NAX (M5 matrix_g17) quantizes the hidden activation to INT8 + FP32 block-32 scales (h + h/8)
-    //   alongside the FP32 output (4*l); multi-wave streaming adds wave_latent (2*l) or 3x FP32 concat/take (12*l).
-    // - Non-NAX MXFP4 (dense `mistral5_moe.project` and ragged `mistral5_lossless_kernels`) materializes
-    //   the routed hidden activation in FP32 (4*h) alongside the FP32 down-projection output (4*l);
-    //   multi-wave streaming (`StreamEngine.runWave`) additionally holds `wave_latent` (2*l, plus `x_f32` 4*l on dense).
-    const routed: u64 = if (moeUsesNax(c, chunk))
-        if (multi_wave) @max(h +| h / 8 +| l *| 6, l *| 12) else h +| h / 8 +| l *| @sizeOf(f32)
-    else blk: {
-        const base = (h +| l) *| @sizeOf(f32);
+    const ranks: u64 = c.moe.top_k;
+    const routes = if (isPair1(c)) pair1Scratch(chunk, ranks, h, l) else blk: {
+        // FP32 hidden and output overlap wave_latent and, on dense banks, x_f32.
         const wave_extra: u64 = if (!multi_wave) 0 else if (c.pack != null) l *| 2 else l *| 6;
-        break :blk base +| wave_extra;
+        const non_nax_routed = (h +| l) *| @sizeOf(f32) +| wave_extra;
+        if (!moeUsesNax(c, chunk)) break :blk chunk *| ranks *| non_nax_routed;
+
+        // A shorter tail can still need FP32 hidden rows when the full chunk uses INT8.
+        const nax_routed = if (multi_wave) @max(h +| h / 8 +| l *| 6, l *| 12) else h +| h / 8 +| l *| @sizeOf(f32);
+        const non_nax_tail = if (c.pack != null)
+            @min(chunk, @as(u64, 63), if (ranks > 0) 512 / ranks else 63)
+        else
+            @min(chunk, 15);
+        break :blk @max(chunk *| ranks *| nax_routed, non_nax_tail *| ranks *| non_nax_routed);
     };
     // A previous FP32 sum survives while the next PAIR1 wave runs.
     const accumulator: u64 = if (isPair1(c) and multi_wave) l *| @sizeOf(f32) else 0;
-    const routes = if (isPair1(c)) pair1Scratch(chunk, c.moe.top_k, h, l) else chunk *| c.moe.top_k *| routed;
     const moe_peak = routes +| chunk *| (accumulator +|
         @as(u64, c.moe.num_shared_experts) *| c.moe.expert_hidden_dim *| 4);
     const dense_peak = chunk *| c.hidden_dim *| 6;
@@ -369,7 +380,7 @@ pub fn requestBill(config: *const ModelConfig, seq: u64, max_tokens: u32, kv_bit
     else
         ledgerTermsForWithMtp(&c, kv_bits, 1, 0, mtp);
     const total = seq +| max_tokens;
-    const fwd = @min(chunk, total -| warm.matched_tokens);
+    const fwd = @min(chunk, seq -| warm.matched_tokens);
     return t.at(total) +| prefillScratchBytesFor(&c, scratchRows(&c, fwd, mtp), isMultiWave(config, &c));
 }
 
@@ -788,4 +799,188 @@ test "mistral5 PAIR1 decode scratch covers single-token NAX and short non-NAX ta
         const peak = tokens * 8 * (32 + 4 * 4096 + 4 * 4 * 2048);
         try std.testing.expectEqual(peak, pair1Scratch(if (has_nax) 1 else 11, 8, 4096, 2048));
     }
+}
+
+test "mistral5 PAIR1 NAX decode scratch covers Nano and Flash shapes at c=4" {
+    const device = @import("sushi_device").forceMatrix(true);
+    defer device.end();
+    inline for (.{
+        .{ .ranks = 10, .h = 4096, .l = 768 }, // Nano
+        .{ .ranks = 10, .h = 7168, .l = 1536 }, // Flash
+    }) |shape| {
+        const peak: u64 = 4 * shape.ranks * (32 + 4 * shape.h + 4 * 4 * shape.l);
+        try std.testing.expectEqual(peak, pair1Scratch(4, shape.ranks, shape.h, shape.l));
+    }
+}
+
+test "mistral5 PAIR1 NAX decode scratch covers Nano and Flash shapes at c=8 and c=16" {
+    const device = @import("sushi_device").forceMatrix(true);
+    defer device.end();
+    // Nano (h=4096, l=768): stays on FP32 decode through c=16 (4-way split-K at c=8, 2-way at c=16).
+    const nano_8: u64 = 8 * 10 * (32 + 4 * 4096 + 4 * 4 * 768);
+    try std.testing.expectEqual(nano_8, pair1Scratch(8, 10, 4096, 768));
+    const nano_16: u64 = 16 * 10 * (32 + 4 * 4096 + 2 * 4 * 768);
+    try std.testing.expectEqual(nano_16, pair1Scratch(16, 10, 4096, 768));
+    // Flash (h=7168, l=1536): full bank switches to INT8 NAX after c=4, but a ragged bank with
+    // max_h<=4096 stays on 4-way split-K FP32 decode at c=8 (exceeding Flash's INT8 stage peak).
+    const flash_ragged_8: u64 = 8 * 10 * (32 + 4 * 4096 + 4 * 4 * 1536);
+    try std.testing.expectEqual(flash_ragged_8, pair1Scratch(8, 10, 7168, 1536));
+    const mid: u64 = 7168 + 7168 / 128 * 4;
+    const flash_16: u64 = 16 * 10 * (32 + 4 * 7168 + mid);
+    try std.testing.expectEqual(flash_16, pair1Scratch(16, 10, 7168, 1536));
+}
+
+test "mistral5 PAIR1 NAX decode scratch covers ragged max_h=4096 when configured h>4096" {
+    const device = @import("sushi_device").forceMatrix(true);
+    defer device.end();
+    const h: u64 = 4224;
+    const l: u64 = 1536;
+    const top_k: u64 = 10;
+    const chunk: u64 = 8;
+    const ragged_4way_peak: u64 = chunk * top_k * (32 + 4 * 4096 + 4 * 4 * l);
+    try std.testing.expect(pair1Scratch(chunk, top_k, h, l) >= ragged_4way_peak);
+    try std.testing.expectEqual(ragged_4way_peak, pair1Scratch(chunk, top_k, h, l));
+    try std.testing.expectEqual(ragged_4way_peak, pair1Scratch(chunk, top_k, 4096, l));
+}
+
+test "mistral5 coolerPipelineScope separates expert_cache_slots, float specialization constants, and SUSHI_M5_NAX_MIN_ROWS" {
+    const t = std.testing;
+    const scope = @import("arch.zig").coolerPipelineScope;
+    var config: ModelConfig = .{
+        .model_type = "mistral5",
+        .mistral5 = try Config.parseParamsJson(t.allocator, fixtures.config),
+        .stream_mtp_head = true,
+        .expert_streaming = true,
+        .expert_resident = false,
+        .expert_cache_slots = 64,
+    };
+    const c = &config.mistral5.?;
+    defer c.deinit(t.allocator);
+
+    const streamed = scope(&config);
+    config.expert_cache_slots = 128;
+    try t.expect(!std.mem.eql(u8, &streamed, &scope(&config)));
+    config.expert_cache_slots = 0;
+    const implicit = scope(&config);
+    config.expert_cache_slots = 2;
+    try t.expectEqual(implicit, scope(&config));
+
+    config.expert_resident = true;
+    config.expert_cache_slots = 64;
+    const resident = scope(&config);
+    config.expert_cache_slots = 128;
+    try t.expectEqual(resident, scope(&config));
+
+    for ([_]*f32{ &c.norm_eps, &c.wide_res.max_forget, &c.moe.routed_scale, &c.dsa.norm_eps, &c.mtp.?.dsa.norm_eps }) |field| {
+        const original = field.*;
+        defer field.* = original;
+        field.* = @bitCast(@as(u32, @bitCast(original)) ^ 1);
+        try t.expect(!std.mem.eql(u8, &resident, &scope(&config)));
+    }
+
+    const env = struct {
+        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+    };
+    for ([_][*:0]const u8{
+        "SUSHI_M5_NAX_MIN_ROWS",
+        "SUSHI_M5_P1_UP_NSG",
+        "SUSHI_M5_P1_DOWN_NSG",
+        "SUSHI_M5_P1_SPLITK",
+        "SUSHI_EXL3_M16_F16",
+        "SUSHI_EXL3_PAIR_NSG",
+        "SUSHI_EXL3_DOWN_NSG",
+        "SUSHI_EXL3_PAIR_NSPLIT",
+    }) |key| {
+        const saved = if (std.c.getenv(key)) |v| try t.allocator.dupeSentinel(u8, std.mem.span(v), 0) else null;
+        defer if (saved) |v| t.allocator.free(v);
+        defer _ = if (saved) |v| env.setenv(key, v, 1) else env.unsetenv(key);
+        try t.expectEqual(0, env.setenv(key, "1", 1));
+        const v1 = scope(&config);
+        try t.expectEqual(0, env.setenv(key, "16", 1));
+        try t.expect(!std.mem.eql(u8, &v1, &scope(&config)));
+    }
+}
+
+test "mistral5 MTP-only attention config bills nonzero spill and enables kvp_required" {
+    const t = std.testing;
+    const a = t.allocator;
+    var params = try std.json.parseFromSlice(std.json.Value, a, fixtures.config, .{});
+    defer params.deinit();
+    params.value.object.getPtr("n_layers").?.* = .{ .integer = 2 };
+    params.value.object.getPtr("hybrid_layer_pattern").?.* = .{ .string = "ME" };
+    params.value.object.getPtr("dsa").?.object.getPtr("sharing").?.* = .null;
+    const json = try std.json.Stringify.valueAlloc(a, params.value, .{});
+    defer a.free(json);
+    var c = try Config.parseParamsJson(a, json);
+    defer c.deinit(a);
+    try t.expectEqual(0, c.num_dsa_blocks);
+    try t.expectEqual(1, c.mtp.?.n_layers);
+    try t.expectEqual(0, spillBytesPerRequestFor(&c, false, 17));
+    try t.expectEqual(kv_offload_types.kvp_header_bytes + 2 * slab_layout.SlabLayout.default_page_bytes, spillBytesPerRequestFor(&c, true, 17));
+
+    try expectOffloadedPoints(c, 1, 0);
+}
+
+test "mistral5 offloaded disk estimates keep the lagging MTP index in each point across spans" {
+    const a = std.testing.allocator;
+    var c = try Config.parseParamsJson(a, fixtures.config);
+    defer c.deinit(a);
+    try expectOffloadedPoints(c, 32, 8);
+}
+
+fn expectOffloadedPoints(c: Config, gdp: usize, dsa: usize) !void {
+    const t = std.testing;
+    const a = t.allocator;
+    const prefix = @import("mistral5_prefix.zig");
+    const span = prefix.checkpoint_stride;
+    const width: usize = @import("mistral5_state.zig").index_width;
+    const config: ModelConfig = .{ .mistral5 = c, .stream_mtp_head = true, .kv_offload_active = true };
+    var tier: @import("../kv_disk_cache.zig").DiskTier = undefined;
+    tier.allocator = a;
+    tier.grown = null;
+    defer if (tier.grown) |g| a.free(g.divs);
+    try prefix.setDiskGrownSpec(a, &config, &tier);
+    try t.expect(tier.kvp_required);
+    const g = tier.grown.?;
+    try t.expectEqual(dsa * width, g.row_bytes);
+    try t.expectEqual(gdp + dsa, g.divs.len);
+    for (g.divs[0..gdp]) |div| try t.expectEqual(0, div);
+    for (g.divs[gdp..]) |div| try t.expectEqual(1, div);
+
+    // Use the checkpoint byte count to exercise the disk estimator without allocating tensors.
+    for ([_]usize{ span, 2 * span, 3 * span + 7 }) |pos| {
+        const head = (pos - 1) * width;
+        const cp: @import("../trunk.zig").SSMCheckpoint = .{ .pos = pos, .layers = &.{}, .released_bytes = pos * dsa * width + head };
+        const tail = (pos % span) * dsa * width;
+        try t.expectEqual(@import("../kv_disk_types.zig").FILE_OVERHEAD_BYTES + head + tail, tier.pointFileBytes(&cp));
+    }
+}
+
+test "mistral5 requestBill excludes max_tokens from prefill width and prefillScratchBytes is monotonic across NAX cliff" {
+    const t = std.testing;
+    const nax = @import("sushi_device").forceMatrix(true);
+    defer nax.end();
+    var config: ModelConfig = .{ .mistral5 = try Config.parseParamsJson(t.allocator, fixtures.flash_config) };
+    const c = &config.mistral5.?;
+    defer c.deinit(t.allocator);
+    c.pack = .{ .expert_format = .mxfp4 };
+    for ([_]bool{ false, true }) |multi_wave| {
+        var previous: u64 = 0;
+        for (1..65) |rows| {
+            const scratch = prefillScratchBytesFor(c, rows, multi_wave);
+            try t.expect(scratch >= previous);
+            previous = scratch;
+        }
+    }
+    const terms = ledgerTermsForWithMtp(c, 8, 1, 0, false);
+    try t.expectEqual(terms.at(52) + prefillScratchBytesFor(c, 51, false), requestBill(&config, 51, 1, 8, 64, .{}).?);
+
+    c.pack = null;
+    c.moe.top_k = 16;
+    const fp32_peak = prefillScratchBytesFor(c, 15, false);
+    for ([_]bool{ false, true }) |multi_wave| {
+        try t.expect(prefillScratchBytesFor(c, 16, multi_wave) >= prefillScratchBytesFor(c, 15, multi_wave));
+    }
+    try t.expectEqual(ledgerTermsForWithMtp(c, 8, 1, 0, false).at(16) + fp32_peak, requestBill(&config, 15, 1, 8, 64, .{}).?);
 }

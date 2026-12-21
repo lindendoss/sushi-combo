@@ -261,7 +261,7 @@ pub const MeshGroup = struct {
             }
         }
         errdefer self.closeAllFixedBuckets();
-        if (size == 2 or size == 4) try self.openFixedSum();
+        if (size >= 2 and size <= 4) try self.openFixedSum();
         if (!opts.commit_later) try self.side_channel.endFormation();
         self.side_channel.io_timeout_ms = @max(@divTrunc(timeout_ns, std.time.ns_per_ms), 1);
         return self;
@@ -629,7 +629,7 @@ pub const MeshGroup = struct {
         }
         const elem_b = dt.elemBytes();
         const total_bytes = count * elem_b;
-        if (dt == .bf16 and (self.size == 2 or self.size == 4)) {
+        if (dt == .bf16 and self.size >= 2 and self.size <= 4) {
             if (fixedBucketIndex(total_bytes)) |b_idx| {
                 if (self.fixed_sum_buckets[b_idx]) |peers| {
                     try self.drainBaseWireSends(0);
@@ -776,10 +776,10 @@ pub const MeshGroup = struct {
         const elem_b = dt.elemBytes();
         const n_bytes = count * elem_b;
         if (self.size == 2 and n_bytes <= MAX_BUFFER_SIZE) return self.allReduceTwoRankSingleChunk(dt, w, in_ptr, out_ptr, count);
-        if (dt == .bf16 and self.size == 4 and n_bytes <= MESH_RS_MIN_BYTES) {
+        if (dt == .bf16 and (self.size == 3 or self.size == 4) and n_bytes <= MESH_RS_MIN_BYTES) {
             var mesh_peers: [4]MeshPeer = undefined;
             for (self.conns[w], 0..) |*cn, i| mesh_peers[i] = MeshPeer.from(Connection, cn);
-            return exchangeFour(.bf16_sum, FourExchangeHost.from(MeshGroup, self, &mesh_peers), w, in_ptr[0..n_bytes], out_ptr);
+            return exchangeFour(.bf16_sum, FourExchangeHost.from(MeshGroup, self, mesh_peers[0..self.size]), w, in_ptr[0..n_bytes], out_ptr);
         }
         if (self.wide_rdma_enabled and self.wide_ready and n_bytes >= WIDE_MIN_BYTES) {
             return self.allSumWireWide(dt, w, in_ptr, out_ptr, count);
@@ -1139,7 +1139,7 @@ pub const MeshGroup = struct {
             if (ready) |r| r.fire();
             return;
         }
-        if ((self.size == 2 or self.size == 4) and n_bytes <= fixed_sum_bucket_bytes[0]) {
+        if (self.size >= 2 and self.size <= 4 and n_bytes <= fixed_sum_bucket_bytes[0]) {
             if (self.fixed_sum_buckets[0]) |peers| {
                 try self.drainBaseWireSends(0);
                 const slot = self.fixed_send_tracker.slot;
@@ -1161,10 +1161,10 @@ pub const MeshGroup = struct {
                 );
             }
         }
-        if (self.size == 4 and fitsFourExchange(n_bytes, MAX_BUFFER_SIZE)) {
+        if ((self.size == 3 or self.size == 4) and fitsFourExchange(n_bytes, MAX_BUFFER_SIZE)) {
             var mesh_peers: [4]MeshPeer = undefined;
             for (self.conns[0], 0..) |*cn, i| mesh_peers[i] = MeshPeer.from(Connection, cn);
-            try exchangeFour(.gather, FourExchangeHost.from(MeshGroup, self, &mesh_peers), 0, in_ptr[0..n_bytes], out_ptr);
+            try exchangeFour(.gather, FourExchangeHost.from(MeshGroup, self, mesh_peers[0..self.size]), 0, in_ptr[0..n_bytes], out_ptr);
             if (ready) |r| r.fire();
             return;
         }

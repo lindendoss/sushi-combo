@@ -1503,7 +1503,8 @@ test "dsv41 Engram: a chunk's rows read ahead on a thread give the bytes of the 
     defer m.deinit();
     try testing.expect(m.engrams.len > 0 and ids.len > NARROW_ROWS + 1);
     const prompt = ids[0 .. ids.len - 1];
-    var rows: [2][2][]f32 = undefined;
+    var rows: [2][2][]f32 = .{ .{ &.{}, &.{} }, .{ &.{}, &.{} } };
+    defer for (rows) |pair| for (pair) |r| testing.allocator.free(r);
     for (&rows, [_]bool{ true, false }) |*r, ahead| {
         resetState(m);
         const st = try ensureState(m);
@@ -1519,7 +1520,6 @@ test "dsv41 Engram: a chunk's rows read ahead on a thread give the bytes of the 
             out.* = try hostRows(&sc, lg);
         }
     }
-    defer for (rows) |pair| for (pair) |r| testing.allocator.free(r);
     for (rows[0], rows[1]) |a, b| try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(b), std.mem.sliceAsBytes(a));
 }
 
@@ -4863,6 +4863,15 @@ test "dsv41 weights: loadLin, loadHc, loadBank, loadLayer, and initDspark reject
         try putZeros(&w, "layers.0.attn.wo_a.weight", &.{ 32, 32 }, .bfloat16, s);
         try putZeros(&w, "layers.0.ffn.gate.weight", &.{32}, .bfloat16, s);
         try expectError(error.Dsv41WeightLayout, w_mod.loadLayer(&lc, &w, "layers", 0, 0));
+    }
+
+    {
+        cfg.layers = 64;
+        defer cfg.layers = 0;
+        var w = model_weights.Weights.init(testing.allocator);
+        defer w.deinit();
+        try putZeros(&w, "mtp.0.attn.wo_a.weight", &.{32}, .bfloat16, s);
+        try expectError(error.Dsv41WeightLayout, w_mod.loadLayer(&lc, &w, "mtp", 0, 64));
     }
 
     // 4b. loadEmbed and dsv41_model.init: rank-1 dense embed.weight and rank-1 dense head.weight return Dsv41WeightLayout.
