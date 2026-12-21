@@ -47,6 +47,7 @@ pub const Options = struct {
     vision_codec: OutputCodec = .fast8,
     embed_codec: DenseCodec = .fast8,
     output_codec: OutputCodec = .fast8,
+    centre_head: bool = false,
     dry_run: bool = false,
     workers: usize = 4,
     escape_cap: usize = 65536,
@@ -488,6 +489,7 @@ const Matrix = struct {
     sh: *Shard,
     start: usize,
     scales: union(DenseCodec) { fast6_g1: []f32, fast8: []f16 },
+    col_mean: ?[]const f32 = null,
 
     fn run(m: Matrix, j: *Job, first: usize, count: usize) void {
         m.chunk(j, first, count) catch |err| {
@@ -532,6 +534,12 @@ const Matrix = struct {
         } else if (bf16) for (std.mem.bytesAsSlice(u16, input), x) |v, *dst| {
             dst.* = fromBf(v);
         };
+        if (m.col_mean) |cm| {
+            for (0..count) |r| {
+                const row = x[r * k ..][0..k];
+                for (row, cm) |*v, mean_v| v.* -= mean_v;
+            }
+        }
         switch (m.scales) {
             .fast8 => |sc| {
                 const codes = try a.alloc(i8, x.len);
@@ -609,6 +617,62 @@ fn copyTensor(sh: *Shard, src: *const Source, key: Bytes, entry: Entry, cast_out
     }
     jobs[0].reset();
 }
+fn computeColumnMean(io: Io, entry: Entry, qscale: ?Entry, a: Alloc) ![]f32 {
+    const d = entry.desc;
+    const rows = d.shape[0];
+    const k = d.shape[1];
+    const acc = try a.alloc(f64, k);
+    defer a.free(acc);
+    @memset(acc, 0);
+    const chunk_rows = @max(1, @min((1 << 20) / k, rows));
+    const x = try a.alloc(f32, chunk_rows * k);
+    defer a.free(x);
+    const scales_buf = if (qscale) |q| blk: {
+        const wide = eq(q.desc.dtype, "F32");
+        break :blk try a.alloc(u8, (chunk_rows * k / 32) * (if (wide) @as(usize, 4) else 1));
+    } else null;
+    defer if (scales_buf) |sb| a.free(sb);
+    const bf16 = eq(d.dtype, "BF16");
+    var first: usize = 0;
+    while (first < rows) {
+        const count = @min(rows - first, chunk_rows);
+        const slice = x[0 .. count * k];
+        const raw = std.mem.sliceAsBytes(slice);
+        const input = if (d.fp8()) raw[raw.len - slice.len ..] else if (bf16) raw[raw.len / 2 ..] else raw;
+        try readAt(entry.file, io, entry.pos + first * (input.len / count), input);
+        if (qscale) |q| {
+            const wide = eq(q.desc.dtype, "F32");
+            const s_len = (slice.len / 32) * (if (wide) @as(usize, 4) else 1);
+            const scales = scales_buf.?[0..s_len];
+            try readAt(q.file, io, q.pos + first * (s_len / count), scales);
+            for (0..slice.len / 32) |i| {
+                const scale: f32 = if (wide) @bitCast(std.mem.readInt(u32, scales[i * 4 ..][0..4], .little)) else @bitCast(@as(u32, scales[i]) << 23);
+                if (!(scale > 0) or !std.math.isFinite(scale)) return error.InvalidScale;
+                var snapped: [32]u8 = undefined;
+                const codes = if (bf16) c: {
+                    const code = if (wide) try mxfp8.exponent(scale) else scales[i];
+                    try mxfp8.quantize(@alignCast(std.mem.bytesAsSlice(u16, input[i * 64 ..][0..64])), &.{code}, &snapped);
+                    break :c &snapped;
+                } else input[i * 32 ..][0..32];
+                const max_bf16: f32 = @bitCast(@as(u32, 0x7f7f_0000));
+                for (codes, slice[i * 32 ..][0..32]) |v, *dst|
+                    dst.* = std.math.clamp(try Matrix.decodeFp8E4m3Byte(v) * scale, -max_bf16, max_bf16);
+            }
+        } else if (bf16) {
+            for (std.mem.bytesAsSlice(u16, input), slice) |v, *dst| dst.* = fromBf(v);
+        }
+        for (0..count) |r| {
+            const row = slice[r * k ..][0..k];
+            for (row, acc) |v, *sum| sum.* += @as(f64, v);
+        }
+        first += count;
+    }
+    const mean = try a.alloc(f32, k);
+    const inv: f64 = 1.0 / @as(f64, @floatFromInt(rows));
+    for (acc, mean) |sum, *dst| dst.* = @floatCast(sum * inv);
+    return mean;
+}
+
 fn dense(sh: *Shard, src: *const Source, key: Bytes, entry: Entry, opt: Options, jobs: []Job) !void {
     const w = sh.owner;
     const d = entry.desc;
@@ -630,17 +694,24 @@ fn dense(sh: *Shard, src: *const Source, key: Bytes, entry: Entry, opt: Options,
     const stem = key[0 .. key.len - ".weight".len];
     const six = codec == .fast6_g1;
     const a = std.heap.page_allocator;
+    const qscale_entry: ?Entry = if (d.fp8() or eq(d.dtype, "BF16")) q: {
+        const scale = src.entries.get(try fmt(w.a, "{s}.qscale_weight", .{stem})) orelse
+            if (d.fp8()) return error.MissingWeight else break :q null;
+        try checkQscale(scale.desc, d);
+        break :q scale;
+    } else null;
+    const col_mean: ?[]f32 = if (opt.centre_head and eq(key, "output.weight") and !sh.reused)
+        try computeColumnMean(w.io, entry, qscale_entry, a)
+    else
+        null;
+    defer if (col_mean) |cm| a.free(cm);
     const m = Matrix{
-        .qscale = if (d.fp8() or eq(d.dtype, "BF16")) q: {
-            const scale = src.entries.get(try fmt(w.a, "{s}.qscale_weight", .{stem})) orelse
-                if (d.fp8()) return error.MissingWeight else break :q null;
-            try checkQscale(scale.desc, d);
-            break :q scale;
-        } else null,
+        .qscale = qscale_entry,
         .entry = entry,
         .sh = sh,
         .start = try sh.reserve(key, if (six) "I32" else "I8", &.{ rows, if (six) wordsForK(cols) else cols }),
         .scales = if (six) .{ .fast6_g1 = try a.alloc(f32, rows) } else .{ .fast8 = try a.alloc(f16, rows * (cols / 128)) },
+        .col_mean = col_mean,
     };
     defer switch (m.scales) {
         inline else => |sc| a.free(sc),
@@ -1528,4 +1599,84 @@ test "repackVisionFast8 repacks F8_E4M3 vision weight with cross-shard qscale_we
     try t.expectEqualSlices(u8, std.mem.sliceAsBytes(&snapped_sc), try result.read(a, "vision_encoder.proj.scales"));
     const cfg = try jsonFile(std.json.Value, a, io, dir, "config.json");
     try t.expectEqualStrings("fast8", cfg.object.get("sushi_mistral5_pack").?.object.get("vision_codec").?.string);
+}
+
+test "centre_head removes shared column mean before output.weight quantization without changing softmax" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = t.io;
+
+    const rows: usize = 8;
+    const cols: usize = 128;
+    // Construct an output.weight with a strong shared column bias (+6.0) + small per-token signals.
+    // Subtracting the column mean shifts every logit by the same scalar (exact softmax/argmax invariance)
+    // while dramatically tightening per-row fast6_g1 quantization scales.
+    var w_f32: [rows * cols]f32 = undefined;
+    var w_bf16: [rows * cols]u16 = undefined;
+    for (0..rows) |r| {
+        for (0..cols) |c| {
+            const shared_bias: f32 = if (c % 2 == 0) 6.0 else -5.0;
+            const delta: f32 = @as(f32, @floatFromInt(@as(i32, @intCast((r * 7 + c * 3) % 11)) - 5)) * 0.04;
+            const v = shared_bias + delta;
+            w_bf16[r * cols + c] = @intCast(@as(u32, @bitCast(v)) >> 16);
+            w_f32[r * cols + c] = fromBf(w_bf16[r * cols + c]);
+        }
+    }
+
+    var src_dir = try tmp.dir.createDirPathOpen(io, "src", .{});
+    defer src_dir.close(io);
+    {
+        var w = Writer{ .io = io, .dir = src_dir, .a = a };
+        var sh = try w.start();
+        defer sh.close();
+        try sh.put("output.weight", "BF16", &.{ rows, cols }, std.mem.asBytes(&w_bf16));
+        try sh.finish();
+        try w.finish();
+    }
+
+    var src = try Source.open(a, io, src_dir);
+    defer src.close();
+    const entry = src.entries.get("output.weight").?;
+    const col_mean = try computeColumnMean(io, entry, null, a);
+
+    // Check exact softmax invariance on a test hidden vector h.
+    var h: [cols]f32 = undefined;
+    for (&h, 0..) |*v, c| v.* = @as(f32, @floatFromInt(@as(i32, @intCast(c % 9)) - 4)) * 0.25;
+    var logits_orig: [rows]f32 = @splat(0);
+    var logits_cent: [rows]f32 = @splat(0);
+    for (0..rows) |r| {
+        for (0..cols) |c| {
+            logits_orig[r] += w_f32[r * cols + c] * h[c];
+            logits_cent[r] += (w_f32[r * cols + c] - col_mean[c]) * h[c];
+        }
+    }
+    const shift = logits_orig[0] - logits_cent[0];
+    for (0..rows) |r| try t.expectApproxEqAbs(shift, logits_orig[r] - logits_cent[r], 1e-4);
+
+    // Pack output.weight with fast6_g1 both uncentred and centred, and verify centred has much tighter scales.
+    var uncent_dir = try tmp.dir.createDirPathOpen(io, "uncent", .{});
+    defer uncent_dir.close(io);
+    var cent_dir = try tmp.dir.createDirPathOpen(io, "cent", .{});
+    defer cent_dir.close(io);
+
+    var jobs = [_]Job{.{}};
+    defer jobs[0].arena.deinit();
+    for ([_]struct { dir: Io.Dir, centre: bool }{ .{ .dir = uncent_dir, .centre = false }, .{ .dir = cent_dir, .centre = true } }) |arm| {
+        var wr = Writer{ .io = io, .dir = arm.dir, .a = a };
+        var sh = try wr.start();
+        defer sh.close();
+        try dense(&sh, &src, "output.weight", entry, .{ .output_codec = .fast6_g1, .centre_head = arm.centre, .workers = 1 }, &jobs);
+        try sh.finish();
+        try wr.finish();
+    }
+    var r_un = try Source.open(a, io, uncent_dir);
+    defer r_un.close();
+    var r_ce = try Source.open(a, io, cent_dir);
+    defer r_ce.close();
+    const sc_un = std.mem.bytesAsSlice(f32, try r_un.read(a, "output.scales"));
+    const sc_ce = std.mem.bytesAsSlice(f32, try r_ce.read(a, "output.scales"));
+    for (sc_un, sc_ce) |u_sc, c_sc| try t.expect(c_sc < u_sc * 0.15);
 }

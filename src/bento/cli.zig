@@ -872,6 +872,8 @@ fn parseMistral5(args: []const []const u8, diag: ?*Diag, sub: Subcommand) ArgErr
             o.out = try nextValue(args, &i, flag, diag);
         } else if (std.mem.eql(u8, flag, "--trunk-codec")) {
             o.m5.trunk_codec = std.meta.stringToEnum(mistral5.DenseCodec, try nextValue(args, &i, flag, diag)) orelse return error.BadFlagValue;
+        } else if (std.mem.eql(u8, flag, "--centre-head") or std.mem.eql(u8, flag, "--center-head")) {
+            o.m5.centre_head = true;
         } else if (std.mem.eql(u8, flag, "--vision-codec") or std.mem.eql(u8, flag, "--output-codec")) {
             const codec = std.meta.stringToEnum(mistral5.OutputCodec, try nextValue(args, &i, flag, diag)) orelse return error.BadFlagValue;
             if (std.mem.eql(u8, flag, "--vision-codec")) {

@@ -86,6 +86,13 @@ _LANG_SYM_RE: dict[str, re.Pattern[str]] = {
 }
 
 
+def _validate_raw_path(raw_path: str) -> str | None:
+    s = str(raw_path or "")
+    if not s.strip() or "\n" in s or "\r" in s or "\x00" in s or len(s) > 512:
+        return "Invalid path argument (must be a single file path with no newlines or XML tags)."
+    return None
+
+
 def _resolve_safe_path(raw_path: str) -> Path:
     p = Path(os.path.expanduser(str(raw_path or "."))).resolve()
     return p
@@ -124,12 +131,18 @@ def _read_file_hashline_sync(
 ) -> dict[str, Any]:
     """Read file with Hashline `lineno:h2|code` anchors + NOCA freshness tracking."""
     t0 = time.perf_counter()
-    p = _resolve_safe_path(path)
-    auth_err = noca_controls.check_path_authority(p, op="read")
-    if auth_err:
-        return {"ok": False, "output": auth_err, "raw_slice": "", "elapsed_ms": 0}
-    if not p.is_file():
-        return {"ok": False, "output": f"File not found: {p}", "raw_slice": "", "elapsed_ms": 0}
+    path_err = _validate_raw_path(path)
+    if path_err:
+        return {"ok": False, "output": path_err, "raw_slice": "", "elapsed_ms": 0}
+    try:
+        p = _resolve_safe_path(path)
+        auth_err = noca_controls.check_path_authority(p, op="read")
+        if auth_err:
+            return {"ok": False, "output": auth_err, "raw_slice": "", "elapsed_ms": 0}
+        if not p.is_file():
+            return {"ok": False, "output": f"File not found: {p}", "raw_slice": "", "elapsed_ms": 0}
+    except OSError as exc:
+        return {"ok": False, "output": f"Invalid path ({exc})", "raw_slice": "", "elapsed_ms": 0}
 
     noca_controls.record_file_observation(p)
     raw_lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
@@ -470,12 +483,18 @@ def _patch_file_pro_sync(
 ) -> dict[str, Any]:
     """Atomic multi-hunk patcher supporting flat single-edit args, Hashline anchors (bottom-up), AND string-replace."""
     t0 = time.perf_counter()
-    p = _resolve_safe_path(path)
-    auth_err = noca_controls.check_path_authority(p, op="write")
-    if auth_err:
-        return {"ok": False, "error": auth_err, "elapsed_ms": 0}
-    if not p.is_file():
-        return {"ok": False, "error": f"File not found: {p}", "elapsed_ms": 0}
+    path_err = _validate_raw_path(path)
+    if path_err:
+        return {"ok": False, "error": path_err, "elapsed_ms": 0}
+    try:
+        p = _resolve_safe_path(path)
+        auth_err = noca_controls.check_path_authority(p, op="write")
+        if auth_err:
+            return {"ok": False, "error": auth_err, "elapsed_ms": 0}
+        if not p.is_file():
+            return {"ok": False, "error": f"File not found: {p}", "elapsed_ms": 0}
+    except OSError as exc:
+        return {"ok": False, "error": f"Invalid path ({exc})", "elapsed_ms": 0}
 
     edits_list, coerce_err = _coerce_edits_list(edits, flat_kwargs)
     if coerce_err or not edits_list:
@@ -1639,9 +1658,9 @@ async def solve_parallel(
 
     n_workers = max(1, min(3, int(n or 3)))
     strategies = [
-        ("W1_surgical_fast", "Apply the minimal surgical fix directly using Hashline anchors.", 0.10, "off", 0),
-        ("W2_rootcause_think", "Reason carefully through every edge case and invariant before patching.", 0.20, "low", 384),
-        ("W3_clean_refactor", "Check all callers with find_references and apply a clean, idiomatic fix.", 0.25, "low", 512),
+        ("W1_surgical_fast", "Apply the minimal surgical fix directly using Hashline anchors.", 0.15, "off", 0),
+        ("W2_rootcause_think", "Reason carefully through every edge case and invariant before patching.", 0.25, "low", 1024),
+        ("W3_clean_refactor", "Check all callers with find_references and apply a clean, idiomatic fix.", 0.25, "low", 1024),
     ][:n_workers]
 
     wt_dirs: list[Path] = []
@@ -1676,7 +1695,26 @@ async def solve_parallel(
         if passing:
             winner = await asyncio.to_thread(_guru_tournament_pick_sync, task, passing)
         else:
-            # STIR Shared-Hint Escalation: Guru 552B diagnoses the shared failures -> SWE-Edit clean_edit_pass!
+            # STIR Shared-Hint Escalation: Guru diagnoses actual source files + shared failures -> SWE-Edit clean_edit_pass!
+            subprocess.run(["git", "checkout", "--", "."], cwd=str(wt_dirs[0]), capture_output=True)
+            _skip_dirs = {".git", "__pycache__", ".venv", "venv", "node_modules", "zig-out", ".zig-cache"}
+            code_files = sorted(
+                str(p.relative_to(wt_dirs[0]))
+                for p in wt_dirs[0].rglob("*.py")
+                if not any(part in _skip_dirs for part in p.parts) and not p.name.startswith("test_")
+            )[:12]
+            if not code_files:
+                code_files = sorted(
+                    str(p.relative_to(wt_dirs[0]))
+                    for ext in ("*.zig", "*.ts", "*.js", "*.swift", "*.rs", "*.go")
+                    for p in wt_dirs[0].rglob(ext)
+                    if not any(part in _skip_dirs for part in p.parts)
+                )[:12]
+            src_snapshot = "\n\n".join(
+                f"=== FILE: {rel} ===\n{(wt_dirs[0] / rel).read_text(encoding='utf-8', errors='replace')[:2500]}"
+                for rel in code_files[:6]
+                if (wt_dirs[0] / rel).is_file()
+            )[:9000]
             fail_digest = "\n\n".join(
                 f"[{r['worker']}] diff:\n{r['diff'][:1000]}\ntest_out:\n{r['test_output'][:800]}"
                 for r in results
@@ -1685,16 +1723,13 @@ async def solve_parallel(
                 _sync_llm_post,
                 _GURU_URL, _GURU_MODEL,
                 [
-                    {"role": "system", "content": "You are a principal engineer performing STIR root-cause diagnosis. Give a concise, exact step-by-step fix plan specifying exact files and exact logic."},
-                    {"role": "user", "content": f"TASK: {task}\n\n3 worker attempts failed:\n{fail_digest}\n\nDiagnose the exact root cause and give the exact fix."},
+                    {"role": "system", "content": "You are a principal engineer performing STIR root-cause diagnosis. Read the exact source files and failing tests, pinpoint every bug/invariant violation, and output a concise, exact step-by-step fix plan specifying exact file paths, function names, and exact corrected code."},
+                    {"role": "user", "content": f"TASK: {task}\n\nSOURCE FILES (clean HEAD):\n{src_snapshot}\n\nWORKER ATTEMPTS FAILED:\n{fail_digest}\n\nDiagnose the exact root cause and give the exact corrected code for each file."},
                 ],
-                None, 0.2, 600, "off", 0, None,
+                None, 0.35, 1100, "low", 1024, None,
             )
             plan = str(g_msg.get("content") or task)
-            # Run clean_edit_pass in wt_dirs[0] after resetting it cleanly
-            subprocess.run(["git", "checkout", "--", "."], cwd=str(wt_dirs[0]), capture_output=True)
-            code_files = [str(p.relative_to(wt_dirs[0])) for p in wt_dirs[0].glob("*.py") if not p.name.startswith("test_")]
-            ce = await asyncio.to_thread(_run_clean_edit_pass_sync, wt_dirs[0], plan, code_files, test_cmd, "low", 512, 6)
+            ce = await asyncio.to_thread(_run_clean_edit_pass_sync, wt_dirs[0], plan, code_files, test_cmd, "low", 768, max(6, len(code_files) + 4))
             tot_pt += ce["prompt_tok"]
             tot_ct += ce["comp_tok"]
             tot_cached += ce["cached_tok"]

@@ -81,6 +81,41 @@ pub const fp4_header =
     \\    ushort4 c=ushort4(w,w>>4,w>>8,w>>12)&ushort4(15);
     \\    return float4(as_type<half4>(((c&ushort4(7))<<9)|((c&ushort4(8))<<12)))*16384.f;
     \\}
+    \\inline float4 m5_fp4_raw(uint w){
+    \\    ushort4 c=ushort4(w,w>>4,w>>8,w>>12)&ushort4(15);
+    \\    return float4(as_type<half4>(((c&ushort4(7))<<9)|((c&ushort4(8))<<12)));
+    \\}
+    \\inline float m5_dot32_fp4(uint4 w,float4 a0,float4 a1,float4 a2,float4 a3,float4 a4,float4 a5,float4 a6,float4 a7){
+    \\    float4 s=fma(m5_fp4_raw(w.x),a0,float4(0.f));
+    \\    s=fma(m5_fp4_raw(w.x>>16),a1,s);
+    \\    s=fma(m5_fp4_raw(w.y),a2,s);
+    \\    s=fma(m5_fp4_raw(w.y>>16),a3,s);
+    \\    s=fma(m5_fp4_raw(w.z),a4,s);
+    \\    s=fma(m5_fp4_raw(w.z>>16),a5,s);
+    \\    s=fma(m5_fp4_raw(w.w),a6,s);
+    \\    s=fma(m5_fp4_raw(w.w>>16),a7,s);
+    \\    return ((s.x+s.y)+(s.z+s.w))*16384.f;
+    \\}
+    \\template<typename T>
+    \\inline void m5_load_act32(const device T* x,uint act_off,uint b,bool aligned16,
+    \\    thread float4 &a0,thread float4 &a1,thread float4 &a2,thread float4 &a3,
+    \\    thread float4 &a4,thread float4 &a5,thread float4 &a6,thread float4 &a7){
+    \\    using X4 = metal::vec<metal::remove_const_t<metal::remove_addrspace_t<metal::remove_reference_t<T>>>,4>;
+    \\    if constexpr (sizeof(T)==2) {
+    \\        if(aligned16){
+    \\            const device uint4* p=reinterpret_cast<const device uint4*>(x+act_off)+4*b;
+    \\            uint4 u0=p[0],u1=p[1],u2=p[2],u3=p[3];
+    \\            a0=float4(as_type<bfloat4>(u0.xy)); a1=float4(as_type<bfloat4>(u0.zw));
+    \\            a2=float4(as_type<bfloat4>(u1.xy)); a3=float4(as_type<bfloat4>(u1.zw));
+    \\            a4=float4(as_type<bfloat4>(u2.xy)); a5=float4(as_type<bfloat4>(u2.zw));
+    \\            a6=float4(as_type<bfloat4>(u3.xy)); a7=float4(as_type<bfloat4>(u3.zw));
+    \\            return;
+    \\        }
+    \\    }
+    \\    const device X4* p=reinterpret_cast<const device X4*>(x+act_off)+8*b;
+    \\    a0=float4(p[0]); a1=float4(p[1]); a2=float4(p[2]); a3=float4(p[3]);
+    \\    a4=float4(p[4]); a5=float4(p[5]); a6=float4(p[6]); a7=float4(p[7]);
+    \\}
     \\inline float2 m5_fp4_pair(uint2 c){
     \\    ushort2 u=ushort2(c)&ushort2(15);
     \\    return float2(as_type<half2>(((u&ushort2(7))<<9)|((u&ushort2(8))<<12)))*16384.f;
@@ -178,63 +213,51 @@ const grouped_source =
 ++ "\n" ++ projection_body;
 
 const projection_body =
-    \\uint lane=thread_index_in_simdgroup,lanes=uint(LANES),tile=(128u/lanes)*threadgroup_position_in_grid.x;
+    \\uint lane=thread_index_in_simdgroup,lanes=uint(LANES),tile=(256u/lanes)*threadgroup_position_in_grid.x;
     \\uint N=FUSE_ACT?simd_broadcast_first(expert_h[e]):uint(L),K=FUSE_ACT?uint(L):simd_broadcast_first(expert_h[e]),blocks=K/32;
     \\if(tile>=N) return;
-    \\// Both projections share each activation load across two rows per lane subgroup (lanes=8 or 16).
-    \\uint col=tile+2*((32u/lanes)*simdgroup_index_in_threadgroup+lane/lanes);
-    \\using X4 = metal::vec<metal::remove_const_t<metal::remove_addrspace_t<metal::remove_reference_t<decltype(x[0])>>>,4>;
+    \\// Patch 0035 + oMLX #6729: 4 rows/subgroup, 4-way uint4 weight prefetch, hoisted 16384x FP4 dot32,
+    \\// zero TG SRAM (max occupancy on M5 Pro; L1 caches 1.5KB latent), and compile-time NS grouped verify.
+    \\uint col=tile+4*((32u/lanes)*simdgroup_index_in_threadgroup+lane/lanes);
     \\size_t bank=size_t(simd_broadcast_first(offs16[e]))*16;
     \\M5_HOIST_META(scale_ptr);
-    \\uint row_c[2]={min(col,N-1),min(col+1,N-1)};
-    \\uint rblk_c[2]={row_c[0]*blocks,row_c[1]*blocks};
-    \\uint pad_c[2]={meta.mode==2?row_c[0]*((4-blocks%4)%4):0u,meta.mode==2?row_c[1]*((4-blocks%4)%4):0u};
-    \\uint orig_c[2]={meta.mode==2?uint(row_base[meta.roff+row_c[0]]):0u,meta.mode==2?uint(row_base[meta.roff+row_c[1]]):0u};
+    \\uint row_c[4],rblk_c[4],pad_c[4],orig_c[4];
+    \\uint pad_stride=meta.mode==2?((4-blocks%4)%4):0u;
+    \\#pragma unroll
+    \\for(uint c=0;c<4;c++){
+    \\    row_c[c]=min(col+c,N-1);
+    \\    rblk_c[c]=row_c[c]*blocks;
+    \\    pad_c[c]=row_c[c]*pad_stride;
+    \\    orig_c[c]=meta.mode==2?uint(row_base[meta.roff+row_c[c]]):0u;
+    \\}
     \\const device uint4 *wb=reinterpret_cast<const device uint4*>(w+bank);
     \\if(width==1 || ns==1){
     \\    uint act_off0=FUSE_ACT?(slots[0]/uint(TOPK))*K:uint(slots[0])*uint(PITCH);
-    \\    float2 sum0={};
+    \\    float4 sum0=float4(0.f);
     \\    #pragma clang loop unroll(disable)
     \\    for(uint b=lane%lanes;b<blocks;b+=lanes){
-    \\        uint4 words[2];
-    \\        float sw[2];
+    \\        uint4 words[4];
+    \\        float sw[4];
     \\        #pragma unroll
-    \\        for(uint c=0;c<2;c++){
+    \\        for(uint c=0;c<4;c++){
     \\            uint idx=rblk_c[c]+b;
     \\            words[c]=wb[idx];
     \\            sw[c]=m5_load_scale(meta,idx,pad_c[c],orig_c[c],scale_ptr,esc_idx,esc_val);
     \\        }
-    \\        #pragma clang loop unroll(disable)
-    \\        for(uint j=0;j<4;j++){
-    \\            float4 a,d;
-    \\            if constexpr (sizeof(x[0])==2) {
-    \\                if(ACT_ALIGNED16){
-    \\                    uint4 raw_act=reinterpret_cast<const device uint4*>(x+act_off0)[4*b+j];
-    \\                    a=float4(as_type<bfloat4>(raw_act.xy));
-    \\                    d=float4(as_type<bfloat4>(raw_act.zw));
-    \\                } else {
-    \\                    const device X4 *act=reinterpret_cast<const device X4*>(x+act_off0)+8*b+2*j;
-    \\                    a=float4(act[0]); d=float4(act[1]);
-    \\                }
-    \\            } else {
-    \\                const device X4 *act=reinterpret_cast<const device X4*>(x+act_off0)+8*b+2*j;
-    \\                a=float4(act[0]); d=float4(act[1]);
-    \\            }
-    \\            #pragma unroll
-    \\            for(uint c=0;c<2;c++){
-    \\                uint v=words[c].x;
-    \\                words[c]=words[c].yzwx;
-    \\                sum0[c]=fma(dot(m5_fp4_vec(v),a)+dot(m5_fp4_vec(v>>16),d),sw[c],sum0[c]);
-    \\            }
+    \\        float4 a0,a1,a2,a3,a4,a5,a6,a7;
+    \\        m5_load_act32(x,act_off0,b,ACT_ALIGNED16,a0,a1,a2,a3,a4,a5,a6,a7);
+    \\        #pragma unroll
+    \\        for(uint c=0;c<4;c++){
+    \\            sum0[c]=fma(m5_dot32_fp4(words[c],a0,a1,a2,a3,a4,a5,a6,a7),sw[c],sum0[c]);
     \\        }
     \\    }
-    \\    float2 y=sum0;
+    \\    float4 y=sum0;
     \\    #pragma unroll
     \\    for(ushort i=ushort(lanes>>1);i;i>>=1) y+=simd_shuffle_xor(y,i);
     \\    size_t dst=size_t(slots[0])*(FUSE_ACT?uint(PITCH):N);
     \\    if(lane%lanes==0){
     \\        #pragma unroll
-    \\        for(uint c=0;c<2;c++) if(col+c<N)
+    \\        for(uint c=0;c<4;c++) if(col+c<N)
     \\            out[dst+col+c]=FUSE_ACT?m5_act(y[c],as_type<float>(CLAMP)):y[c];
     \\    }
     \\    return;
@@ -244,61 +267,38 @@ const projection_body =
     \\    #pragma unroll
     \\    for(uint s=0;s<width;s++)
     \\        act_off[s]=s<ns?(FUSE_ACT?(slots[s]/uint(TOPK))*K:uint(slots[s])*uint(PITCH)):0u;
-    \\    float2 sum[width]={};
-    \\    #pragma clang loop unroll(disable)
-    \\    for(uint b=lane%lanes;b<blocks;b+=lanes){
-    \\        uint4 words[2];
-    \\        float sw[2];
-    \\        #pragma unroll
-    \\        for(uint c=0;c<2;c++){
-    \\            uint idx=rblk_c[c]+b;
-    \\            words[c]=wb[idx];
-    \\            sw[c]=m5_load_scale(meta,idx,pad_c[c],orig_c[c],scale_ptr,esc_idx,esc_val);
-    \\        }
-    \\        #pragma clang loop unroll(disable)
-    \\        for(uint j=0;j<4;j++){
-    \\            float4 lo[2],hi[2];
-    \\            #pragma unroll
-    \\            for(uint c=0;c<2;c++){
-    \\                uint v=words[c].x;
-    \\                words[c]=words[c].yzwx;
-    \\                lo[c]=m5_fp4_vec(v);
-    \\                hi[c]=m5_fp4_vec(v>>16);
-    \\            }
-    \\            #pragma unroll
-    \\            for(uint s=0;s<width;s++) if(s<ns){
-    \\                float4 a,d;
-    \\                if constexpr (sizeof(x[0])==2) {
-    \\                    if(ACT_ALIGNED16){
-    \\                        uint4 raw_act=reinterpret_cast<const device uint4*>(x+act_off[s])[4*b+j];
-    \\                        a=float4(as_type<bfloat4>(raw_act.xy));
-    \\                        d=float4(as_type<bfloat4>(raw_act.zw));
-    \\                    } else {
-    \\                        const device X4 *act=reinterpret_cast<const device X4*>(x+act_off[s])+8*b+2*j;
-    \\                        a=float4(act[0]); d=float4(act[1]);
-    \\                    }
-    \\                } else {
-    \\                    const device X4 *act=reinterpret_cast<const device X4*>(x+act_off[s])+8*b+2*j;
-    \\                    a=float4(act[0]); d=float4(act[1]);
-    \\                }
-    \\                #pragma unroll
-    \\                for(uint c=0;c<2;c++)
-    \\                    sum[s][c]=fma(dot(lo[c],a)+dot(hi[c],d),sw[c],sum[s][c]);
-    \\            }
-    \\        }
-    \\    }
-    \\    #pragma unroll
-    \\    for(uint s=0;s<width;s++) if(s<ns){
-    \\        float2 y=sum[s];
-    \\        #pragma unroll
-    \\        for(ushort i=ushort(lanes>>1);i;i>>=1) y+=simd_shuffle_xor(y,i);
-    \\        size_t dst=size_t(slots[s])*(FUSE_ACT?uint(PITCH):N);
-    \\        if(lane%lanes==0){
-    \\            #pragma unroll
-    \\            for(uint c=0;c<2;c++) if(col+c<N)
-    \\                out[dst+col+c]=FUSE_ACT?m5_act(y[c],as_type<float>(CLAMP)):y[c];
-    \\        }
-    \\    }
+    \\    #define M5_RUN_GROUPED(NS) do { \
+    \\        float4 sum[NS]; \
+    \\        for(uint s=0;s<(NS);s++) sum[s]=float4(0.f); \
+    \\        _Pragma("clang loop unroll(disable)") \
+    \\        for(uint b=lane%lanes;b<blocks;b+=lanes){ \
+    \\            uint4 words[4]; float sw[4]; \
+    \\            for(uint c=0;c<4;c++){ \
+    \\                uint idx=rblk_c[c]+b; \
+    \\                words[c]=wb[idx]; \
+    \\                sw[c]=m5_load_scale(meta,idx,pad_c[c],orig_c[c],scale_ptr,esc_idx,esc_val); \
+    \\            } \
+    \\            for(uint s=0;s<(NS);s++){ \
+    \\                float4 a0,a1,a2,a3,a4,a5,a6,a7; \
+    \\                m5_load_act32(x,act_off[s],b,ACT_ALIGNED16,a0,a1,a2,a3,a4,a5,a6,a7); \
+    \\                for(uint c=0;c<4;c++) \
+    \\                    sum[s][c]=fma(m5_dot32_fp4(words[c],a0,a1,a2,a3,a4,a5,a6,a7),sw[c],sum[s][c]); \
+    \\            } \
+    \\        } \
+    \\        for(uint s=0;s<(NS);s++){ \
+    \\            float4 y=sum[s]; \
+    \\            for(ushort i=ushort(lanes>>1);i;i>>=1) y+=simd_shuffle_xor(y,i); \
+    \\            size_t dst=size_t(slots[s])*(FUSE_ACT?uint(PITCH):N); \
+    \\            if(lane%lanes==0){ \
+    \\                for(uint c=0;c<4;c++) if(col+c<N) \
+    \\                    out[dst+col+c]=FUSE_ACT?m5_act(y[c],as_type<float>(CLAMP)):y[c]; \
+    \\            } \
+    \\        } \
+    \\    } while(0)
+    \\    if(ns==2u) M5_RUN_GROUPED(2);
+    \\    else if(ns==3u) M5_RUN_GROUPED(3);
+    \\    else M5_RUN_GROUPED(4);
+    \\    #undef M5_RUN_GROUPED
     \\}
 ;
 
@@ -597,7 +597,7 @@ const Plan = struct {
     fn gridConfig(p: Plan, up: bool, nax: bool, y: c_int) !api.KernelConfig {
         const n = if (up) p.bank.max_h else p.l;
         const threads: c_int = if (p.routes != null) 256 else 64;
-        const tile: c_int = if (p.routes != null) 64 else @divExact(128, p.decodeLanes(up));
+        const tile: c_int = if (p.routes != null) 64 else @divExact(256, p.decodeLanes(up));
         var cfg: api.KernelConfig = .{ .grid = .{ @divTrunc(n + tile - 1, tile) * threads, y, 1 }, .group = .{ threads, 1, 1 } };
         try cfg.addTemplate("TOPK", .{ .int = p.topk });
         try cfg.addTemplate("FUSE_ACT", .{ .boolean = up });
@@ -942,7 +942,7 @@ test "mistral5 SIMD ragged decode uses live width with padded hidden pitch" {
     try std.testing.expectEqualSlices(f32, &.{ activate(1), 0, 0, activate(2) }, (try api.data(f32, h))[0..4]);
 }
 
-test "mistral5 ragged decode tiles sixteen rows on K=768 W1 (LANES=8) and eight rows on W2" {
+test "mistral5 ragged decode tiles thirty-two rows on K=768 W1 (LANES=8) and sixteen rows on W2" {
     var p = Plan{ .bank = undefined, .ids = undefined, .l = 768, .topk = 10, .rows = 10, .limit = 16 };
     p.bank.max_h = 4096;
     try std.testing.expectEqual(@as(c_int, 8), p.decodeLanes(true));
@@ -950,7 +950,7 @@ test "mistral5 ragged decode tiles sixteen rows on K=768 W1 (LANES=8) and eight 
     for ([_]bool{ true, false }) |up| {
         const cfg = try p.config(up, false);
         try std.testing.expectEqual([3]c_int{ 64, 1, 1 }, cfg.group);
-        try std.testing.expectEqual([3]c_int{ if (up) 256 * 64 else 96 * 64, 10, 1 }, cfg.grid);
+        try std.testing.expectEqual([3]c_int{ if (up) 128 * 64 else 48 * 64, 10, 1 }, cfg.grid);
     }
 }
 
@@ -960,7 +960,7 @@ pub fn testFlashNonNaxRaggedTiles() !void {
     for ([_]bool{ true, false }) |up| {
         const cfg = try p.config(up, false);
         try std.testing.expectEqual([3]c_int{ 64, 1, 1 }, cfg.group);
-        try std.testing.expectEqual([3]c_int{ if (up) 896 * 64 else 192 * 64, 10, 1 }, cfg.grid);
+        try std.testing.expectEqual([3]c_int{ if (up) 448 * 64 else 96 * 64, 10, 1 }, cfg.grid);
     }
     // Exercise production sorted gridConfig() for both up and down projections (64 cols x 256 threads).
     var sorted = p;
@@ -1646,5 +1646,104 @@ test "mistral5 lossless non-NAX smat multi-block prefetch and non-mult-64 N bit-
         const y_smat = try p_smat.project(h_sorted, false);
         defer api.free(y_smat);
         try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(try api.data(f32, y_dec)), std.mem.sliceAsBytes(try api.data(f32, y_smat)));
+    }
+}
+
+test "mistral5 lossless ragged_bench" {
+    if (std.c.getenv("SUSHI_RUN_RAGGED_BENCH") == null) return;
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const scope = api.enter(api.stream());
+    defer scope.end();
+
+    const alloc = std.testing.allocator;
+    const e_cnt: usize = 32;
+    const l: c_int = 768;
+    const h_dim: c_int = 3072; // realistic OBD-T2 pruned Nano average expert height (~3072 vs 4096 raw)
+    const topk: c_int = 10;
+    const w_bytes = e_cnt * @as(usize, @intCast(h_dim)) * @as(usize, @intCast(l)) / 2;
+    const s_bytes = e_cnt * @as(usize, @intCast(h_dim)) * @as(usize, @intCast(l)) / 32;
+
+    const w_buf = try alloc.alloc(u8, w_bytes);
+    defer alloc.free(w_buf);
+    var rng = std.Random.DefaultPrng.init(20261221);
+    rng.random().bytes(w_buf);
+    const s_buf = try alloc.alloc(u8, s_bytes);
+    defer alloc.free(s_buf);
+    @memset(s_buf, 123);
+
+    var offs: [e_cnt]u32 = undefined;
+    var soffs: [e_cnt]u32 = undefined;
+    var widths: [e_cnt]u32 = @splat(@intCast(h_dim));
+    const expert_w_bytes: usize = @as(usize, @intCast(h_dim)) * @as(usize, @intCast(l)) / 2;
+    const expert_s_bytes: usize = @as(usize, @intCast(h_dim)) * @as(usize, @intCast(l)) / 32;
+    for (0..e_cnt) |e| {
+        offs[e] = @intCast((e * expert_w_bytes) / 16);
+        soffs[e] = @intCast(e * expert_s_bytes);
+    }
+
+    const w1 = try api.newData(w_buf.ptr, &.{@intCast(w_bytes)}, .uint8);
+    defer api.free(w1);
+    const w2 = try api.newData(w_buf.ptr, &.{@intCast(w_bytes)}, .uint8);
+    defer api.free(w2);
+    const raw_s = try api.newData(s_buf.ptr, &.{@intCast(s_bytes)}, .uint8);
+    defer api.free(raw_s);
+    const w_offs = try api.newData(&offs, &.{@intCast(e_cnt)}, .uint32);
+    defer api.free(w_offs);
+    const s_offs = try api.newData(&soffs, &.{@intCast(e_cnt)}, .uint32);
+    defer api.free(s_offs);
+    const exp_h = try api.newData(&widths, &.{@intCast(e_cnt)}, .uint32);
+    defer api.free(exp_h);
+    const modes = try api.newData(&@as([e_cnt]u8, @splat(0)), &.{@intCast(e_cnt)}, .uint8);
+    defer api.free(modes);
+    const lut = try api.newData(&@as([4 * e_cnt]u8, @splat(0)), &.{@intCast(4 * e_cnt)}, .uint8);
+    defer api.free(lut);
+    const esc = try api.newData(&@as([e_cnt + 1]u32, @splat(0)), &.{@intCast(e_cnt + 1)}, .uint32);
+    defer api.free(esc);
+    const scales = Scales{ .raw = raw_s, .codes = raw_s, .scale_mode = modes, .lut = lut, .row_base = modes, .row_off = w_offs, .esc_off = esc, .esc_idx = w_offs, .esc_val = modes };
+    const bank = RaggedBank{ .max_h = h_dim, .expert_h = exp_h, .w1_data = w1, .w2_data = w2, .w1_offs16 = w_offs, .w2_offs16 = w_offs, .ws1_offs = s_offs, .ws2_offs = s_offs, .ws1 = scales, .ws2 = scales };
+
+    inline for (.{ 1, 4 }) |t| {
+        var routes: [t * topk]u32 = undefined;
+        // Realistic MTP verify overlap (~35% shared experts across T=4 rows)
+        for (0..t) |r| for (0..topk) |k| {
+            routes[r * topk + k] = @intCast((k * 3 + (if (k < 4) 0 else r * 5)) % e_cnt);
+        };
+        var x_vals: [t * l]u16 = undefined;
+        for (&x_vals, 0..) |*v, i| v.* = @intCast(@as(u32, @bitCast(@as(f32, @floatFromInt(@as(i32, @intCast(i % 13)) - 6)) * 0.125)) >> 16);
+        var w_vals: [t * topk]f32 = @splat(0.1);
+        const ids = try api.newData(&routes, &.{ t, topk }, .uint32);
+        defer api.free(ids);
+        const x = try api.newData(&x_vals, &.{ t, l }, .bfloat16);
+        defer api.free(x);
+        const wts = try api.newData(&w_vals, &.{ t, topk }, .float32);
+        defer api.free(wts);
+
+        // Warmup 4 passes
+        for (0..4) |_| {
+            const y = try forwardRaggedPairs(x, ids, wts, bank, 16.0);
+            _ = try api.data(f32, y);
+            api.free(y);
+        }
+
+        // Measure 5 reps of 28 layers (full Nano MoE stack)
+        var best_ms: f64 = 1e9;
+        var sum_ms: f64 = 0;
+        const reps = 5;
+        for (0..reps) |_| {
+            const t0_ns = std.Io.Clock.awake.now(std.testing.io).nanoseconds;
+            for (0..28) |_| {
+                const y = try forwardRaggedPairs(x, ids, wts, bank, 16.0);
+                _ = try api.data(f32, y);
+                api.free(y);
+            }
+            const t1_ns = std.Io.Clock.awake.now(std.testing.io).nanoseconds;
+            const ms = @as(f64, @floatFromInt(t1_ns - t0_ns)) / 1_000_000.0;
+            if (ms < best_ms) best_ms = ms;
+            sum_ms += ms;
+        }
+        std.debug.print("RAGGED_BENCH T={d} (28L, H={d}, L={d}, K={d}): best={d:.3}ms avg={d:.3}ms\n", .{ t, h_dim, l, topk, best_ms, sum_ms / reps });
     }
 }

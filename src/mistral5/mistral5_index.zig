@@ -282,40 +282,47 @@ pub const quant_batch_source =
 ;
 pub const score_batch_source =
     \\uint lane=thread_index_in_simdgroup, j=8*threadgroup_position_in_grid.x;
-    \\uint t=threadgroup_position_in_grid.y, heads=uint(N_HEADS);
+    \\uint tile=threadgroup_position_in_grid.y, heads=uint(N_HEADS);
     \\uint n=uint(meta[0]);
-    \\int4 m=reinterpret_cast<const device int4*>(meta)[1u+t];
-    \\uint slot_id=uint(m.x), visible=uint(m.y), q_row=uint(m.z);
-    \\if(j>=visible) {
-    \\    if(lane<8 && j+lane<n) scores[size_t(t)*n+j+lane]=-INFINITY;
+    \\int4 m=reinterpret_cast<const device int4*>(meta)[1u+tile];
+    \\uint slot_id=uint(m.x)&0xffffu, count=uint(m.x)>>16, vis0=uint(m.y), q_row0=uint(m.z), dst0=uint(m.w);
+    \\uint max_vis=vis0+count-1u;
+    \\if(j>=max_vis) {
+    \\    if(lane<8 && j+lane<n) {
+    \\        for(uint r=0;r<count;r++) scores[size_t(dst0+r)*n+j+lane]=-INFINITY;
+    \\    }
     \\    return;
     \\}
     \\const device uchar* keys=slot_id==0u?keys0:slot_id==1u?keys1:slot_id==2u?keys2:slot_id==3u?keys3:slot_id==4u?keys4:slot_id==5u?keys5:slot_id==6u?keys6:keys7;
+    \\// Share decoded FP8 index keys across up to 4 verify rows of the same slot (Patch 0049 port).
     \\// A 132-byte stride guarantees uchar4 alignment, but not uint4 alignment.
     \\float4 key[8];
     \\#pragma unroll
     \\for(uint i=0;i<8;i++) {
-    \\    const device uchar* p=keys+size_t(min(j+i,visible-1u))*132;
+    \\    const device uchar* p=keys+size_t(min(j+i,max_vis-1u))*132;
     \\    key[i]=m5_decode(reinterpret_cast<const device uchar4*>(p)[lane]);
     \\}
-    \\float ks=lane<8 && j+lane<visible ? *reinterpret_cast<const device float*>(keys+size_t(j+lane)*132+128) : 0.f;
-    \\float4 lo=0, hi=0;
-    \\for(uint h=0;h<heads;h++) {
-    \\    size_t id=size_t(q_row)*heads+h;
-    \\    const device uchar* p=q+id*132;
-    \\    float4 query=m5_decode(reinterpret_cast<const device uchar4*>(p)[lane]);
-    \\    float weight=float(weights[id])*(*reinterpret_cast<const device float*>(p+128))*as_type<float>(WSCALE);
-    \\    float4 a,b;
-    \\    #pragma unroll
-    \\    for(uint i=0;i<4;i++) {
-    \\        a[i]=dot(query,key[i]);
-    \\        b[i]=dot(query,key[i+4]);
+    \\float ks=lane<8 && j+lane<max_vis ? *reinterpret_cast<const device float*>(keys+size_t(j+lane)*132+128) : 0.f;
+    \\for(uint r=0;r<count;r++) {
+    \\    uint visible=vis0+r;
+    \\    float4 lo=0, hi=0;
+    \\    for(uint h=0;h<heads;h++) {
+    \\        size_t id=size_t(q_row0+r)*heads+h;
+    \\        const device uchar* p=q+id*132;
+    \\        float4 query=m5_decode(reinterpret_cast<const device uchar4*>(p)[lane]);
+    \\        float weight=float(weights[id])*(*reinterpret_cast<const device float*>(p+128))*as_type<float>(WSCALE);
+    \\        float4 a,b;
+    \\        #pragma unroll
+    \\        for(uint i=0;i<4;i++) {
+    \\            a[i]=dot(query,key[i]);
+    \\            b[i]=dot(query,key[i+4]);
+    \\        }
+    \\        lo+=weight*max(simd_sum(a),0.f);
+    \\        hi+=weight*max(simd_sum(b),0.f);
     \\    }
-    \\    lo+=weight*max(simd_sum(a),0.f);
-    \\    hi+=weight*max(simd_sum(b),0.f);
+    \\    if(lane<8 && j+lane<n)
+    \\        scores[size_t(dst0+r)*n+j+lane]=j+lane<visible ? (lane<4?lo:hi)[lane&3]*ks : -INFINITY;
     \\}
-    \\if(lane<8 && j+lane<n)
-    \\    scores[size_t(t)*n+j+lane]=j+lane<visible ? (lane<4?lo:hi)[lane&3]*ks : -INFINITY;
 ;
 pub const batch_wave = 8;
 pub const specs: []const mlp.custom.KernelSpec = &.{
@@ -552,7 +559,13 @@ pub fn selectWave(
         const sc = proj.scores.?;
         const n_heads = api.getShape(sc.weights)[1];
         const allocator = std.heap.c_allocator;
-        const meta_len = 4 + @as(usize, @intCast(cand_rows)) * 4;
+        // Group up to 4 consecutive verify rows per slot so each tile decodes FP8 index keys once.
+        var n_tiles: usize = 0;
+        for (0..caches.len) |i| {
+            if (!is_cand[i]) continue;
+            n_tiles += @as(usize, @intCast(@divTrunc(row_counts[i] + 3, 4)));
+        }
+        const meta_len = 4 + n_tiles * 4;
         const meta_buf = try allocator.alloc(i32, meta_len);
         defer allocator.free(meta_buf);
         meta_buf[0] = max_n;
@@ -560,20 +573,24 @@ pub fn selectWave(
         meta_buf[2] = 0;
         meta_buf[3] = 0;
         var b_row: usize = 0;
+        var tile_i: usize = 0;
         var cand_off: [batch_wave]usize = undefined;
         for (0..caches.len) |i| {
             if (!is_cand[i]) continue;
             cand_off[i] = b_row;
             const p0 = positions[i];
-            const t = row_counts[i];
-            for (0..@intCast(t)) |r| {
-                const base = 4 + b_row * 4;
-                meta_buf[base + 0] = @intCast(i);
-                meta_buf[base + 1] = p0 + @as(c_int, @intCast(r)) + 1;
-                meta_buf[base + 2] = row_off + req_offs[i] + @as(c_int, @intCast(r));
-                meta_buf[base + 3] = 0;
-                b_row += 1;
+            const t: usize = @intCast(row_counts[i]);
+            var r0: usize = 0;
+            while (r0 < t) : (r0 += 4) {
+                const cnt: usize = @min(4, t - r0);
+                const base = 4 + tile_i * 4;
+                meta_buf[base + 0] = @intCast(i | (cnt << 16));
+                meta_buf[base + 1] = p0 + @as(c_int, @intCast(r0)) + 1;
+                meta_buf[base + 2] = row_off + req_offs[i] + @as(c_int, @intCast(r0));
+                meta_buf[base + 3] = @intCast(b_row + r0);
+                tile_i += 1;
             }
+            b_row += t;
         }
         const meta_arr = try api.newData(meta_buf.ptr, &.{@intCast(meta_len)}, .int32);
         defer api.free(meta_arr);
@@ -584,7 +601,7 @@ pub fn selectWave(
         inputs[10] = meta_arr;
         const wscale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(@as(u32, @intCast(n_heads)) * 128)));
         var cfg: api.KernelConfig = .{
-            .grid = .{ @divTrunc(max_n + 7, 8) * 32, cand_rows, 1 },
+            .grid = .{ @divTrunc(max_n + 7, 8) * 32, @intCast(n_tiles), 1 },
             .group = .{ 32, 1, 1 },
         };
         try cfg.addOutput(&.{ cand_rows, max_n }, .float32);
@@ -906,6 +923,57 @@ test "mistral5_index joined projections match serial dense, crossing and decode 
             try std.testing.expectEqualSlices(i32, try api.data(i32, ser_pick.?), try api.data(i32, wave_picks[ci].?));
         }
         s_off += w_rc[ci];
+    }
+
+    // Multi-row MTP verify wave parity (Patch 0049 port): slots with 4 and 5 verify rows
+    // exercise full 4-row key-sharing tiles AND 4+1 multi-tile splits in score_batch_source.
+    {
+        const m_rc = [_]c_int{ 4, 5 };
+        const m_pos = [_]c_int{ topk - 1, topk };
+        const m_total = 9;
+        var mprefix: [topk + 6]Block = undefined;
+        @memcpy(mprefix[0..prefix.len], &prefix);
+        mprefix[prefix.len] = prefix[0];
+        mprefix[prefix.len + 1] = prefix[1];
+        const mx = try o.own(try rows(matrix, 130, 130 + m_total));
+        var mbatch = try projectBatch(s, mx, w, 1e-5, true);
+        defer mbatch.deinit();
+
+        const mc_ser: [2]A = .{
+            try api.newData(&mprefix, &.{ mprefix.len, 132 }, .uint8),
+            try api.newData(&mprefix, &.{ mprefix.len, 132 }, .uint8),
+        };
+        const mc_wav: [2]A = .{
+            try api.newData(&mprefix, &.{ mprefix.len, 132 }, .uint8),
+            try api.newData(&mprefix, &.{ mprefix.len, 132 }, .uint8),
+        };
+        defer for (0..2) |ci| {
+            api.free(mc_ser[ci]);
+            api.free(mc_wav[ci]);
+        };
+        var mkv_meta_buf: [m_total * 2]i32 = undefined;
+        var m_off: usize = 0;
+        for (0..2) |ci| {
+            for (0..@intCast(m_rc[ci])) |r| {
+                mkv_meta_buf[m_off * 2 + 0] = @intCast(ci);
+                mkv_meta_buf[m_off * 2 + 1] = m_pos[ci] + @as(c_int, @intCast(r));
+                m_off += 1;
+            }
+        }
+        const mkv_meta = try api.newData(&mkv_meta_buf, &.{@intCast(mkv_meta_buf.len)}, .int32);
+        defer api.free(mkv_meta);
+        var mwave_picks: [2]?A = .{ null, null };
+        defer for (mwave_picks) |p| if (p) |a| api.free(a);
+        try selectWave(s, &mbatch, 0, &mc_wav, &m_pos, &m_rc, mkv_meta, &mwave_picks);
+
+        var ms_off: c_int = 0;
+        for (0..2) |ci| {
+            const ser_pick = try selectFromBatch(s, &mbatch, ms_off, m_rc[ci], mc_ser[ci], m_pos[ci]);
+            defer if (ser_pick) |a| api.free(a);
+            try std.testing.expectEqualSlices(u8, try api.data(u8, mc_ser[ci]), try api.data(u8, mc_wav[ci]));
+            try std.testing.expectEqualSlices(i32, try api.data(i32, ser_pick.?), try api.data(i32, mwave_picks[ci].?));
+            ms_off += m_rc[ci];
+        }
     }
 }
 
