@@ -114,15 +114,19 @@ pub const RouteScratch = struct {
 };
 
 pub const GroupCache = struct {
+    pub const hot_min_hits: u16 = 4;
     allocator: std.mem.Allocator,
     expert_to_slot: []i32,
     slot_to_expert: []u16,
     ages: []u64,
+    hits: []u16,
     ready: []bool,
     prefetch_seq: []u64,
     swap_starved: []u8,
     tick: u64 = 0,
     next_prefetch_seq: u64 = 0,
+    decay_counter: u32 = 0,
+    hot_pin_pct: u8 = 20,
 
     pub fn empty(allocator: std.mem.Allocator) GroupCache {
         return .{
@@ -130,6 +134,7 @@ pub const GroupCache = struct {
             .expert_to_slot = &.{},
             .slot_to_expert = &.{},
             .ages = &.{},
+            .hits = &.{},
             .ready = &.{},
             .prefetch_seq = &.{},
             .swap_starved = &.{},
@@ -144,6 +149,8 @@ pub const GroupCache = struct {
         errdefer allocator.free(slot_to_expert);
         const ages = try allocator.alloc(u64, capacity);
         errdefer allocator.free(ages);
+        const hits = try allocator.alloc(u16, capacity);
+        errdefer allocator.free(hits);
         const ready = try allocator.alloc(bool, capacity);
         errdefer allocator.free(ready);
         const prefetch_seq = try allocator.alloc(u64, capacity);
@@ -153,6 +160,7 @@ pub const GroupCache = struct {
         @memset(expert_to_slot, -1);
         @memset(slot_to_expert, std.math.maxInt(u16));
         @memset(ages, 0);
+        @memset(hits, 0);
         @memset(ready, false);
         @memset(prefetch_seq, 0);
         return .{
@@ -160,6 +168,7 @@ pub const GroupCache = struct {
             .expert_to_slot = expert_to_slot,
             .slot_to_expert = slot_to_expert,
             .ages = ages,
+            .hits = hits,
             .ready = ready,
             .prefetch_seq = prefetch_seq,
             .swap_starved = swap_starved,
@@ -170,6 +179,7 @@ pub const GroupCache = struct {
         self.allocator.free(self.expert_to_slot);
         self.allocator.free(self.slot_to_expert);
         self.allocator.free(self.ages);
+        self.allocator.free(self.hits);
         self.allocator.free(self.ready);
         self.allocator.free(self.prefetch_seq);
         self.allocator.free(self.swap_starved);
@@ -179,9 +189,11 @@ pub const GroupCache = struct {
     pub fn reset(self: *GroupCache) void {
         self.tick = 0;
         self.next_prefetch_seq = 0;
+        self.decay_counter = 0;
         @memset(self.expert_to_slot, -1);
         @memset(self.slot_to_expert, std.math.maxInt(u16));
         @memset(self.ages, 0);
+        @memset(self.hits, 0);
         @memset(self.ready, false);
         @memset(self.prefetch_seq, 0);
         @memset(self.swap_starved, 0);
@@ -221,6 +233,7 @@ pub const GroupCache = struct {
         self.slot_to_expert[slot] = std.math.maxInt(u16);
         self.ready[slot] = false;
         self.ages[slot] = 0;
+        self.hits[slot] = 0;
         self.prefetch_seq[slot] = 0;
     }
 
@@ -243,10 +256,33 @@ pub const GroupCache = struct {
         return self.prefetch_seq[slot] != 0 and self.ages[slot] == 1;
     }
 
-    /// Hot-path hit update: pure LRU recency bump.
-    /// Mutates only `ages[slot]` and `tick` so `CacheUndo.touched` remains zero-allocation and exact.
+    /// Hot-path hit update: LRU recency bump + saturating frequency counter for hot-expert pinning.
+    /// Mutates only `ages[slot]`, `hits[slot]`, and `tick` so `CacheUndo.touched` remains zero-allocation and exact.
     pub fn touchHit(self: *GroupCache, slot: u16) void {
         self.ages[slot] = self.nextTick();
+        self.hits[slot] = @min(self.hits[slot] +| 1, 255);
+    }
+
+    /// True if `slot` sits inside the top `hot_pin_pct`% (~20%) hottest resident slots (with >= `hot_min_hits`),
+    /// shielding frequently reused experts from eviction during cold-expert scans while never blocking eviction
+    /// when all unpinned eligible slots are hot.
+    fn isHotShielded(self: *const GroupCache, slot: usize) bool {
+        const n = self.slot_to_expert.len;
+        const hot_cap = (n * @as(usize, self.hot_pin_pct)) / 100;
+        if (hot_cap == 0) return false;
+        const h = self.hits[slot];
+        if (h < hot_min_hits) return false;
+        const a = self.ages[slot];
+        var better: usize = 0;
+        for (0..n) |j| {
+            if (j == slot or self.slot_to_expert[j] == std.math.maxInt(u16)) continue;
+            const hj = self.hits[j];
+            if (hj > h or (hj == h and self.ages[j] > a)) {
+                better += 1;
+                if (better >= hot_cap) return false;
+            }
+        }
+        return true;
     }
 
     inline fn findEmptySlot(slot_to_expert: []const u16) ?u16 {
@@ -270,32 +306,42 @@ pub const GroupCache = struct {
         return e != std.math.maxInt(u16) and pinned_last[e] != std.math.maxInt(usize);
     }
 
-    /// Picks the oldest unpinned slot (optionally skipping `!ready` slots for speculative prefetch).
+    /// Picks the oldest unpinned cold slot (optionally skipping `!ready` slots for speculative prefetch),
+    /// shielding the top ~20% hottest resident experts from cold-scan eviction and falling back to the
+    /// oldest unpinned slot overall when all eligible slots are hot.
     fn pickLruVictim(self: *const GroupCache, pinned_last: []const usize, skip_unready: bool) ?u16 {
         const n = self.slot_to_expert.len;
-        var best: ?u16 = null;
-        var best_age: u64 = std.math.maxInt(u64);
+        var best_cold: ?u16 = null;
+        var best_cold_age: u64 = std.math.maxInt(u64);
+        var best_any: ?u16 = null;
+        var best_any_age: u64 = std.math.maxInt(u64);
         for (0..n) |i| {
             if (self.isPinned(i, pinned_last)) continue;
             if (skip_unready and !self.ready[i]) continue;
             const a = self.ages[i];
-            if (best == null or a < best_age) {
-                best = @intCast(i);
-                best_age = a;
+            if (best_any == null or a < best_any_age) {
+                best_any = @intCast(i);
+                best_any_age = a;
+            }
+            if (!self.isHotShielded(i)) {
+                if (best_cold == null or a < best_cold_age) {
+                    best_cold = @intCast(i);
+                    best_cold_age = a;
+                }
             }
         }
-        return best;
+        return best_cold orelse best_any;
     }
 
     /// Picks a victim for speculative prefetch: skips pinned and `!ready` slots, prefers the oldest
-    /// non-prefetch (or already-consumed) resident so back-to-back unpinned prefetch jobs do not
-    /// needlessly evict freshly prefetched entries before consumption when older victims exist, and
-    /// falls back to the oldest unconsumed prefetch (FIFO by `prefetch_seq`) only when all eligible
-    /// slots are unconsumed prefetches.
+    /// cold non-prefetch resident over hot experts and freshly prefetched entries, falling back to
+    /// hot non-prefetch residents and finally oldest unconsumed prefetch (FIFO by `prefetch_seq`).
     fn pickPrefetchVictim(self: *const GroupCache, pinned_last: []const usize) ?u16 {
         const n = self.slot_to_expert.len;
-        var best_normal: ?u16 = null;
-        var best_normal_age: u64 = std.math.maxInt(u64);
+        var best_cold: ?u16 = null;
+        var best_cold_age: u64 = std.math.maxInt(u64);
+        var best_hot: ?u16 = null;
+        var best_hot_age: u64 = std.math.maxInt(u64);
         var best_pf: ?u16 = null;
         var best_pf_seq: u64 = std.math.maxInt(u64);
         for (0..n) |i| {
@@ -309,13 +355,18 @@ pub const GroupCache = struct {
                 }
             } else {
                 const a = self.ages[i];
-                if (best_normal == null or a < best_normal_age) {
-                    best_normal = @intCast(i);
-                    best_normal_age = a;
+                if (!self.isHotShielded(i)) {
+                    if (best_cold == null or a < best_cold_age) {
+                        best_cold = @intCast(i);
+                        best_cold_age = a;
+                    }
+                } else if (best_hot == null or a < best_hot_age) {
+                    best_hot = @intCast(i);
+                    best_hot_age = a;
                 }
             }
         }
-        return best_normal orelse best_pf;
+        return best_cold orelse best_hot orelse best_pf;
     }
 
     fn victim(self: *const GroupCache, pinned_last: []const usize) u16 {
@@ -376,6 +427,7 @@ pub const GroupCache = struct {
         self.slot_to_expert[slot] = expert;
         self.expert_to_slot[expert] = slot;
         self.ready[slot] = false;
+        self.hits[slot] = if (lru_tail) 0 else 1;
         if (lru_tail) {
             // Speculative prefetches enter at the LRU tail so unused mispredictions are evicted first
             // by demand misses, while `prefetch_seq` protects them against back-to-back unpinned
@@ -391,6 +443,10 @@ pub const GroupCache = struct {
     }
 
     fn admitEx(self: *GroupCache, expert: u16, pinned_last: []const usize) struct { slot: u16, evicted: bool } {
+        self.decay_counter +%= 1;
+        if (self.decay_counter & 255 == 0) {
+            for (self.hits) |*h| h.* >>= 1;
+        }
         const slot = self.victim(pinned_last);
         const evicted = self.slot_to_expert[slot] != std.math.maxInt(u16);
         return .{ .slot = self.installSlot(slot, expert, false), .evicted = evicted };
@@ -652,10 +708,12 @@ pub const CacheSnapshot = struct {
     expert_to_slot: []i32,
     slot_to_expert: []u16,
     ages: []u64,
+    hits: []u16,
     ready: []bool,
     prefetch_seq: []u64,
     tick: u64,
     next_prefetch_seq: u64,
+    decay_counter: u32,
 
     pub fn take(allocator: std.mem.Allocator, cache: *const GroupCache) !CacheSnapshot {
         const expert_to_slot = try allocator.dupe(i32, cache.expert_to_slot);
@@ -664,6 +722,8 @@ pub const CacheSnapshot = struct {
         errdefer allocator.free(slot_to_expert);
         const ages = try allocator.dupe(u64, cache.ages);
         errdefer allocator.free(ages);
+        const hits = try allocator.dupe(u16, cache.hits);
+        errdefer allocator.free(hits);
         const ready = try allocator.dupe(bool, cache.ready);
         errdefer allocator.free(ready);
         const prefetch_seq = try allocator.dupe(u64, cache.prefetch_seq);
@@ -671,10 +731,12 @@ pub const CacheSnapshot = struct {
             .expert_to_slot = expert_to_slot,
             .slot_to_expert = slot_to_expert,
             .ages = ages,
+            .hits = hits,
             .ready = ready,
             .prefetch_seq = prefetch_seq,
             .tick = cache.tick,
             .next_prefetch_seq = cache.next_prefetch_seq,
+            .decay_counter = cache.decay_counter,
         };
     }
 
@@ -682,26 +744,29 @@ pub const CacheSnapshot = struct {
         @memcpy(cache.expert_to_slot, self.expert_to_slot);
         @memcpy(cache.slot_to_expert, self.slot_to_expert);
         @memcpy(cache.ages, self.ages);
+        @memcpy(cache.hits, self.hits);
         @memcpy(cache.ready, self.ready);
         @memcpy(cache.prefetch_seq, self.prefetch_seq);
         cache.tick = self.tick;
         cache.next_prefetch_seq = self.next_prefetch_seq;
+        cache.decay_counter = self.decay_counter;
     }
 
     pub fn deinit(self: *CacheSnapshot, allocator: std.mem.Allocator) void {
         allocator.free(self.expert_to_slot);
         allocator.free(self.slot_to_expert);
         allocator.free(self.ages);
+        allocator.free(self.hits);
         allocator.free(self.ready);
         allocator.free(self.prefetch_seq);
         self.* = undefined;
     }
 };
 
-pub const AgedSlot = struct { slot: u16, age: u64 };
+pub const AgedSlot = struct { slot: u16, age: u64, hits: u16 };
 
-/// What puts a cache back as it was before a `resolve`. Experts that all sit ready only touch their slots' ages and
-/// the tick, which a log of those ages undoes; a miss can move any slot and takes a full copy.
+/// What puts a cache back as it was before a `resolve`. Experts that all sit ready only touch their slots' ages,
+/// hit counts, and the tick, which a log of those entries undoes; a miss can move any slot and takes a full copy.
 pub const CacheUndo = union(enum) {
     touched: struct { tick: u64, first: usize, end: usize },
     full: CacheSnapshot,
@@ -712,7 +777,7 @@ pub const CacheUndo = union(enum) {
             const first = aged.items.len;
             for (experts) |expert| {
                 const slot: u16 = @intCast(cache.expert_to_slot[expert]);
-                try aged.append(allocator, .{ .slot = slot, .age = cache.ages[slot] });
+                try aged.append(allocator, .{ .slot = slot, .age = cache.ages[slot], .hits = cache.hits[slot] });
             }
             return .{ .touched = .{ .tick = cache.tick, .first = first, .end = aged.items.len } };
         }
@@ -731,7 +796,10 @@ pub const CacheUndo = union(enum) {
     pub fn restore(self: *const CacheUndo, aged: []const AgedSlot, cache: *GroupCache) void {
         switch (self.*) {
             .touched => |t| {
-                for (aged[t.first..t.end]) |entry| cache.ages[entry.slot] = entry.age;
+                for (aged[t.first..t.end]) |entry| {
+                    cache.ages[entry.slot] = entry.age;
+                    cache.hits[entry.slot] = entry.hits;
+                }
                 cache.tick = t.tick;
             },
             .full => |*snapshot| snapshot.restore(cache),
@@ -2306,4 +2374,51 @@ test "GroupCache back-to-back unpinned prefetch protects freshly prefetched entr
     try t.expect(!cache.isUnconsumedPrefetch(@intCast(cache.expert_to_slot[4])));
     undo.restore(aged.items, &cache);
     try t.expect(cache.isUnconsumedPrefetch(@intCast(cache.expert_to_slot[4])));
+}
+
+test "hot-expert residency shields top-20% frequent experts from cold scans" {
+    const t = std.testing;
+    var cache = try GroupCache.init(t.allocator, 10, 40);
+    defer cache.deinit();
+
+    // Admit experts 0..9 and mark all ready.
+    {
+        var init_res = try cache.resolve(t.allocator, &.{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9 });
+        defer init_res.deinit(t.allocator);
+        for (init_res.bindings) |b| cache.markReady(b.slot.?);
+    }
+
+    // Heat experts 0 and 1 (top 20% = 2 slots of 10) with 6 demand hits each.
+    for (0..6) |_| {
+        var r = try cache.resolve(t.allocator, &.{ 0, 1 });
+        defer r.deinit(t.allocator);
+        try t.expectEqual(@as(usize, 2), r.hits);
+    }
+
+    // Stream 20 completely cold experts (10..29) through the cache.
+    for (10..30) |e_usize| {
+        const e: u16 = @intCast(e_usize);
+        var r = try cache.resolve(t.allocator, &.{e});
+        defer r.deinit(t.allocator);
+        cache.markReady(r.bindings[0].slot.?);
+    }
+
+    // Experts 0 and 1 must survive the entire cold scan in wired slots.
+    try t.expect(cache.expert_to_slot[0] >= 0);
+    try t.expect(cache.expert_to_slot[1] >= 0);
+    // Cold early residents (2..9) must have been evicted to make room.
+    try t.expectEqual(@as(i32, -1), cache.expert_to_slot[2]);
+    try t.expectEqual(@as(i32, -1), cache.expert_to_slot[3]);
+
+    // Verify CacheUndo.touched restores hit counts cleanly on rollback.
+    const s0: u16 = @intCast(cache.expert_to_slot[0]);
+    const before_hits = cache.hits[s0];
+    var aged: std.ArrayList(AgedSlot) = .empty;
+    defer aged.deinit(t.allocator);
+    var undo = try CacheUndo.begin(t.allocator, &aged, &cache, &.{0});
+    defer undo.deinit(t.allocator);
+    cache.touchHit(s0);
+    try t.expectEqual(before_hits + 1, cache.hits[s0]);
+    undo.restore(aged.items, &cache);
+    try t.expectEqual(before_hits, cache.hits[s0]);
 }
