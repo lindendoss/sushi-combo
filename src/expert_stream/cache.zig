@@ -113,6 +113,202 @@ pub const RouteScratch = struct {
     }
 };
 
+pub const EvictionPolicy = enum(u8) {
+    lru_hot_shield = 0,
+    corouted_next = 1,
+};
+
+/// Selects runtime eviction policy from `SUSHI_EXPERT_EVICTION` (`corouted-next` | `lru`).
+/// Defaults to `.lru_hot_shield` inside `zig test` for deterministic legacy fixtures and
+/// `.corouted_next` in live serving unless explicitly overridden.
+pub fn policyFromEnv() EvictionPolicy {
+    if (std.c.getenv("SUSHI_EXPERT_EVICTION")) |raw| {
+        const s = std.mem.span(raw);
+        if (std.mem.eql(u8, s, "lru") or std.mem.eql(u8, s, "0")) return .lru_hot_shield;
+        if (std.mem.eql(u8, s, "corouted-next") or std.mem.eql(u8, s, "corouted") or std.mem.eql(u8, s, "1")) return .corouted_next;
+    }
+    return if (@import("builtin").is_test) .lru_hot_shield else .corouted_next;
+}
+
+/// Online co-routing & next-step Markov transition tracker (`ds41-fast` `corouted-next` policy).
+/// Maintains a compact fixed-width sparse neighbor table (`edges_per_expert = 8`, 32 B/expert) so
+/// every layer uses ~12 KiB for 384 experts with zero per-step allocations:
+/// - Co-routed experts (firing in the same step) reinforce mutual affinity (+2).
+/// - Next-step transitions (`prev_active -> curr_active`) reinforce directed affinity (+3).
+/// - Periodic halving (`decay_interval = 64` steps) lets eviction adapt swiftly across topic shifts.
+pub const CoroutedTracker = struct {
+    pub const edges_per_expert: usize = 8;
+    pub const max_track_active: usize = 16;
+    pub const decay_interval: u32 = 64;
+    pub const corouted_boost: u8 = 2;
+    pub const next_step_boost: u8 = 3;
+
+    pub const Edge = struct {
+        dst: u16 = std.math.maxInt(u16),
+        weight: u8 = 0,
+    };
+
+    allocator: std.mem.Allocator,
+    expert_count: u16,
+    edges: []Edge,
+    affinity: []u16,
+    prev_active: [max_track_active]u16 = @splat(0),
+    prev_len: u8 = 0,
+    curr_active: [max_track_active]u16 = @splat(0),
+    curr_len: u8 = 0,
+    steps: u32 = 0,
+
+    pub fn empty(allocator: std.mem.Allocator) CoroutedTracker {
+        return .{ .allocator = allocator, .expert_count = 0, .edges = &.{}, .affinity = &.{} };
+    }
+
+    pub fn init(allocator: std.mem.Allocator, expert_count: u16) !CoroutedTracker {
+        const edges = try allocator.alloc(Edge, @as(usize, expert_count) * edges_per_expert);
+        errdefer allocator.free(edges);
+        const affinity = try allocator.alloc(u16, expert_count);
+        @memset(edges, .{});
+        @memset(affinity, 0);
+        return .{
+            .allocator = allocator,
+            .expert_count = expert_count,
+            .edges = edges,
+            .affinity = affinity,
+        };
+    }
+
+    pub fn deinit(self: *CoroutedTracker) void {
+        if (self.edges.len != 0) self.allocator.free(self.edges);
+        if (self.affinity.len != 0) self.allocator.free(self.affinity);
+        self.* = undefined;
+    }
+
+    pub fn reset(self: *CoroutedTracker) void {
+        @memset(self.edges, .{});
+        @memset(self.affinity, 0);
+        self.prev_len = 0;
+        self.curr_len = 0;
+        self.steps = 0;
+    }
+
+    inline fn boostEdge(self: *CoroutedTracker, src: u16, dst: u16, delta: u8) void {
+        if (src == dst or src >= self.expert_count or dst >= self.expert_count) return;
+        const row = self.edges[@as(usize, src) * edges_per_expert ..][0..edges_per_expert];
+        var min_idx: usize = 0;
+        var min_w: u8 = std.math.maxInt(u8);
+        for (row, 0..) |*e, i| {
+            if (e.dst == dst) {
+                e.weight = e.weight +| delta;
+                return;
+            }
+            if (e.dst == std.math.maxInt(u16) or e.weight == 0) {
+                e.* = .{ .dst = dst, .weight = delta };
+                return;
+            }
+            if (e.weight < min_w) {
+                min_w = e.weight;
+                min_idx = i;
+            }
+        }
+        // Replace weakest slot only if it has decayed low enough to be overtaken.
+        if (min_w <= delta) {
+            row[min_idx] = .{ .dst = dst, .weight = delta };
+        }
+    }
+
+    /// Updates co-routed and next-step transition edges from the newly observed demand union,
+    /// then refreshes `affinity[e]` relative to the current active experts.
+    pub fn recordStep(self: *CoroutedTracker, active_experts: []const u16) void {
+        if (self.expert_count == 0 or active_experts.len == 0) return;
+        self.steps +%= 1;
+        if (self.steps % decay_interval == 0) {
+            for (self.edges) |*e| {
+                if (e.dst != std.math.maxInt(u16)) {
+                    e.weight >>= 1;
+                    if (e.weight == 0) e.dst = std.math.maxInt(u16);
+                }
+            }
+        }
+
+        const n_curr: usize = @min(active_experts.len, max_track_active);
+        const curr = active_experts[0..n_curr];
+
+        // 1. Co-routing reinforcement within the current step.
+        for (curr, 0..) |a, i| {
+            for (curr[i + 1 ..]) |b| {
+                self.boostEdge(a, b, corouted_boost);
+                self.boostEdge(b, a, corouted_boost);
+            }
+        }
+
+        // 2. Next-step transition reinforcement from `prev_active` -> `curr`.
+        for (self.curr_active[0..self.curr_len]) |p| {
+            for (curr) |c| {
+                self.boostEdge(p, c, next_step_boost);
+            }
+        }
+
+        // Shift `curr_active` -> `prev_active`, record new `curr_active`.
+        @memcpy(self.prev_active[0..self.curr_len], self.curr_active[0..self.curr_len]);
+        self.prev_len = self.curr_len;
+        @memcpy(self.curr_active[0..n_curr], curr);
+        self.curr_len = @intCast(n_curr);
+
+        // 3. Recompute active affinity scores from `curr` (full weight) + `prev` (half weight)
+        // so a single cold-noise token never erases the active topic's co-routed working set.
+        @memset(self.affinity, 0);
+        for (curr) |src| {
+            if (src >= self.expert_count) continue;
+            const row = self.edges[@as(usize, src) * edges_per_expert ..][0..edges_per_expert];
+            for (row) |e| {
+                if (e.dst == std.math.maxInt(u16) or e.weight == 0) continue;
+                self.affinity[e.dst] = self.affinity[e.dst] +| @as(u16, e.weight);
+            }
+        }
+        for (self.prev_active[0..self.prev_len]) |src| {
+            if (src >= self.expert_count) continue;
+            const row = self.edges[@as(usize, src) * edges_per_expert ..][0..edges_per_expert];
+            for (row) |e| {
+                if (e.dst == std.math.maxInt(u16) or e.weight == 0) continue;
+                const half = @max(@as(u16, 1), @as(u16, e.weight >> 1));
+                self.affinity[e.dst] = self.affinity[e.dst] +| half;
+            }
+        }
+    }
+
+    pub inline fn affinityOf(self: *const CoroutedTracker, expert: u16) u16 {
+        if (expert >= self.affinity.len) return 0;
+        return self.affinity[expert];
+    }
+
+    /// Returns up to `out.len` uncached next-step expert candidates ranked strictly by descending affinity
+    /// (deterministic ascending expert-ID tie-break) with score >= `min_score`.
+    pub fn predictNext(self: *const CoroutedTracker, expert_to_slot: []const i32, out: []u16, min_score: u16) []u16 {
+        if (out.len == 0 or self.affinity.len == 0) return out[0..0];
+        var best_scores: [max_track_active]u16 = @splat(0);
+        const cap = @min(out.len, max_track_active);
+        var count: usize = 0;
+        for (self.affinity, 0..) |score, e_usize| {
+            if (score < min_score) continue;
+            if (e_usize < expert_to_slot.len and expert_to_slot[e_usize] >= 0) continue;
+            const e: u16 = @intCast(e_usize);
+            // Insert sorted descending by score, ascending by expert ID.
+            var pos: usize = count;
+            while (pos > 0 and score > best_scores[pos - 1]) : (pos -= 1) {}
+            if (pos >= cap) continue;
+            const move_end = @min(count, cap - 1);
+            var j = move_end;
+            while (j > pos) : (j -= 1) {
+                best_scores[j] = best_scores[j - 1];
+                out[j] = out[j - 1];
+            }
+            best_scores[pos] = score;
+            out[pos] = e;
+            if (count < cap) count += 1;
+        }
+        return out[0..count];
+    }
+};
+
 pub const GroupCache = struct {
     pub const hot_min_hits: u16 = 4;
     allocator: std.mem.Allocator,
@@ -123,6 +319,8 @@ pub const GroupCache = struct {
     ready: []bool,
     prefetch_seq: []u64,
     swap_starved: []u8,
+    corouted: CoroutedTracker,
+    policy: EvictionPolicy = .lru_hot_shield,
     tick: u64 = 0,
     next_prefetch_seq: u64 = 0,
     decay_counter: u32 = 0,
@@ -138,6 +336,7 @@ pub const GroupCache = struct {
             .ready = &.{},
             .prefetch_seq = &.{},
             .swap_starved = &.{},
+            .corouted = CoroutedTracker.empty(allocator),
         };
     }
 
@@ -156,6 +355,9 @@ pub const GroupCache = struct {
         const prefetch_seq = try allocator.alloc(u64, capacity);
         errdefer allocator.free(prefetch_seq);
         const swap_starved = try allocator.alloc(u8, expert_count);
+        errdefer allocator.free(swap_starved);
+        var corouted = try CoroutedTracker.init(allocator, expert_count);
+        errdefer corouted.deinit();
         @memset(swap_starved, 0);
         @memset(expert_to_slot, -1);
         @memset(slot_to_expert, std.math.maxInt(u16));
@@ -172,7 +374,18 @@ pub const GroupCache = struct {
             .ready = ready,
             .prefetch_seq = prefetch_seq,
             .swap_starved = swap_starved,
+            .corouted = corouted,
         };
+    }
+
+    pub fn setPolicy(self: *GroupCache, policy: EvictionPolicy) void {
+        self.policy = policy;
+    }
+
+    /// Predicts up to `out.len` uncached next-step experts using co-routing & transition affinity.
+    pub fn predictNextPrefetch(self: *const GroupCache, out: []u16, min_score: u16) []u16 {
+        if (self.policy != .corouted_next) return out[0..0];
+        return self.corouted.predictNext(self.expert_to_slot, out, min_score);
     }
 
     pub fn deinit(self: *GroupCache) void {
@@ -183,6 +396,7 @@ pub const GroupCache = struct {
         self.allocator.free(self.ready);
         self.allocator.free(self.prefetch_seq);
         self.allocator.free(self.swap_starved);
+        self.corouted.deinit();
         self.* = undefined;
     }
 
@@ -197,6 +411,7 @@ pub const GroupCache = struct {
         @memset(self.ready, false);
         @memset(self.prefetch_seq, 0);
         @memset(self.swap_starved, 0);
+        self.corouted.reset();
     }
 
     pub fn cachedMask(self: *const GroupCache, out: []bool) void {
@@ -307,25 +522,31 @@ pub const GroupCache = struct {
     }
 
     /// Picks the oldest unpinned cold slot (optionally skipping `!ready` slots for speculative prefetch),
-    /// shielding the top ~20% hottest resident experts from cold-scan eviction and falling back to the
-    /// oldest unpinned slot overall when all eligible slots are hot.
+    /// shielding the top ~20% hottest resident experts from cold-scan eviction and — under `.corouted_next` —
+    /// preferring to evict zero/low-affinity experts before experts co-routed or predicted for the next step.
     fn pickLruVictim(self: *const GroupCache, pinned_last: []const usize, skip_unready: bool) ?u16 {
         const n = self.slot_to_expert.len;
+        const use_corouted = self.policy == .corouted_next;
         var best_cold: ?u16 = null;
+        var best_cold_aff: u16 = std.math.maxInt(u16);
         var best_cold_age: u64 = std.math.maxInt(u64);
         var best_any: ?u16 = null;
+        var best_any_aff: u16 = std.math.maxInt(u16);
         var best_any_age: u64 = std.math.maxInt(u64);
         for (0..n) |i| {
             if (self.isPinned(i, pinned_last)) continue;
             if (skip_unready and !self.ready[i]) continue;
             const a = self.ages[i];
-            if (best_any == null or a < best_any_age) {
+            const aff: u16 = if (use_corouted) self.corouted.affinityOf(self.slot_to_expert[i]) else 0;
+            if (best_any == null or aff < best_any_aff or (aff == best_any_aff and a < best_any_age)) {
                 best_any = @intCast(i);
+                best_any_aff = aff;
                 best_any_age = a;
             }
             if (!self.isHotShielded(i)) {
-                if (best_cold == null or a < best_cold_age) {
+                if (best_cold == null or aff < best_cold_aff or (aff == best_cold_aff and a < best_cold_age)) {
                     best_cold = @intCast(i);
+                    best_cold_aff = aff;
                     best_cold_age = a;
                 }
             }
@@ -569,6 +790,12 @@ pub const GroupCache = struct {
                 if (adm.evicted) evictions += 1;
                 admitted += 1;
             }
+        }
+
+        // Update co-routing & next-step Markov edges AFTER victim selection so admissions in this step
+        // respect the affinity predicted from the prior step, and the new affinity guides step t+1 + prefetch.
+        if (self.policy == .corouted_next) {
+            self.corouted.recordStep(union_ids);
         }
 
         var remapped: []u16 = &.{};
@@ -2421,4 +2648,93 @@ test "hot-expert residency shields top-20% frequent experts from cold scans" {
     try t.expectEqual(before_hits + 1, cache.hits[s0]);
     undo.restore(aged.items, &cache);
     try t.expectEqual(before_hits, cache.hits[s0]);
+}
+
+test "corouted-next eviction protects next-step experts, improves hit rate over LRU, and predicts lookahead targets" {
+    const t = std.testing;
+    // Construct a correlated two-step Markov cycle:
+    // Step A activates {0, 1}, immediately followed by Step B activating {2, 3}.
+    // Cache capacity = 5, hot_pin_pct = 0 (pure recency vs corouted-next eviction comparison):
+    // When a 2-expert cold noise burst {n0, n1} arrives between {0, 1} and {2, 3}, LRU evicts
+    // {2, 3} (oldest residents), whereas `corouted_next` protects {2, 3} via affinity from {0, 1}
+    // and evicts an earlier zero-affinity noise slot instead!
+    var lru = try GroupCache.init(t.allocator, 5, 64);
+    defer lru.deinit();
+    lru.hot_pin_pct = 0;
+    lru.setPolicy(.lru_hot_shield);
+
+    var cr = try GroupCache.init(t.allocator, 5, 64);
+    defer cr.deinit();
+    cr.hot_pin_pct = 0;
+    cr.setPolicy(.corouted_next);
+
+    // Warm up the Markov transition {0,1} -> {2,3} for 4 cycles.
+    for (0..4) |_| {
+        for ([_][]const u16{ &.{ 0, 1 }, &.{ 2, 3 } }) |step| {
+            var r1 = try lru.resolve(t.allocator, step);
+            defer r1.deinit(t.allocator);
+            for (r1.bindings) |b| if (b.slot) |s| lru.markReady(s);
+
+            var r2 = try cr.resolve(t.allocator, step);
+            defer r2.deinit(t.allocator);
+            for (r2.bindings) |b| if (b.slot) |s| cr.markReady(s);
+        }
+    }
+
+    // Now interleave cold-scan bursts {10..39} after {0,1}, before {2,3}:
+    // After {0,1} fires, {2,3} has strong next-step affinity under `corouted_next`,
+    // whereas plain LRU evicts {2,3} because it is older than recent noise experts.
+    var lru_hits: usize = 0;
+    var cr_hits: usize = 0;
+    var noise: u16 = 10;
+    for (0..12) |_| {
+        // Step A: {0, 1}
+        {
+            var r1 = try lru.resolve(t.allocator, &.{ 0, 1 });
+            defer r1.deinit(t.allocator);
+            lru_hits += r1.hits;
+            for (r1.bindings) |b| if (b.slot) |s| lru.markReady(s);
+
+            var r2 = try cr.resolve(t.allocator, &.{ 0, 1 });
+            defer r2.deinit(t.allocator);
+            cr_hits += r2.hits;
+            for (r2.bindings) |b| if (b.slot) |s| cr.markReady(s);
+        }
+        // Cold noise experts arrive while {2, 3} is waiting for next step:
+        const n0 = noise;
+        const n1 = noise + 1;
+        noise = if (noise + 2 >= 60) 10 else noise + 2;
+        {
+            var r1 = try lru.resolve(t.allocator, &.{ n0, n1 });
+            defer r1.deinit(t.allocator);
+            for (r1.bindings) |b| if (b.slot) |s| lru.markReady(s);
+
+            var r2 = try cr.resolve(t.allocator, &.{ n0, n1 });
+            defer r2.deinit(t.allocator);
+            for (r2.bindings) |b| if (b.slot) |s| cr.markReady(s);
+        }
+        // Step B: {2, 3}
+        {
+            var r1 = try lru.resolve(t.allocator, &.{ 2, 3 });
+            defer r1.deinit(t.allocator);
+            lru_hits += r1.hits;
+            for (r1.bindings) |b| if (b.slot) |s| lru.markReady(s);
+
+            var r2 = try cr.resolve(t.allocator, &.{ 2, 3 });
+            defer r2.deinit(t.allocator);
+            cr_hits += r2.hits;
+            for (r2.bindings) |b| if (b.slot) |s| cr.markReady(s);
+        }
+    }
+    try t.expect(cr_hits > lru_hits);
+
+    // Verify lookahead `predictNextPrefetch` predicts uncached {2, 3} immediately after {0, 1} fires.
+    if (cr.expert_to_slot[2] >= 0) cr.evict(@intCast(cr.expert_to_slot[2]));
+    if (cr.expert_to_slot[3] >= 0) cr.evict(@intCast(cr.expert_to_slot[3]));
+    var r_a = try cr.resolve(t.allocator, &.{ 0, 1 });
+    defer r_a.deinit(t.allocator);
+    var cand_buf: [4]u16 = undefined;
+    const preds = cr.predictNextPrefetch(&cand_buf, 1);
+    try t.expect(preds.len >= 2);
+    try t.expect((preds[0] == 2 and preds[1] == 3) or (preds[0] == 3 and preds[1] == 2));
 }

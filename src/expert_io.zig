@@ -90,6 +90,9 @@ pub const FillSpan = struct {
     dst: [*]u8,
     tile: ?TileShape = null,
     strided: ?Strided = null,
+    /// Split-read stage priority: `0` = gate/up (`W1/W3`) spans land before `1` = down (`W2`) spans,
+    /// allowing GPU compute to start on `W1/W3` while `W2` finishes reading from NVMe.
+    stage: u8 = 0,
 };
 
 pub fn checkedStridedFileLen(len: u64, st: Strided) ?u64 {
@@ -144,6 +147,7 @@ pub fn failureError(reason: FailureReason) anyerror {
 }
 
 fn spanLess(_: void, a: FillSpan, b: FillSpan) bool {
+    if (a.stage != b.stage) return a.stage < b.stage;
     if (a.file != b.file) return a.file < b.file;
     return a.offset < b.offset;
 }
@@ -169,6 +173,7 @@ pub fn coalesceSpans(allocator: std.mem.Allocator, spans: []const FillSpan, max_
             const next = spans[i];
             if (next.len == 0) return error.InvalidFillSpan;
             const span_end = std.math.add(u64, offset, len) catch null;
+            if (next.stage != spans[first].stage) break;
             if (next.file != file or span_end == null or next.offset != span_end.?) break;
             if (next.tile != null or spans[first].tile != null or next.strided != null or spans[first].strided != null) break;
             // A page-aligned span whose neighbour in the file lands elsewhere reads alone, straight into its slot,
@@ -3374,4 +3379,28 @@ test "expert io: checkedRoundUp avoids u64 intermediate overflow and effectiveCo
     try t.expectEqual(@as(u64, 16 * 1024 * 1024), effectiveCoalesceBound(&huge, 16 * 1024 * 1024));
     // Early return when requested <= window (256 KiB <= 512 KiB).
     try t.expectEqual(@as(u64, 256 * 1024), effectiveCoalesceBound(&huge, 256 * 1024));
+}
+
+test "FillPlan orders stage-0 (W1/W3) spans strictly ahead of stage-1 (W2) spans without cross-stage coalescing" {
+    const t = std.testing;
+    var buf0: [64]u8 = undefined;
+    var buf1: [64]u8 = undefined;
+    var buf2: [64]u8 = undefined;
+    // W2 (stage=1) sits at a lower file offset than W1/W3 (stage=0), yet stage-0 must land first.
+    const spans = [_]FillSpan{
+        .{ .file = 0, .offset = 0, .len = 64, .dst = &buf0, .stage = 1 },
+        .{ .file = 0, .offset = 64, .len = 64, .dst = &buf1, .stage = 0 },
+        .{ .file = 0, .offset = 128, .len = 64, .dst = &buf2, .stage = 0 },
+    };
+    var plan = try FillPlan.init(t.allocator, &spans, 1024, 1, false);
+    defer plan.deinit();
+    try t.expectEqual(@as(usize, 2), plan.jobs.len);
+    // Job 0: coalesced stage-0 W1/W3 spans (offset 64, len 128).
+    try t.expectEqual(@as(u64, 64), plan.jobs[0].offset);
+    try t.expectEqual(@as(u64, 128), plan.jobs[0].len);
+    try t.expectEqual(@as(u8, 0), plan.spans[plan.jobs[0].first].stage);
+    // Job 1: stage-1 W2 span (offset 0, len 64).
+    try t.expectEqual(@as(u64, 0), plan.jobs[1].offset);
+    try t.expectEqual(@as(u64, 64), plan.jobs[1].len);
+    try t.expectEqual(@as(u8, 1), plan.spans[plan.jobs[1].first].stage);
 }

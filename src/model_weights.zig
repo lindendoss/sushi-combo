@@ -951,6 +951,9 @@ pub const MappedRegion = struct {
     /// Protected by `span_mu`: set by `unmapRegion` when unmapped while `pin_busy`, handing final
     /// `destroyRegion` off to the pin worker as soon as `mlock(2)` returns.
     unmap_pending: bool = false,
+    /// True when backed by a read-only file `mmap` for zero-copy vision weights (`SUSHI_VISION_MMAP=1`):
+    /// holds 0 B of private wired RAM at rest and drops clean pages via `madvise(MADV_DONTNEED)` after encode.
+    file_backed_vision: bool = false,
 };
 
 /// Sorted non-overlapping address spans of live owned mappings (`mmap` slabs and dedicated regions).
@@ -1000,7 +1003,9 @@ fn trackRegion(region: *MappedRegion) !void {
         const idx = spanLowerBound(spans.items, lo);
         try spans.insert(std.heap.c_allocator, idx, .{ .lo = lo, .hi = hi, .region = region });
     }
-    _ = model.owned_bytes.fetchAdd(region.len, .monotonic);
+    if (!region.file_backed_vision) {
+        _ = model.owned_bytes.fetchAdd(region.len, .monotonic);
+    }
 }
 
 fn pinPendingSpans(check_stop: bool) void {
@@ -1367,6 +1372,151 @@ pub fn ownedRegionUnpinned(len: usize) !*MappedRegion {
     return allocMappedRegion(len, false, false);
 }
 
+/// True when `SUSHI_VISION_MMAP=1` (or `true`) enables zero-copy file-backed `mmap` vision binding
+/// (`0 MiB` private weight RAM at rest, `madvise(MADV_DONTNEED)` reclaim after each image encode).
+pub fn visionMmapEnabled() bool {
+    if (std.c.getenv("SUSHI_VISION_MMAP")) |raw| {
+        const s = std.mem.span(raw);
+        return std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true") or std.mem.eql(u8, s, "on");
+    }
+    return false;
+}
+
+/// True for vision-tower / aligner / image-delimiter weights eligible for zero-copy file-backed `mmap`.
+pub fn isZeroCopyVisionKey(key: []const u8) bool {
+    return std.mem.startsWith(u8, key, "vision.") or
+        std.mem.startsWith(u8, key, "aligner.") or
+        std.mem.startsWith(u8, key, "image_");
+}
+
+/// Maps `path` directly file-backed (`MAP_PRIVATE`, zero `pread`, zero `mlock`) for zero-copy Metal/CPU
+/// vision weight binding. Copy-on-write `PROT_READ | PROT_WRITE` on an `O_RDONLY` fd keeps 0 dirty pages
+/// while allowing Metal's `newBufferWithBytesNoCopy` shared-storage mapping on Apple Silicon.
+pub fn mmapFileReadOnly(path: [:0]const u8) !*MappedRegion {
+    const fd = std.c.open(path.ptr, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
+    if (fd < 0) return error.FileNotFound;
+    defer _ = std.c.close(fd);
+    var st: std.c.Stat = undefined;
+    if (std.c.fstat(fd, &st) != 0) return error.FileNotFound;
+    if (st.size <= 0) return error.InvalidSafetensorsTensor;
+    const file_len: usize = @intCast(st.size);
+    const page: usize = @intCast(expert_io.pageSize());
+    if (file_len > std.math.maxInt(usize) - (page - 1)) return error.OutOfMemory;
+    const map_len: usize = @intCast(expert_io.pageRoundUp(file_len));
+    var mapped = std.c.mmap(null, map_len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE }, fd, 0);
+    if (mapped == std.c.MAP_FAILED) {
+        mapped = std.c.mmap(null, map_len, .{ .READ = true }, .{ .TYPE = .PRIVATE }, fd, 0);
+        if (mapped == std.c.MAP_FAILED) return error.OutOfMemory;
+    }
+    const ptr: [*]align(std.heap.page_size_min) u8 = @ptrCast(@alignCast(mapped));
+    const region = std.heap.c_allocator.create(MappedRegion) catch {
+        _ = std.c.munmap(@alignCast(mapped), map_len);
+        return error.OutOfMemory;
+    };
+    region.* = .{
+        .ptr = ptr,
+        .len = map_len,
+        .pin_state = .none,
+        .wants_pin = false,
+        .file_backed_vision = true,
+    };
+    return region;
+}
+
+/// Advises the OS to drop clean resident pages of a file-backed `MappedRegion` back to 0 MiB idle RAM.
+pub fn adviseRegionDontNeed(region: *const MappedRegion) void {
+    const posix_madv = std.posix.MADV.DONTNEED;
+    _ = std.c.madvise(region.ptr, region.len, posix_madv);
+}
+
+/// Releases clean resident pages of every live zero-copy file-backed vision shard after image encoding.
+pub fn adviseAllVisionMmapDontNeed() void {
+    lockSpans();
+    defer unlockSpans();
+    for (spans.items) |sp| {
+        if (sp.region.file_backed_vision) {
+            adviseRegionDontNeed(sp.region);
+        }
+    }
+}
+
+/// Opens `path` as a single zero-copy file-backed Metal `MappedSlab` (0 MiB private weight RAM at rest).
+pub fn openFileBackedVisionSlab(path: [:0]const u8) !*core.MappedSlab {
+    const region = try mmapFileReadOnly(path);
+    trackRegion(region) catch |err| {
+        destroyRegion(region);
+        return err;
+    };
+    return core.createMappedSlab(region.ptr, region.len, region, unmapRegion) catch {
+        unmapRegion(region);
+        return error.EngineWeightWrap;
+    };
+}
+
+/// Wraps a zero-copy tensor slice inside a file-backed `MappedSlab` at `file_offset` (zero copies).
+pub fn wrapFileBackedSlice(slab: *core.MappedSlab, file_offset: usize, len: usize, shape: []const c_int, dtype: mlx.mlx_dtype) !TensorArray {
+    if (file_offset > slab.len or len > slab.len - file_offset) return error.EngineWeightWrap;
+    const t = core.wrapMappedSlice(slab, file_offset, dtype, shape) catch |e| {
+        log.err("[vision-mmap] failed to wrap zero-copy slice: {s}\n", .{@errorName(e)});
+        return error.EngineWeightWrap;
+    };
+    const array = core.handle(t);
+    errdefer _ = mlx.mlx_array_free(array);
+    try mlx.check(mlx.mlx_array_eval(array));
+    const ptr = slab.ptr + file_offset;
+    return .{ .array = array, .bytes = ptr[0..len], .mapped = ptr };
+}
+
+/// Self-contained zero-copy file-backed safetensors view (host-usable & testable without MLX/Metal):
+/// resolves vision tensors directly into the file-backed `mmap` address space with zero heap copies.
+pub const ZeroCopyShardMap = struct {
+    region: *MappedRegion,
+    file_len: usize,
+    data_offset: usize,
+    header: safetensors.Header,
+
+    pub fn open(allocator: std.mem.Allocator, path: [:0]const u8) !ZeroCopyShardMap {
+        const region = try mmapFileReadOnly(path);
+        errdefer destroyRegion(region);
+        var st: std.c.Stat = undefined;
+        const fd = std.c.open(path.ptr, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
+        if (fd < 0) return error.FileNotFound;
+        defer _ = std.c.close(fd);
+        if (std.c.fstat(fd, &st) != 0 or st.size < 8) return error.InvalidSafetensorsTensor;
+        const file_len: usize = @intCast(st.size);
+        const hdr_len: usize = @intCast(std.mem.readInt(u64, region.ptr[0..8], .little));
+        const data_offset = std.math.add(usize, 8, hdr_len) catch return error.InvalidSafetensorsTensor;
+        if (data_offset > file_len) return error.InvalidSafetensorsTensor;
+        const header = try safetensors.parseHeader(allocator, region.ptr[8..data_offset], file_len - data_offset);
+        return .{
+            .region = region,
+            .file_len = file_len,
+            .data_offset = data_offset,
+            .header = header,
+        };
+    }
+
+    pub fn deinit(self: *ZeroCopyShardMap) void {
+        self.header.deinit();
+        destroyRegion(self.region);
+        self.* = undefined;
+    }
+
+    /// Returns a pointer-exact zero-copy byte slice directly inside the file-backed `mmap`.
+    pub fn tensorBytes(self: *const ZeroCopyShardMap, key: []const u8) ?[]const u8 {
+        const info = self.header.tensors.get(key) orelse return null;
+        const abs_lo = self.data_offset + @as(usize, @intCast(info.offset_start));
+        const abs_hi = self.data_offset + @as(usize, @intCast(info.offset_end));
+        if (abs_hi > self.file_len or abs_lo > abs_hi) return null;
+        return self.region.ptr[abs_lo..abs_hi];
+    }
+
+    /// Drops clean file-backed pages back to 0 MiB idle RAM via `madvise(MADV_DONTNEED)`.
+    pub fn releaseResidentPages(self: *const ZeroCopyShardMap) void {
+        adviseRegionDontNeed(self.region);
+    }
+};
+
 /// Like `ownedRegion`, deferring `mlock(2)` until `scheduleAsyncPin()` / `joinAndPinPending()`
 /// runs after NVMe `readBatch` populates the pages across 8 workers.
 pub fn ownedRegionDeferredPin(len: usize) !*MappedRegion {
@@ -1505,7 +1655,9 @@ pub fn wrapOwned(held: *?*MappedRegion, shape: []const c_int, dtype: mlx.mlx_dty
 
 pub fn unmapRegion(payload: ?*anyopaque) callconv(.c) void {
     const region: *MappedRegion = @ptrCast(@alignCast(payload.?));
-    _ = model.owned_bytes.fetchSub(region.len, .monotonic);
+    if (!region.file_backed_vision) {
+        _ = model.owned_bytes.fetchSub(region.len, .monotonic);
+    }
     const lo = @intFromPtr(region.ptr);
     var defer_destroy = false;
     {
@@ -1762,4 +1914,54 @@ test "grouped switch sources bypass WeightArena even for small scales" {
     try t.expect(isTransientLoadedTensor("model.layers.1.mlp.switch_mlp.gate_proj.g1.suh", 2, .float16, false));
     try t.expect(!isTransientLoadedTensor("model.layers.1.mlp.switch_mlp.gate_proj.trellis", 4, .uint16, false));
     try t.expect(!isTransientLoadedTensor("model.layers.1.mlp.switch_mlp.gate_proj.weight", 2, .uint32, false));
+}
+
+test "ZeroCopyShardMap binds BF16 vision tensors directly inside file-backed mmap and survives MADV_DONTNEED" {
+    const t = std.testing;
+    const header_json =
+        \\{"vision.blocks.0.attn.wqkv.weight":{"dtype":"BF16","shape":[2,4],"data_offsets":[0,16]},"aligner.w1.weight":{"dtype":"BF16","shape":[1,4],"data_offsets":[16,24]},"image_start":{"dtype":"BF16","shape":[4],"data_offsets":[24,32]}}
+    ;
+    var payload: [32]u8 = undefined;
+    for (&payload, 0..) |*b, i| b.* = @intCast(0x40 + i);
+
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var file = try tmp.dir.createFile(t.io, "vision-test.safetensors", .{});
+    defer file.close(t.io);
+    var hdr_len_le: [8]u8 = undefined;
+    std.mem.writeInt(u64, &hdr_len_le, header_json.len, .little);
+    try file.writeStreamingAll(t.io, &hdr_len_le);
+    try file.writeStreamingAll(t.io, header_json);
+    try file.writeStreamingAll(t.io, &payload);
+
+    const abs = try tmp.dir.realPathFileAlloc(t.io, "vision-test.safetensors", t.allocator);
+    defer t.allocator.free(abs);
+    const abs_z = try std.fmt.allocPrintSentinel(t.allocator, "{s}", .{abs}, 0);
+    defer t.allocator.free(abs_z);
+
+    var zmap = try ZeroCopyShardMap.open(t.allocator, abs_z);
+    defer zmap.deinit();
+
+    try t.expect(zmap.region.file_backed_vision);
+    const wqkv = zmap.tensorBytes("vision.blocks.0.attn.wqkv.weight").?;
+    const aligner = zmap.tensorBytes("aligner.w1.weight").?;
+    const img_start = zmap.tensorBytes("image_start").?;
+
+    // Pointer-exact zero-copy proof: tensor slices alias directly inside the file-backed mmap.
+    const base_addr = @intFromPtr(zmap.region.ptr);
+    try t.expectEqual(base_addr + zmap.data_offset + 0, @intFromPtr(wqkv.ptr));
+    try t.expectEqual(base_addr + zmap.data_offset + 16, @intFromPtr(aligner.ptr));
+    try t.expectEqual(base_addr + zmap.data_offset + 24, @intFromPtr(img_start.ptr));
+    try t.expectEqualSlices(u8, payload[0..16], wqkv);
+    try t.expectEqualSlices(u8, payload[16..24], aligner);
+    try t.expectEqualSlices(u8, payload[24..32], img_start);
+
+    // Advise clean page reclamation and confirm subsequent reads re-fault byte-identically from disk.
+    zmap.releaseResidentPages();
+    try t.expectEqualSlices(u8, payload[0..16], zmap.tensorBytes("vision.blocks.0.attn.wqkv.weight").?);
+    try t.expectEqualSlices(u8, payload[24..32], zmap.tensorBytes("image_start").?);
+    try t.expect(isZeroCopyVisionKey("vision.blocks.0.attn.wqkv.weight"));
+    try t.expect(isZeroCopyVisionKey("aligner.w1.weight"));
+    try t.expect(isZeroCopyVisionKey("image_start"));
+    try t.expect(!isZeroCopyVisionKey("model.layers.0.attn.wq_a.weight"));
 }

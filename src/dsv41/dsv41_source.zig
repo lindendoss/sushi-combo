@@ -261,6 +261,8 @@ pub fn streamedSplitFromCatalogWithPlan(allocator: std.mem.Allocator, catalog: *
             };
             if (mine == .stages and !want_stages) continue;
             if (mine == .vision and !want_vision) continue;
+            // Zero-copy file-backed vision mmap (`SUSHI_VISION_MMAP=1`): 0 B permanent private weight RAM.
+            if (role == .vision_tower and engine and model_weights.visionMmapEnabled()) continue;
             const si_idx: usize = @backingInt(mine);
             var stored: u64 = entry.nbytes;
             if (tp_plan) |pl| if (try pl.sliceFor(key)) |sl| {

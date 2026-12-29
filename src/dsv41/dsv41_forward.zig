@@ -1399,7 +1399,11 @@ fn draftMeasuredWith(m: *Model, t1: u32, heads_wanted: Heads, limit: ?u32, meter
 pub fn draftStart(sc: *Scope, m: *const Model, emb: A, rows: usize, active: ?@import("../ablation.zig").Active) !A {
     var start = sc.child();
     defer start.deinit();
-    const tokens = try projection.write(&start, emb, active);
+    const emb_act = if (active) |a| (if (a.appliesToEmbedding()) a else null) else null;
+    const tokens = if (emb_act != null or (projection.spans.len > 0 and blk: {
+        for (projection.spans) |sp| if (sp.active) |a| if (a.appliesToEmbedding()) break :blk true;
+        break :blk false;
+    })) try projection.write(&start, emb, emb_act) else emb;
     const x = try start.contiguous(try start.broadcast(try start.expand(tokens, 1), &.{ ci(rows), ci(m.cfg.hc_mult), ci(m.cfg.dim) }));
     return sc.keep(start.out(x));
 }

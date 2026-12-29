@@ -494,3 +494,213 @@ test "profile: an allocation failure fails the parse with OutOfMemory, never a r
     }
     try testing.expect(failed_once);
 }
+
+fn appendGgufStr(buf: *std.ArrayList(u8), a: std.mem.Allocator, s: []const u8) !void {
+    var len_le: [8]u8 = undefined;
+    std.mem.writeInt(u64, &len_le, s.len, .little);
+    try buf.appendSlice(a, &len_le);
+    try buf.appendSlice(a, s);
+}
+
+fn appendGgufU32(buf: *std.ArrayList(u8), a: std.mem.Allocator, v: u32) !void {
+    var le: [4]u8 = undefined;
+    std.mem.writeInt(u32, &le, v, .little);
+    try buf.appendSlice(a, &le);
+}
+
+fn appendGgufU64(buf: *std.ArrayList(u8), a: std.mem.Allocator, v: u64) !void {
+    var le: [8]u8 = undefined;
+    std.mem.writeInt(u64, &le, v, .little);
+    try buf.appendSlice(a, &le);
+}
+
+fn appendGgufF32(buf: *std.ArrayList(u8), a: std.mem.Allocator, v: f32) !void {
+    try appendGgufU32(buf, a, @bitCast(v));
+}
+
+fn buildTestGlpGguf(
+    a: std.mem.Allocator,
+    spec_ver: u32,
+    hook_point: ?[]const u8,
+    alpha: f32,
+    layers: []const usize,
+    vecs: []const []const f32,
+    override_sha: ?[]const u8,
+    override_layers_csv: ?[]const u8,
+) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(a);
+    try out.appendSlice(a, "GGUF");
+    try appendGgufU32(&out, a, 3);
+    try appendGgufU64(&out, a, layers.len);
+
+    var n_kv: u64 = 4;
+    if (hook_point != null) n_kv += 1;
+    if (override_sha != null) n_kv += 1;
+    if (override_layers_csv != null) n_kv += 1;
+    try appendGgufU64(&out, a, n_kv);
+
+    try appendGgufStr(&out, a, "glp.spec_version");
+    try appendGgufU32(&out, a, 4);
+    try appendGgufU32(&out, a, spec_ver);
+
+    try appendGgufStr(&out, a, "glp.mode");
+    try appendGgufU32(&out, a, 8);
+    try appendGgufStr(&out, a, "project");
+
+    try appendGgufStr(&out, a, "glp.rank");
+    try appendGgufU32(&out, a, 4);
+    try appendGgufU32(&out, a, 1);
+
+    try appendGgufStr(&out, a, "glp.alpha_default");
+    try appendGgufU32(&out, a, 6);
+    try appendGgufF32(&out, a, alpha);
+
+    if (hook_point) |hp| {
+        try appendGgufStr(&out, a, "glp.hook_point");
+        try appendGgufU32(&out, a, 8);
+        try appendGgufStr(&out, a, hp);
+    }
+    if (override_sha) |sha| {
+        try appendGgufStr(&out, a, "glp.content_sha256");
+        try appendGgufU32(&out, a, 8);
+        try appendGgufStr(&out, a, sha);
+    }
+    if (override_layers_csv) |csv| {
+        try appendGgufStr(&out, a, "glp.layer_ids_zero_based");
+        try appendGgufU32(&out, a, 8);
+        try appendGgufStr(&out, a, csv);
+    }
+
+    var off: u64 = 0;
+    for (layers, vecs) |li, v| {
+        var nbuf: [64]u8 = undefined;
+        const tname = std.fmt.bufPrint(&nbuf, "direction.{d}", .{li}) catch unreachable;
+        try appendGgufStr(&out, a, tname);
+        try appendGgufU32(&out, a, 1);
+        try appendGgufU64(&out, a, v.len);
+        try appendGgufU32(&out, a, 0);
+        try appendGgufU64(&out, a, off);
+        off += @as(u64, v.len) * 4;
+    }
+
+    const aligned = std.mem.alignForward(usize, out.items.len, 32);
+    while (out.items.len < aligned) try out.append(a, 0);
+    for (vecs) |v| {
+        for (v) |x| try appendGgufF32(&out, a, x);
+    }
+    return out.toOwnedSlice(a);
+}
+
+test "GLP GGUF v3 parser validates per-layer steering, hook point, alpha, TP round-trip, and fail-closed gates" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const v1 = [_]f32{ 1.0, 0.0, 0.0, 0.0 };
+    const v2 = [_]f32{ 0.0, 1.0, 0.0, 0.0 };
+    var sha = std.crypto.hash.sha2.Sha256.init(.{});
+    for ([_][]const f32{ &v1, &v2 }) |vec| {
+        for (vec) |x| {
+            var le: [4]u8 = undefined;
+            std.mem.writeInt(u32, &le, @bitCast(x), .little);
+            sha.update(&le);
+        }
+    }
+    const digest = sha.finalResult();
+    var hex: [64]u8 = undefined;
+    const hc = "0123456789abcdef";
+    for (digest, 0..) |b, i| {
+        hex[i * 2] = hc[b >> 4];
+        hex[i * 2 + 1] = hc[b & 0xf];
+    }
+
+    const good_bytes = try buildTestGlpGguf(a, 3, "hc_fold_pre_engram", 1.5, &.{ 11, 20 }, &.{ &v1, &v2 }, &hex, "11,20");
+    const prof = try abl.parseGlpGguf(a, a, "test-glp", good_bytes);
+    try testing.expectEqual(@as(?[]const u8, null), prof.refused);
+    try testing.expect(prof.is_glp);
+    try testing.expectEqual(abl.HookPoint.hc_fold_pre_engram, prof.hook_point);
+    try testing.expectEqual(@as(u32, 2), prof.layer_count);
+    try testing.expectApproxEqAbs(@as(f32, 1.5), prof.alpha_default, 1e-6);
+
+    const sel = abl.Selected{ .profile = &prof, .profile_idx = 0, .strength = 1.5 };
+    const act = sel.active().?;
+    try testing.expect(!act.appliesToEmbedding());
+    try testing.expectEqual(@as(?abl.Active, null), act.forLayer(0));
+    try testing.expectEqual(@as(?abl.Active, null), act.forLayer(37));
+    const l11 = act.forLayer(11).?;
+    const l20 = act.forLayer(20).?;
+    try testing.expectApproxEqAbs(@as(f32, 1.0), l11.direction[0], 1e-6);
+    try testing.expectApproxEqAbs(@as(f32, 1.0), l20.direction[1], 1e-6);
+    try testing.expect(l11.hash != l20.hash);
+
+    var key_digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash("test-secret-ablation-key-0123456789abcdef", &key_digest, .{});
+    const profs = try a.dupe(abl.Profile, &.{prof});
+    const reg = abl.Registry{ .arena = std.heap.ArenaAllocator.init(testing.allocator), .profiles = profs, .key_digest = key_digest };
+    const wire = abl.tpStepPayload(act);
+    const rebuilt = (try abl.tpStepActive(&reg, wire.flags, wire.strength_bits, wire.profile_idx)).?;
+    try testing.expectApproxEqAbs(@as(f32, 1.5), rebuilt.strength, 1e-6);
+    try testing.expect(rebuilt.forLayer(11) != null);
+    try testing.expect(rebuilt.forLayer(12) == null);
+
+    // Per-request HTTP JSON resolution with default GLP alpha and alpha > 1.0.
+    var msg_buf: [256]u8 = undefined;
+    const raw_key = "test-secret-ablation-key-0123456789abcdef";
+    const parsed_def = try std.json.parseFromSlice(std.json.Value, a, "{\"profile\":\"test-glp\"}", .{});
+    const out_def = abl.resolve(&reg, parsed_def.value, raw_key, .{ .hidden = 4, .config_sha256 = null }, &msg_buf);
+    switch (out_def) {
+        .selected => |s| try testing.expectApproxEqAbs(@as(f32, 1.5), s.strength, 1e-6),
+        else => return error.TestUnexpectedResult,
+    }
+    const parsed_hi = try std.json.parseFromSlice(std.json.Value, a, "{\"profile\":\"test-glp\",\"strength\":2.5}", .{});
+    const out_hi = abl.resolve(&reg, parsed_hi.value, raw_key, .{ .hidden = 4, .config_sha256 = null }, &msg_buf);
+    switch (out_hi) {
+        .selected => |s| try testing.expectApproxEqAbs(@as(f32, 2.5), s.strength, 1e-6),
+        else => return error.TestUnexpectedResult,
+    }
+
+    // Fail-closed checks: v3 missing hook_point, bad SHA, bad norm, mismatched layer CSV.
+    const no_hp = try buildTestGlpGguf(a, 3, null, 0.65, &.{11}, &.{&v1}, null, null);
+    try testing.expect((try abl.parseGlpGguf(a, a, "no-hp", no_hp)).refused != null);
+
+    var bad_hex = hex;
+    bad_hex[0] = if (bad_hex[0] == 'a') 'b' else 'a';
+    const bad_sha = try buildTestGlpGguf(a, 3, "hc_fold_pre_engram", 0.65, &.{ 11, 20 }, &.{ &v1, &v2 }, &bad_hex, "11,20");
+    try testing.expect((try abl.parseGlpGguf(a, a, "bad-sha", bad_sha)).refused != null);
+
+    const bad_norm_vec = [_]f32{ 2.0, 0.0, 0.0, 0.0 };
+    const bad_norm = try buildTestGlpGguf(a, 3, "hc_fold_pre_engram", 0.65, &.{11}, &.{&bad_norm_vec}, null, null);
+    try testing.expect((try abl.parseGlpGguf(a, a, "bad-norm", bad_norm)).refused != null);
+
+    const bad_csv = try buildTestGlpGguf(a, 3, "hc_fold_pre_engram", 0.65, &.{ 11, 20 }, &.{ &v1, &v2 }, null, "11,21");
+    try testing.expect((try abl.parseGlpGguf(a, a, "bad-csv", bad_csv)).refused != null);
+}
+
+test "GLP GGUF v3 parses real downloaded DeepSeek-V4.1-Flash vector if present" {
+    const raw_path = std.c.getenv("SUSHI_TEST_GLP_PATH") orelse return error.SkipZigTest;
+    const real_path = std.mem.span(raw_path);
+    if (real_path.len == 0) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const prof = try abl.loadGlpFile(a, a, real_path);
+    if (prof.refused) |why| {
+        if (std.mem.eql(u8, why, "GLP file unreadable or symlink")) return;
+        std.debug.print("unexpected GLP refusal: {s}\n", .{why});
+        return error.TestUnexpectedResult;
+    }
+    try testing.expect(prof.is_glp);
+    try testing.expectEqual(@as(u32, 3), prof.glp_spec_version);
+    try testing.expectEqual(abl.HookPoint.hc_fold_pre_engram, prof.hook_point);
+    try testing.expectEqual(@as(u32, 27), prof.layer_count);
+    try testing.expectEqual(@as(usize, 5120), prof.direction.len);
+    try testing.expectApproxEqAbs(@as(f32, 0.65), prof.alpha_default, 1e-4);
+    const sel = abl.Selected{ .profile = &prof, .profile_idx = 0, .strength = prof.alpha_default };
+    const act = sel.active().?;
+    try testing.expect(act.forLayer(0) == null);
+    try testing.expect(act.forLayer(10) == null);
+    try testing.expect(act.forLayer(11) != null);
+    try testing.expect(act.forLayer(37) != null);
+    try testing.expect(act.forLayer(38) == null);
+}

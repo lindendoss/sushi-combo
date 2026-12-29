@@ -388,9 +388,17 @@ pub const GroupedLayer = struct {
     /// The fill of component `ci` of one expert of group `g` from `source` into `dst`; a trellis lands tile-major
     /// when the layer is, by a reshuffle unless the source already is.
     pub fn fillSpan(self: *const GroupedLayer, source: SourceSpan, dst: []u8, g: usize, ci: usize) io_mod.FillSpan {
-        var span: io_mod.FillSpan = .{ .file = source.file, .offset = source.offset, .len = source.len, .dst = dst.ptr, .strided = source.strided };
+        const pi = ci / 3;
+        var span: io_mod.FillSpan = .{
+            .file = source.file,
+            .offset = source.offset,
+            .len = source.len,
+            .dst = dst.ptr,
+            .strided = source.strided,
+            // Split W1/W3 (gate/up, pi in {0, 1}) ahead of W2 (down, pi == 2) on NVMe fill queues.
+            .stage = if (pi == 2) 1 else 0,
+        };
         if (self.tile_major and !self.source_tile_major and ci % 3 == 0) {
-            const pi = ci / 3;
             const it: u32 = (if (pi == 2) self.inter else self.hidden) / 16;
             const ot: u32 = (if (pi == 2) self.hidden else self.inter) / 16;
             span.tile = .{ .it = it, .ot = ot, .n = self.groups.n[g][pi] };
@@ -445,6 +453,7 @@ pub const GroupedLayer = struct {
         errdefer self.deinitCaches();
         for (0..self.groups.count) |g| {
             self.caches[g] = try GroupCache.init(allocator, @intCast(self.slots[g]), self.groups.experts[g]);
+            self.caches[g].setPolicy(cache_mod.policyFromEnv());
             self.caches_made += 1;
         }
     }

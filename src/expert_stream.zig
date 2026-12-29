@@ -520,6 +520,7 @@ pub const Engine = struct {
             };
             any_uniform = true;
             layer.* = .{ .cache = try GroupCache.init(allocator, plan.slots_per_layer, geometry.experts), .active = true };
+            layer.cache.setPolicy(cache_mod.policyFromEnv());
             layer.slabs = try slabs_mod.createSlabSetAt(allocator, &engine.store, @intCast(layer_index), plan.slots_per_layer, s);
             engine.slab_imports += slabs_mod.presentSlabCount(layer.slabs);
         }

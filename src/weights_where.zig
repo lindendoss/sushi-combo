@@ -89,6 +89,7 @@ pub fn loadWhereFromCatalogWithTransientSliced(
 
     const Pending = struct {
         fd_idx: u32,
+        shard_idx: usize,
         entry: catalog_mod.TensorEntry,
         outer: u64 = 1,
         run_bytes: u64 = 0,
@@ -96,6 +97,7 @@ pub fn loadWhereFromCatalogWithTransientSliced(
         slot: ?model_weights.WeightArena.Slot = null,
         region: ?*model_weights.MappedRegion = null,
         host: ?[]u8 = null,
+        vision_mmap: bool = false,
     };
 
     var open_fds: std.ArrayList(std.c.fd_t) = .empty;
@@ -145,6 +147,7 @@ pub fn loadWhereFromCatalogWithTransientSliced(
             }
             try pending.append(allocator, .{
                 .fd_idx = fd_idx.?,
+                .shard_idx = si,
                 .entry = entry,
                 .outer = outer,
                 .run_bytes = run_bytes,
@@ -164,14 +167,34 @@ pub fn loadWhereFromCatalogWithTransientSliced(
 
     const own = mlx.engine.own_weights;
     const floor = model_weights.importFloor(own);
+    const vision_mmap_on = own and model_weights.visionMmapEnabled();
+    var vision_slabs = try allocator.alloc(?*@import("tensor/core.zig").MappedSlab, catalog.shards.len);
+    @memset(vision_slabs, null);
+    defer {
+        for (vision_slabs) |maybe_slab| {
+            if (maybe_slab) |slab| @import("tensor/core.zig").releaseMappedSlab(slab);
+        }
+        allocator.free(vision_slabs);
+    }
     var arena = model_weights.WeightArena.init(allocator);
     defer arena.deinit();
 
     var total_bytes: u64 = 0;
+    var vision_mmap_count: usize = 0;
     var has_deferred_pins = false;
     for (pending.items) |*p| {
         const nbytes: usize = @intCast(p.entry.nbytes);
         const transient = isTransientEntry(transient_fn, &p.entry, ctx);
+        if (vision_mmap_on and p.outer <= 1 and nbytes >= floor and (p.entry.file_offset % 16 == 0) and model_weights.isZeroCopyVisionKey(p.entry.name)) {
+            if (vision_slabs[p.shard_idx] == null) {
+                const path = try std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ catalog.dir_path, catalog.shards[p.shard_idx].name }, 0);
+                defer allocator.free(path);
+                vision_slabs[p.shard_idx] = try model_weights.openFileBackedVisionSlab(path);
+            }
+            p.vision_mmap = true;
+            vision_mmap_count += 1;
+            continue;
+        }
         if (nbytes == 0 or nbytes < floor) {
             p.host = try allocator.alloc(u8, @max(nbytes, 1));
         } else if (own and model_weights.WeightArena.packsSize(nbytes) and !transient) {
@@ -192,6 +215,7 @@ pub fn loadWhereFromCatalogWithTransientSliced(
     defer reads.deinit(allocator);
     try reads.ensureTotalCapacity(allocator, pending.items.len);
     for (pending.items) |*p| {
+        if (p.vision_mmap) continue;
         const nbytes: usize = @intCast(p.entry.nbytes);
         if (nbytes == 0) continue;
         const dst: []u8 = if (p.slot) |slot|
@@ -226,7 +250,9 @@ pub fn loadWhereFromCatalogWithTransientSliced(
         const nbytes: usize = @intCast(p.entry.nbytes);
         var shape_buf: [catalog_mod.MAX_DIMS]c_int = undefined;
         const shape = p.entry.shapeCInt(&shape_buf);
-        const read = if (p.slot) |slot|
+        const read = if (p.vision_mmap)
+            try model_weights.wrapFileBackedSlice(vision_slabs[p.shard_idx].?, @intCast(p.entry.file_offset), nbytes, shape, p.entry.dtype)
+        else if (p.slot) |slot|
             try arena.wrapSlot(slot, nbytes, shape, p.entry.dtype)
         else if (p.region) |region| blk: {
             p.region = null;
@@ -257,6 +283,9 @@ pub fn loadWhereFromCatalogWithTransientSliced(
 
     if (has_deferred_pins) model_weights.scheduleAsyncPin();
 
+    if (vision_mmap_count > 0) {
+        log.info("[" ++ tag ++ "] zero-copy file-backed mmap bound {d} vision tensors (0 MiB private weight RAM)\n", .{vision_mmap_count});
+    }
     log.info("[" ++ tag ++ "] loaded {d} resident tensors from {d} shards\n", .{ weights.count(), matched_shards });
     return weights;
 }

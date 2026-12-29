@@ -1313,7 +1313,7 @@ const projection = @import("dsv41_projection.zig");
 pub fn blockWith(sc: *Scope, m: *const Model, st: *State, li: usize, x: A, in_ex: ?HcPrev, cpre: A, p0: usize, sh: *Shared, span: usize, ds: ?DsKeys, segs: []const AttnSeg, defer_expand: bool, dst_x: ?A) !BlockOut {
     const c = &m.cfg;
     const active = st.ablation;
-    const project = active != null or projection.any();
+    const project = projection.activeAtLayer(active, li);
     const ly = &m.layers[li];
     var pa = try w_mod.hcPre(sc, c, m.fused, m.hc_mix_nax, x, in_ex, cpre, &ly.hc_attn, ly.attn_norm);
     const x_attn = pa.x1;
@@ -1350,7 +1350,7 @@ pub fn blockWith(sc: *Scope, m: *const Model, st: *State, li: usize, x: A, in_ex
             try mla.attention(&asc, actx, st, li, h, p0, sh, span, ride);
         const o_sum = if (tp.replicateAttn()) o else try tp.sum(&asc, o);
         if (rode) |r| pa.mix.sp = .{ .pre = try sc.keep(asc.out(r.pre)), .post = try sc.keep(asc.out(r.post)), .comb = try sc.keep(asc.out(r.comb)) };
-        break :blk try sc.keep(asc.out(if (project) try projection.write(&asc, o_sum, active) else o_sum));
+        break :blk try sc.keep(asc.out(if (project) try projection.writeLayer(&asc, o_sum, active, li) else o_sum));
     };
     if (m.trace) |t| try t.put("attn_{d}", .{li}, a);
     if (w_mod.width_probe) |t| try t.put("attn_{d}", .{li}, a);
@@ -1418,7 +1418,7 @@ pub fn blockWith(sc: *Scope, m: *const Model, st: *State, li: usize, x: A, in_ex
     if (project) {
         var sub = sc.child();
         defer sub.deinit();
-        const yp = try projection.write(&sub, y, active);
+        const yp = try projection.writeLayer(&sub, y, active, li);
         if (try w_mod.hcExpandIntoFixed(&sub, m.fused, dst_x, x1, yp, sf.post, sf.comb)) |fx| {
             return .{ .x = fx, .pre = sc.out(sf.pre) };
         }
@@ -2013,7 +2013,7 @@ pub const VisionRows = struct { rows: A, offset: usize };
 /// The residual streams before layer 0 (the embedding in every hyper-connection copy) and the first pre-mix weights.
 pub fn startStreams(sc: *Scope, m: *const Model, emb: A, L: usize, active: ?@import("../ablation.zig").Active) !struct { A, A } {
     const c = &m.cfg;
-    const token_rows = if (active) |a| try projection.project(sc, emb, a) else emb;
+    const token_rows = if (active) |a| (if (a.appliesToEmbedding()) try projection.project(sc, emb, a) else emb) else emb;
     const x = sc.out(try sc.contiguous(try sc.broadcast(try sc.expand(token_rows, 1), &.{ ci(L), ci(c.hc_mult), ci(c.dim) })));
     errdefer _ = mlx.mlx_array_free(x);
     const first = try sc.op2(mlx.mlx_equal, try sc.arange(0, c.hc_mult), try sc.i(0));
@@ -3896,7 +3896,8 @@ fn microAttnWithPend(m: *Model, p: *Pass, mb: *Micro, li: usize, pend: *?Flight,
     pend.* = null;
     defer f.deinit();
     const y_raw = try f.land(&asc);
-    const y = if (active) |act| try projection.project(&asc, y_raw, act) else y_raw;
+    const prev_act = if (active) |act| (if (li > 0) act.forLayer(li - 1) else null) else null;
+    const y = if (prev_act) |act| try projection.project(&asc, y_raw, act) else y_raw;
     const prev: HcPrev = .{ .y = y, .prev = .{ .sp = .{ .pre = mb.pre, .post = mb.post, .comb = mb.comb } } };
     var pa = try w_mod.hcPre(&asc, c, m.fused, m.hc_mix_nax, mb.x1, prev, none, &ly.hc_attn, ly.attn_norm);
     const sa = try pa.mix.splitOnce(&asc, c);
@@ -3917,7 +3918,8 @@ fn microFfn(m: *const Model, mb: *Micro, li: usize, f: *Flight, active: ?@import
     var fsc = m.scope();
     defer fsc.deinit();
     const a_raw = try f.land(&fsc);
-    const a = if (active) |act| try projection.project(&fsc, a_raw, act) else a_raw;
+    const layer_act = if (active) |act| act.forLayer(li) else null;
+    const a = if (layer_act) |act| try projection.project(&fsc, a_raw, act) else a_raw;
     const prev: HcPrev = .{ .y = a, .prev = .{ .sp = .{ .pre = mb.pre, .post = mb.post, .comb = mb.comb } } };
     var pf = try w_mod.hcPre(&fsc, c, m.fused, m.hc_mix_nax, mb.x1, prev, none, &ly.hc_ffn, ly.ffn_norm);
     const routes = try moe_mod.router(&fsc, mctx, li, pf.h, none, mb.sh.bos, &pf.mix, false);
@@ -4024,13 +4026,14 @@ pub fn runEncoderMicrobatch(m: *Model, p: *Pass, end_layer: usize, half: usize) 
         const fuse_b = defer_expand and pend_b != null and eng == null and dspark_slot == null;
 
         // Materialize A before Engram or DSpark needs `mb_a.x`.
-        if (!fuse_a) try landPend(m, &mb_a, &pend_a, active);
+        const prev_act = if (active) |act| (if (li > 0) act.forLayer(li - 1) else null) else null;
+        if (!fuse_a) try landPend(m, &mb_a, &pend_a, prev_act);
 
         // Overlap sharded Engram allGather(A) behind landPend(B) + B's e.wkv/pack, and allGather(B) behind A's attention.
         var eng_a: ?EngramFlight = if (sp_eng_a) |sp| try startMicroEngram(m, &mb_a, eng.?, ectx, sp) else null;
         defer if (eng_a) |*f| f.deinit();
 
-        if (eng_a != null or sp_eng_b != null) try landPend(m, &mb_b, &pend_b, active);
+        if (eng_a != null or sp_eng_b != null) try landPend(m, &mb_b, &pend_b, prev_act);
         var eng_b: ?EngramFlight = if (sp_eng_b) |sp| try startMicroEngram(m, &mb_b, eng.?, ectx, sp) else null;
         defer if (eng_b) |*f| f.deinit();
         if (eng_a) |*f| try f.land(ectx, &mb_a.x);
@@ -4064,8 +4067,9 @@ pub fn runEncoderMicrobatch(m: *Model, p: *Pass, end_layer: usize, half: usize) 
 
         // On lazy MLX or sync-layers diagnostics, materialize both microbatches per layer so the lazy graph stays bounded.
         if (!defer_expand) {
-            try landPend(m, &mb_a, &pend_a, active);
-            try landPend(m, &mb_b, &pend_b, active);
+            const end_act = if (active) |act| act.forLayer(li) else null;
+            try landPend(m, &mb_a, &pend_a, end_act);
+            try landPend(m, &mb_b, &pend_b, end_act);
             var ev: std.ArrayList(A) = .empty;
             defer ev.deinit(gpa);
             try ev.appendSlice(gpa, &.{ mb_a.x, mb_a.cpre, mb_b.x, mb_b.cpre });
@@ -4076,8 +4080,9 @@ pub fn runEncoderMicrobatch(m: *Model, p: *Pass, end_layer: usize, half: usize) 
     }
 
     // Land the final layer's MoE collectives and rejoin A + B into `p.x` and `p.cpre`.
-    try landPend(m, &mb_a, &pend_a, active);
-    try landPend(m, &mb_b, &pend_b, active);
+    const final_act = if (active) |act| (if (end_layer > 0) act.forLayer(end_layer - 1) else null) else null;
+    try landPend(m, &mb_a, &pend_a, final_act);
+    try landPend(m, &mb_b, &pend_b, final_act);
     {
         var join_sc = m.scope();
         defer join_sc.deinit();
@@ -4536,7 +4541,7 @@ pub fn layerInput(m: *Model, p: *Pass, li: usize, sc: *Scope, ev: *std.ArrayList
         }
         const table_rows = p.engram_rows[ei];
         var ectx = m.moeCtx();
-        ectx.ablation = p.st.ablation;
+        ectx.ablation = if (p.st.ablation) |act| act.forLayer(li) else null;
         if (p.engram_local_tokens != 0) {
             if (ectx.engram_shard) |*sp| sp.rows_local = true else return error.TpLost;
         }

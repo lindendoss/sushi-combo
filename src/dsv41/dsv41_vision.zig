@@ -432,7 +432,7 @@ pub const Dsv41Vision = struct {
     }
 
     fn initOpts(allocator: std.mem.Allocator, config: model.ModelConfig, weights: *model_weights.Weights, consume: bool) !Dsv41Vision {
-        const quantize_at_load = !common.vision_bf16;
+        const quantize_at_load = !common.vision_bf16 and !model_weights.visionMmapEnabled();
         const c = config.dsv41 orelse return error.MissingVisionWeights;
         const v = c.vision orelse return error.MissingVisionWeights;
         var own = false;
@@ -584,6 +584,8 @@ pub const Dsv41Vision = struct {
         const out = try self.encode(patches, grid_h, grid_w);
         // The pass's scratch leaves the pool; the span stays.
         if (self.own and !plan_api.planned()) mlx.engine.trim();
+        // Zero-copy file-backed vision weights: drop clean file pages back to 0 MiB idle RAM.
+        if (model_weights.visionMmapEnabled()) model_weights.adviseAllVisionMmapDontNeed();
         return out;
     }
 

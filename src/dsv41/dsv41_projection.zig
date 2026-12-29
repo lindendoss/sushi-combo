@@ -22,7 +22,7 @@ const DirEntry = struct {
     arr: A = .{ .ctx = null },
 };
 
-threadlocal var dir_cache: [2][8]DirEntry = @splat(@splat(.{}));
+threadlocal var dir_cache: [2][48]DirEntry = @splat(@splat(.{}));
 threadlocal var dir_cache_next: [2]usize = .{ 0, 0 };
 
 /// Frees side `side`'s cached direction arrays (0 = MLX, 1 = Cooler engine).
@@ -135,6 +135,44 @@ pub fn directionArray(sc: *Scope, active: Active) !A {
 pub fn any() bool {
     for (spans) |s| if (s.active != null) return true;
     return false;
+}
+
+/// True when either `scalar` or any active joined span applies a direction at backbone layer `li`.
+/// Unsteered layers in a per-layer GLP profile return `false` so fusions stay on with 0-ULP overhead.
+pub fn activeAtLayer(scalar: ?Active, li: usize) bool {
+    if (spans.len == 0) {
+        const a = scalar orelse return false;
+        return a.forLayer(li) != null;
+    }
+    for (spans) |s| {
+        if (s.active) |a| if (a.forLayer(li) != null) return true;
+    }
+    return false;
+}
+
+/// Layer-aware residual projection (`write` specialized to backbone layer `li`).
+/// - Legacy single-vector profiles project every layer identically.
+/// - Per-layer GLP profiles project only layers present in the GGUF vector; absent layers return `y` untouched.
+pub fn writeLayer(sc: *Scope, y: A, scalar: ?Active, li: usize) !A {
+    if (spans.len == 0) {
+        const a = scalar orelse return y;
+        const la = a.forLayer(li) orelse return y;
+        return project(sc, y, la);
+    }
+    const max_slots = @import("dsv41_store.zig").max_joined_slots;
+    if (spans.len > max_slots) return error.Dsv41ProjectionShape;
+    var layer_spans: [max_slots]Span = undefined;
+    var any_active = false;
+    for (spans, 0..) |s, idx| {
+        const la = if (s.active) |a| a.forLayer(li) else null;
+        if (la != null) any_active = true;
+        layer_spans[idx] = .{ .active = la, .rows = s.rows };
+    }
+    if (!any_active) return y;
+    const prev = spans;
+    spans = layer_spans[0..spans.len];
+    defer spans = prev;
+    return write(sc, y, null);
 }
 
 fn sameActive(a: ?Active, b: ?Active) bool {
