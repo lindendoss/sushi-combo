@@ -1,0 +1,44 @@
+name: Set up the sushi build
+description: Xcode (with Metal toolchain), the pinned Zig, and Homebrew dependencies.
+
+outputs:
+  xcode:
+    description: The selected Xcode version, for the Zig cache key.
+    value: ${{ steps.xcodeinfo.outputs.xcode }}
+
+runs:
+  using: composite
+  steps:
+    - name: Select Xcode (Metal toolchain for sushi.metallib)
+      uses: maxim-lobanov/setup-xcode@v1
+      with:
+        xcode-version: latest-stable
+
+    - name: Ensure Metal toolchain and record Xcode version
+      id: xcodeinfo
+      shell: bash
+      run: |
+        # Xcode 26 ships the Metal compiler as a separate component; fetch it
+        # if the image doesn't have it (sushi.metallib build requires xcrun metal).
+        xcrun -sdk macosx metal --version >/dev/null 2>&1 \
+          || sudo xcodebuild -downloadComponent MetalToolchain
+        echo "xcode=$(xcodebuild -version | tr ' \n' '--')" >> "$GITHUB_OUTPUT"
+
+    - name: Cache Zig toolchain
+      uses: actions/cache@v4
+      with:
+        path: .zig-toolchain
+        key: zig-toolchain-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/fetch-zig.sh') }}
+
+    - name: Install Zig (pinned)
+      shell: bash
+      run: |
+        bash scripts/fetch-zig.sh
+        echo "$GITHUB_WORKSPACE/.zig-toolchain" >> "$GITHUB_PATH"
+
+    - name: Install dependencies
+      shell: bash
+      env:
+        HOMEBREW_NO_AUTO_UPDATE: "1"
+        HOMEBREW_NO_INSTALL_CLEANUP: "1"
+      run: brew bundle install --file=Brewfile

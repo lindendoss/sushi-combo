@@ -1,0 +1,913 @@
+//! DeepSeek-V4.1's prefill takes its working set from the expert cache. A forward that does not fit the free memory
+//! first releases whole decoder-layer pools, latest layer first: under CED those layers run only a chunk's last
+//! `window` rows, and a released layer's picks are read into the union workspace. The request's first decode forward
+//! reads the pools back (`Lease`). Every forward runs under a transient cap (`Config.forwardCap`), which is what
+//! admission bills: a request's state, a decode forward's cap and the part of a prefill's the pools cannot cover.
+const std = @import("std");
+const arch_config = @import("../arch/config.zig");
+const mlx = @import("../tensor.zig");
+const log = @import("../log.zig");
+const status = @import("../status.zig");
+const expert_io = @import("../expert_io_types.zig");
+const stream = @import("../expert_stream_types.zig");
+const cfg_mod = @import("dsv41_config.zig");
+const ModelConfig = @import("../model.zig").ModelConfig;
+const Config = cfg_mod.Config;
+const Mem = @import("../billing/refusal.zig").Mem;
+const dsv41_model = @import("dsv41_types.zig");
+const dsv41_forward = @import("dsv41_types.zig");
+
+/// The live headroom (`bills.headroomNow`), installed by the server. Unset (tests, `sushi kld`), nothing is ever released.
+pub var headroom_fn: ?*const fn (*const ModelConfig) Headroom = null;
+const Headroom = @import("../billing/policy.zig").Headroom;
+/// The need of the wide forward `beforeForward` is sizing, which a test's `headroom_fn` reads.
+pub var forward_need: u64 = 0;
+
+const forward_bill = @import("dsv41_bill.zig");
+const expectError = @import("../test_expect.zig").expectError;
+
+/// The widest verify block: up to it a forward is a decode forward, whose cap admission always reserves.
+pub const verify_rows = cfg_mod.verify_rows;
+
+/// What a prefill-width forward must find free before it runs: the most it may allocate on Sushi Cooler.
+pub fn prefillNeedWith(c: *const Config, rows: u64, seq: u64, ablated: bool) u64 {
+    return forward_bill.forwardCapWith(c, rows, seq, ablated);
+}
+
+pub fn prefillNeed(c: *const Config, rows: u64, seq: u64) u64 {
+    return prefillNeedWith(c, rows, seq, false);
+}
+
+/// The RAM-wide pool cap, installed by the server. Unset (tests, `sushi kld`), vision encode caps are not moved.
+pub var pool_ram_cap: u64 = 0;
+
+fn ownsEngine(config: *const ModelConfig) bool {
+    return cfg_mod.ofPtr(config) != null;
+}
+
+pub const PoolOps = struct {
+    /// Caps what the engine of our own may hold beyond what its tensors in use ask for, its free buffers included.
+    set_own: *const fn (bytes: u64) void,
+};
+
+/// Set while the load's warm runs. `serve` installs the caps after the load, so each engine forward of the warm takes the
+/// budget a request's forward of the same rows and position has (`enterWarm`), or it would hold any amount.
+pub var warm_budget: bool = false;
+
+/// A test names the engine budget a warm forward gets.
+pub var warm_budget_override: ?u64 = null;
+
+/// Whether a warm forward installed a budget, which `endWarm` lifts.
+pub var warm_budget_set: bool = false;
+
+/// The load line of a pack whose decode is on the engine: its prefill chunks run there too, at every width.
+pub const prefill_line = "[dsv41] prefill chunks wider than 16 rows: on Sushi Cooler, the engine of our own";
+
+/// Whether the load keeps each expert's scale vectors in host memory once read (`expert_stream.KeptScales`): an STQ
+/// pack on Sushi Cooler. The load turns it on and the ssd-budget ledger bills it from this one answer.
+pub fn keepsScales(config: *const ModelConfig) bool {
+    return cfg_mod.ofPtr(config).?.expert_dec != null;
+}
+
+/// What the engine of our own may hold during a decode-width forward at `seq`.
+pub fn ownCapWith(c: *const Config, seq: u64, ablated: bool) u64 {
+    return forward_bill.forwardCapWith(c, verify_rows, seq, ablated);
+}
+
+pub fn ownCap(c: *const Config, seq: u64) u64 {
+    return ownCapWith(c, seq, false);
+}
+
+/// Installs the Cooler engine pool budget for a forward of `rows` ending at `seq`.
+pub fn enterForwardWith(rows: u64, seq: u64, config: *const ModelConfig, c: *const Config, ops: PoolOps, ablated: bool) void {
+    if (!arch_config.isOf(config, "dsv41")) return;
+    ops.set_own(ownBudget(forwardCapForWith(rows, seq, c, ablated)));
+}
+
+pub fn enterForward(rows: u64, seq: u64, config: *const ModelConfig, c: *const Config, ops: PoolOps) void {
+    enterForwardWith(rows, seq, config, c, ops, false);
+}
+
+/// `enterForward` of a joined decode forward, a row per request at `seqs`: its cap is `Config.joinedCap`.
+pub fn enterRowsWith(seqs: []const u64, config: *const ModelConfig, c: *const Config, ops: PoolOps, ablated: bool) void {
+    if (!arch_config.isOf(config, "dsv41")) return;
+    const cap = forward_bill.joinedCapWith(c, seqs, ablated);
+    ops.set_own(ownBudget(cap));
+}
+
+pub fn enterRows(seqs: []const u64, config: *const ModelConfig, c: *const Config, ops: PoolOps) void {
+    enterRowsWith(seqs, config, c, ops, false);
+}
+
+/// `enterRows` for a joined multi-row verify/decode forward where request `i` runs `rows[i]` tokens ending at `seqs[i]`.
+pub fn enterGroupRowsWith(rows: []const u64, seqs: []const u64, config: *const ModelConfig, c: *const Config, ops: PoolOps, ablated: bool) void {
+    if (!arch_config.isOf(config, "dsv41")) return;
+    const cap = forward_bill.joinedGroupsCapWith(c, rows, seqs, ablated);
+    ops.set_own(ownBudget(cap));
+}
+
+pub fn enterGroupRows(rows: []const u64, seqs: []const u64, config: *const ModelConfig, c: *const Config, ops: PoolOps) void {
+    enterGroupRowsWith(rows, seqs, config, c, ops, false);
+}
+
+/// Released pools are a lease of the request whose prefill-width forwards run over them (`Model.lessee`): only its own
+/// decode-width forward or its end gives them back, so another request's forward between its chunks runs over them
+/// released (the union path) instead of reading back what the next chunk releases again.
+pub const Lease = struct {
+    /// Null (a forward outside a model's serving, a test of the borrow alone): every decode-width forward reads back.
+    model: ?*dsv41_model.Model = null,
+    /// The forward's request; null for one that carries none (the warm, a tool's run).
+    request: ?*const dsv41_model.Request = null,
+    /// A joined forward's rows.
+    rows: []const dsv41_forward.Seg = &.{},
+
+    fn ablated(self: Lease) bool {
+        if (self.request) |r| if (r.ablation != null) return true;
+        for (self.rows) |seg| if (seg.request.ablation != null) return true;
+        return false;
+    }
+
+    /// Whether this decode-width forward reads released pools back.
+    fn readsBack(self: Lease) bool {
+        const m = self.model orelse return true;
+        const holder = m.lessee orelse return true;
+        var holds = self.request == holder;
+        for (self.rows) |row| holds = holds or row.request == holder;
+        if (holds) m.lessee = null;
+        return holds;
+    }
+
+    /// A prefill-width forward runs over the pools released when it runs: its request holds them.
+    fn take(self: Lease, engine: *const stream.Engine) void {
+        const m = self.model orelse return;
+        for (engine.borrow_from..engine.layers.len) |li| if (engine.isBorrowed(@intCast(li))) {
+            m.lessee = self.request;
+            return;
+        };
+    }
+};
+
+/// `beforeForward` of a joined decode forward (`enterRows`).
+pub fn beforeRowsForward(engine: *stream.Engine, config: *const ModelConfig, c: *const Config, seqs: []const u64, lease: Lease) !void {
+    const ablated = lease.ablated();
+    try engine.healReleased();
+    enterRowsWith(seqs, config, c, cooler_ops, ablated);
+    const headroom = headroom_fn orelse return;
+    if (engine.borrow_from >= engine.layers.len) return;
+    if (!lease.readsBack()) return;
+    return restore(engine, config, headroom, forward_bill.joinedCapWith(c, seqs, ablated));
+}
+
+/// `beforeRowsForward` for a joined multi-row verify/decode forward (`enterGroupRows`).
+pub fn beforeGroupRowsForward(engine: *stream.Engine, config: *const ModelConfig, c: *const Config, rows: []const u64, seqs: []const u64, lease: Lease) !void {
+    const ablated = lease.ablated();
+    try engine.healReleased();
+    enterGroupRowsWith(rows, seqs, config, c, cooler_ops, ablated);
+    const headroom = headroom_fn orelse return;
+    if (engine.borrow_from >= engine.layers.len) return;
+    if (!lease.readsBack()) return;
+    return restore(engine, config, headroom, forward_bill.joinedGroupsCapWith(c, rows, seqs, ablated));
+}
+
+/// The engine's budget of a forward that bills `bytes`; the warm's, which `endWarm` lifts, while it runs.
+fn ownBudget(bytes: u64) u64 {
+    if (!warm_budget) return bytes;
+    warm_budget_set = true;
+    return warm_budget_override orelse bytes;
+}
+
+/// A forward of the load's warm: the engine's cap a request's forward of `rows` ending at `seq` has. Nothing
+/// outside the warm.
+pub fn enterWarmWith(rows: u64, seq: u64, c: *const Config, ops: PoolOps) void {
+    if (!warm_budget) return;
+    ops.set_own(ownBudget(forwardCapFor(rows, seq, c)));
+}
+
+pub fn enterWarm(rows: u64, seq: u64, c: *const Config) void {
+    enterWarmWith(rows, seq, c, cooler_ops);
+}
+
+/// A joined decode forward of the load's warm, under the cap the served one installs (`enterRows`).
+pub fn enterWarmRows(seqs: []const u64, c: *const Config) void {
+    if (!warm_budget) return;
+    cooler_ops.set_own(ownBudget(c.joinedCap(seqs)));
+}
+
+/// A joined multi-row verify/decode forward of the load's warm, under the cap the served one installs (`enterGroupRows`).
+pub fn enterWarmGroupRowsWith(rows: []const u64, seqs: []const u64, c: *const Config, ops: PoolOps) void {
+    if (!warm_budget) return;
+    ops.set_own(ownBudget(c.joinedGroupsCap(rows, seqs)));
+}
+
+pub fn enterWarmGroupRows(rows: []const u64, seqs: []const u64, c: *const Config) void {
+    enterWarmGroupRowsWith(rows, seqs, c, cooler_ops);
+}
+
+/// The warm is over: the engine runs under no budget until a request's forward installs its own.
+pub fn endWarmWith(ops: PoolOps) void {
+    warm_budget = false;
+    if (!warm_budget_set) return;
+    warm_budget_set = false;
+    ops.set_own(std.math.maxInt(u64));
+}
+
+pub fn endWarm() void {
+    endWarmWith(cooler_ops);
+}
+
+/// A wide chunk on the engine takes the whole cap its bill reserves; decode-width takes `ownCap`.
+fn forwardCapForWith(rows: u64, seq: u64, c: *const Config, ablated: bool) u64 {
+    return if (rows > verify_rows) prefillNeedWith(c, rows, seq, ablated) else ownCapWith(c, seq, ablated);
+}
+
+fn forwardCapFor(rows: u64, seq: u64, c: *const Config) u64 {
+    return forwardCapForWith(rows, seq, c, false);
+}
+
+/// Whether an image encode on the engine runs under its bill (`enterVision`).
+var vision_billed: bool = false;
+
+/// Whether the engine's cap is an image encode's bill: each pass of the tower keeps it, the bill holding the worst pass.
+pub fn visionBilled() bool {
+    return vision_billed;
+}
+
+/// An image encode of `bill` bytes (`request_media.visionEncodeBill`) starts: its allocations are capped at it, on the
+/// engine its tower's passes, the patch arrays between them and the join of the spans. No bill, no cap.
+pub fn enterVisionWith(bill: u64, config: *const ModelConfig, ops: PoolOps) void {
+    if (pool_ram_cap == 0 or bill == 0 or !arch_config.isOf(config, "dsv41") or !ownsEngine(config)) return;
+    vision_billed = true;
+    ops.set_own(bill);
+}
+
+/// The encode is over; the next forward installs its own cap.
+pub fn leaveVision(config: *const ModelConfig) void {
+    if (pool_ram_cap == 0 or !arch_config.isOf(config, "dsv41") or !ownsEngine(config)) return;
+    vision_billed = false;
+}
+
+/// A DeepSeek model is unloaded: release the engine's free buffers and lift the cap for the next load.
+pub fn unloadModelWith(config: *const ModelConfig, ops: PoolOps) void {
+    if (!arch_config.isOf(config, "dsv41") or !ownsEngine(config)) return;
+    ops.set_own(0);
+    ops.set_own(std.math.maxInt(u64));
+}
+
+/// The unload hook on the Cooler engine.
+pub fn unloadModel(config: *const ModelConfig) void {
+    mlx.engine.close();
+    unloadModelWith(config, cooler_ops);
+}
+
+/// The request-end hook on the Cooler engine.
+pub fn endRequest() void {
+    // An idle server holds no open pass, so a stop between requests ends its thread cleanly.
+    mlx.engine.close();
+}
+
+fn ownSet(bytes: u64) void {
+    mlx.engine.budget(bytes) catch |e| log.warn("[engine] pool: the cap of {d} MB was not installed: {s}\n", .{ bytes >> 20, @errorName(e) });
+}
+
+const cooler_ops: PoolOps = .{ .set_own = &ownSet };
+
+/// The image-encode hook on the Cooler engine.
+pub fn enterVision(bill: u64, config: *const ModelConfig) void {
+    enterVisionWith(bill, config, cooler_ops);
+}
+
+/// The pools a prefill may release when `cache_bytes` is split evenly over the layers: the load-time estimate the
+/// engine's own count replaces once it is built.
+pub fn plannedBytes(c: *const Config, stq: bool, cache_bytes: u64) u64 {
+    if (!stq) return 0;
+    const split = c.cedSplit() orelse return 0;
+    return cache_bytes / c.layers * (c.layers - split);
+}
+
+/// PURE: how many `pools` (bytes each, in release order) must go before `headroom` covers `need`; null when even all
+/// of them leave it short.
+pub fn releaseCount(pools: []const u64, need: u64, headroom: u64) ?usize {
+    var have = headroom;
+    for (pools, 0..) |bytes, i| {
+        if (have >= need) return i;
+        have +|= bytes;
+    }
+    return if (have >= need) pools.len else null;
+}
+
+/// Before a forward of `rows` that ends at `seq`. A released layer left with no union workspace is healed first. A
+/// prefill-width forward releases decoder pools, latest first, until its need fits the live headroom, and is refused
+/// when all of them do not cover it. A decode forward reads released pools back while each fits beside its own
+/// working set, the pools' lessee's alone (`Lease`).
+/// `rest`: the prompt tokens the prefill runs after this forward (`ForwardCtx.prefill_rest`), 0 past it.
+pub fn beforeForward(engine: *stream.Engine, config: *const ModelConfig, c: *const Config, rows: u64, seq: u64, rest: u64, lease: Lease) !void {
+    const ablated = lease.ablated();
+    try engine.healReleased();
+    enterForwardWith(rows, seq, config, c, cooler_ops, ablated);
+    const headroom = headroom_fn orelse return;
+    if (engine.borrow_from >= engine.layers.len) return;
+    if (rows <= verify_rows) {
+        if (!lease.readsBack()) return;
+        return restore(engine, config, headroom, prefillNeedWith(c, rows, seq, ablated));
+    }
+    defer lease.take(engine);
+    const need = prefillNeedWith(c, rows, seq, ablated);
+    forward_need = need;
+    if (headroom(config).forNeed(need) >= need) return;
+    _ = mlx.mlx_clear_cache();
+    const before = headroom(config).forNeed(need);
+    const gpa = engine.allocator;
+    const order = try gpa.alloc(u16, engine.layers.len - engine.borrow_from);
+    defer gpa.free(order);
+    const pools = try gpa.alloc(u64, order.len);
+    defer gpa.free(pools);
+    var n: usize = 0;
+    var li = engine.layers.len;
+    while (li > engine.borrow_from) {
+        li -= 1;
+        if (engine.isBorrowed(@intCast(li))) continue;
+        order[n] = @intCast(li);
+        pools[n] = engine.poolBytes(@intCast(li));
+        n += 1;
+    }
+    // A resident pack pays for the union workspace out of its first release.
+    const count = releaseCount(pools[0..n], need +| engine.unionPending(), before) orelse {
+        const have = (before +| sum(pools[0..n])) -| engine.unionPending();
+        const u = Mem.unitOf(need, have);
+        log.warn("[dsv41-borrow] a {d}-row forward at {d} needs {f}; the headroom and every decoder pool hold {f}\n", .{ rows, seq, Mem.need(need, u), Mem.have(have, u) });
+        return refuse(c, rows, seq, rest, need, have);
+    };
+    var m: LiveBorrow = .{ .engine = engine, .order = order[0..n], .config = config, .read = headroom, .need = need, .wired = status.getWiredMemBytes() };
+    const r = releaseUntil(&m, n, count, need) catch |e| {
+        log.warn("[dsv41-borrow] a release for a {d}-row forward at {d} failed after {d:.2} GB: {s}\n", .{ rows, seq, gb(m.released), @errorName(e) });
+        return e;
+    };
+    if (m.released > 0) {
+        log.info("[dsv41-borrow] released layers {d}..{d} ({d:.2} GB) for a {d}-row forward at {d}: need {d:.2} GB, headroom {d:.2} -> {d:.2} GB, unwired in {d} ms\n", .{
+            order[r.layers - 1], order[0], gb(m.released), rows, seq, gb(need), gb(before), gb(r.have), m.waited,
+        });
+    }
+    if (r.have < need) return refuse(c, rows, seq, rest, need, r.have);
+}
+
+/// The widest `--prefill-chunk-max` below the refused forward's whose forwards fit `have` to the prompt's end, `rest` tokens
+/// past `seq`, beside the state those tokens grow; halving to 64, 0 when none does. An explicit width's forward takes up
+/// to a whole merged tail beside it (`prefill_plan.TAIL_MERGE_MAX`), and its cap grows with the position it ends at.
+pub fn chunkThatFits(c: *const Config, rows: u64, seq: u64, rest: u64, have: u64) u64 {
+    if (rows < 2) return 0;
+    var w = std.math.floorPowerOfTwo(u64, rows / 2);
+    while (w >= 64) : (w /= 2) if (widestAt(c, w, seq, rest) <= have) return w;
+    return 0;
+}
+
+/// The dearest forward of the prompt's prefill rerun at a `w`-row chunk (`prefill_plan.nextChunkEnd`, with and
+/// without the checkpoint stride, the tail merged as the loop merges it), each at the position it ends with the state
+/// grown past `seq` to there: a tail merges only where the prompt has the rows.
+fn widestAt(c: *const Config, w: u64, seq: u64, rest: u64) u64 {
+    const plan = @import("../prefill_plan.zig");
+    const loop_end: usize = @intCast(seq +| rest);
+    var widest: u64 = 0;
+    for ([_]usize{ 0, plan.effectiveSsmCheckpointStride(@import("../runtime_state.zig").shared().ssm_checkpoint_stride, @intCast(w)) }) |stride| {
+        var pos: usize = 0;
+        while (pos < loop_end) {
+            const end = plan.nextChunkEnd(pos, loop_end, @intCast(w), stride > 0, stride, 0, false);
+            widest = @max(widest, prefillNeed(c, end - pos, end) +| (end -| seq) *| c.stateBytesPerToken());
+            pos = end;
+        }
+    }
+    return widest;
+}
+
+/// What the client reads when a forward is refused mid-request: what did not fit, by how much, and what to change. `seq`
+/// is the position the forward ends at.
+pub fn refusalText(buf: []u8, rows: u64, seq: u64, need: u64, have: u64, chunk_fits: u64) []const u8 {
+    var w = std.Io.Writer.fixed(buf);
+    writeRefusal(&w, rows, seq, need, have, chunk_fits) catch return "A prefill chunk of this prompt did not fit in GPU memory; the server log has the figures.";
+    return w.buffered();
+}
+
+fn writeRefusal(w: *std.Io.Writer, rows: u64, seq: u64, need: u64, have: u64, chunk_fits: u64) std.Io.Writer.Error!void {
+    const u = Mem.unitOf(need, have);
+    // A first chunk has no chunk before it that ran, nor a shorter prompt those chunks prove.
+    const first = seq <= rows;
+    try w.print("This prompt ran out of GPU memory {s} its prefill.\n", .{if (first) "at the first chunk of" else "partway through"});
+    try w.print("Its {d}-token chunk, tokens {d} to {d}, needs {f}, and the free memory, with the expert cache lent to the prefill, holds {f}: {f} short.{s}\n", .{
+        rows, seq -| rows, seq, Mem.need(need, u), Mem.have(have, u), Mem.short(need, have, u), if (first) "" else " The chunks before it ran.",
+    });
+    try w.print("To serve it:\n", .{});
+    if (chunk_fits > 0) try w.print("- Restart sushi with --prefill-chunk-max {d}, or lower the model's prefill chunk max in Settings: a narrower chunk needs less memory at this length.\n", .{chunk_fits});
+    try w.print("- Quit other apps or unload another model on the Models page, then retry: the memory they hold comes back.", .{});
+    if (!first) try w.print("\n- Shorten the prompt to {d} tokens or fewer: the chunks up to there fit.", .{seq - rows});
+}
+
+fn refuse(c: *const Config, rows: u64, seq: u64, rest: u64, need: u64, have: u64) error{PrefillChunkDoesNotFit} {
+    var buf: [1024]u8 = undefined;
+    const text = refusalText(&buf, rows, seq, need, have, chunkThatFits(c, rows, seq, rest, have));
+    // The console carries the client's text whole, its actions with it.
+    log.err("{s}\n", .{text});
+    @import("../forward_refusal.zig").record(text);
+    return error.PrefillChunkDoesNotFit;
+}
+
+/// The engine's side of `releaseUntil`: a release lends a layer's pool; the wait is the kernel's unwire of everything
+/// released so far.
+const LiveBorrow = struct {
+    engine: *stream.Engine,
+    order: []const u16,
+    config: *const ModelConfig,
+    read: *const fn (*const ModelConfig) Headroom,
+    /// The forward's need: the engine's free buffers it reuses under its cap count up to it.
+    need: u64,
+    wired: u64,
+    released: u64 = 0,
+    waited: u64 = 0,
+
+    fn release(self: *LiveBorrow, i: usize) !u64 {
+        const bytes = try self.engine.borrowLayer(self.order[i]);
+        self.released += bytes;
+        return bytes;
+    }
+    fn wait(self: *LiveBorrow) void {
+        self.waited += waitForUnwire(self.wired, self.released);
+    }
+    fn headroom(self: *LiveBorrow) u64 {
+        return self.read(self.config).forNeed(self.need);
+    }
+};
+
+/// Releases the first `count` of `n` pools (the plan, counted from their bytes), waits for the kernel to unwire them,
+/// then reads the headroom: freed pages count in it only once unwired. Still short, it releases one more and waits
+/// again. A release that fails ends the borrow. `m` gives `release(i)`, `wait()` and `headroom()`.
+fn releaseUntil(m: anytype, n: usize, count: usize, need: u64) !struct { layers: usize, have: u64 } {
+    var i: usize = 0;
+    while (i < @min(count, n)) : (i += 1) _ = try m.release(i);
+    if (i > 0) m.wait();
+    var have = m.headroom();
+    // The plan counts what the pools hold; the headroom read after the unwire decides, so a short one takes the next.
+    while (i < n and have < need) : (i += 1) {
+        _ = try m.release(i);
+        m.wait();
+        have = m.headroom();
+    }
+    return .{ .layers = i, .have = have };
+}
+
+fn restore(engine: *stream.Engine, config: *const ModelConfig, headroom: *const fn (*const ModelConfig) Headroom, work: u64) !void {
+    var any = false;
+    for (engine.borrow_from..engine.layers.len) |li| any = any or engine.isBorrowed(@intCast(li));
+    if (!any) return;
+    _ = mlx.mlx_clear_cache();
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const t0 = std.Io.Timestamp.now(io, .awake);
+    var bytes: u64 = 0;
+    var count: usize = 0;
+    var left: usize = 0;
+    for (engine.borrow_from..engine.layers.len) |li| {
+        if (!engine.isBorrowed(@intCast(li))) continue;
+        // The forward reuses free buffers for its own work; a pool read back takes memory of its own.
+        if (left > 0 or headroom(config).forNeed(work) < work +| engine.lentBytes(@intCast(li))) {
+            left += 1;
+            continue;
+        }
+        const lent = engine.lentBytes(@intCast(li));
+        // A refused read-back leaves the layer released, its union workspace serving it, and a later forward retries.
+        engine.restoreLayer(@intCast(li)) catch |e| {
+            log.warn("[dsv41-borrow] layer {d} stays released: its read-back failed ({s})\n", .{ li, mlx.settledErrorName(e) });
+            left += 1;
+            continue;
+        };
+        bytes += lent;
+        count += 1;
+    }
+    const ms: u64 = @intCast(@divTrunc(t0.untilNow(io, .awake).nanoseconds, std.time.ns_per_ms));
+    if (count > 0) {
+        expert_io.retryUnpinned();
+        log.info("[dsv41-borrow] restored {d} layers ({d:.2} GB) in {d} ms before decode\n", .{ count, gb(bytes), ms });
+    }
+    if (left > 0) log.info("[dsv41-borrow] {d} layers stay released until a later forward\n", .{left});
+}
+
+/// The kernel unwires a freed Metal buffer asynchronously; the forward waits until most of what was released has left
+/// the wired set, at most a second. Returns the ms waited.
+fn waitForUnwire(wired_before: u64, freed: u64) u64 {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var waited: u64 = 0;
+    while (wired_before -| status.getWiredMemBytes() < freed / 10 * 9 and waited < 1000) : (waited += 10) {
+        std.Io.sleep(io, .fromMilliseconds(10), .real) catch break;
+    }
+    return waited;
+}
+
+fn sum(xs: []const u64) u64 {
+    var total: u64 = 0;
+    for (xs) |x| total +|= x;
+    return total;
+}
+
+fn gb(bytes: u64) f64 {
+    return @as(f64, @floatFromInt(bytes)) / 1e9;
+}
+
+const testing = std.testing;
+
+/// A machine whose headroom grows only once the kernel has unwired what was released, as macOS does.
+const LateUnwire = struct {
+    pools: []const u64,
+    free: u64,
+    released: u64 = 0,
+    unwired: u64 = 0,
+    count: usize = 0,
+
+    fn release(self: *LateUnwire, i: usize) !u64 {
+        self.count += 1;
+        self.released += self.pools[i];
+        return self.pools[i];
+    }
+    fn wait(self: *LateUnwire) void {
+        self.unwired = self.released;
+    }
+    fn headroom(self: *LateUnwire) u64 {
+        return self.free + self.unwired;
+    }
+};
+
+test "issue 105: a borrow whose freed pools unwire late releases only the pools its plan counts, and the forward fits once they have" {
+    // The report's run: 20 decoder pools of 2.33 GB, 4.11 GB of headroom, a 2048-row chunk needing 4.35 GB.
+    const pools: [20]u64 = @splat(2_326_500_000);
+    var m: LateUnwire = .{ .pools = &pools, .free = 4_110_000_000 };
+    const need: u64 = 4_350_000_000;
+    const count = releaseCount(&pools, need, m.headroom()).?;
+    try testing.expectEqual(@as(usize, 1), count);
+    const r = try releaseUntil(&m, pools.len, count, need);
+    try testing.expectEqual(@as(usize, 1), m.count);
+    try testing.expectEqual(@as(usize, 1), r.layers);
+    try testing.expect(r.have >= need);
+}
+
+test "issue 105: a borrow still short after its planned pools have unwired releases one more at a time, and a forward nothing covers is refused" {
+    const pools = [_]u64{ 2, 2, 2 };
+    var m: LateUnwire = .{ .pools = &pools, .free = 1 };
+    // The plan counted 1 pool, but the machine gives back half of what each frees: the next pools go one by one.
+    const r = try releaseUntil(&m, pools.len, 1, 4);
+    try testing.expectEqual(@as(usize, 2), r.layers);
+    try testing.expect(r.have >= 4);
+    var short: LateUnwire = .{ .pools = &pools, .free = 0 };
+    const all = try releaseUntil(&short, pools.len, 3, 7);
+    try testing.expectEqual(@as(usize, 3), all.layers);
+    try testing.expect(all.have < 7);
+}
+
+/// A machine whose release of pool `fail_at` fails.
+const FailingRelease = struct {
+    pools: []const u64,
+    fail_at: usize,
+    released: u64 = 0,
+    count: usize = 0,
+
+    fn release(self: *FailingRelease, i: usize) !u64 {
+        self.count += 1;
+        if (i == self.fail_at) return error.ImportFailed;
+        self.released += self.pools[i];
+        return self.pools[i];
+    }
+    fn wait(_: *FailingRelease) void {}
+    fn headroom(self: *FailingRelease) u64 {
+        return self.released;
+    }
+};
+
+test "dsv41 borrow: a release that fails stops the borrow, planned or one at a time: no pool after it is released" {
+    const pools = [_]u64{ 2, 2, 2 };
+    var planned: FailingRelease = .{ .pools = &pools, .fail_at = 0 };
+    try expectError(error.ImportFailed, releaseUntil(&planned, pools.len, 2, 4));
+    try testing.expectEqual(@as(usize, 1), planned.count);
+    var late: FailingRelease = .{ .pools = &pools, .fail_at = 1 };
+    try expectError(error.ImportFailed, releaseUntil(&late, pools.len, 1, 6));
+    try testing.expectEqual(@as(usize, 2), late.count);
+}
+
+test "dsv41 borrow: a forward releases pools in order until the headroom covers its need, and no more" {
+    const pools = [_]u64{ 3, 3, 2, 4 };
+    try testing.expectEqual(@as(?usize, 0), releaseCount(&pools, 10, 10));
+    try testing.expectEqual(@as(?usize, 1), releaseCount(&pools, 10, 7));
+    try testing.expectEqual(@as(?usize, 2), releaseCount(&pools, 10, 6));
+    try testing.expectEqual(@as(?usize, 4), releaseCount(&pools, 12, 0));
+    // Every pool short of the need: the forward is refused, never run over the edge.
+    try testing.expectEqual(@as(?usize, null), releaseCount(&pools, 13, 0));
+}
+
+test "dsv41 borrow: a forward's need is its cap, a decode forward's far smaller" {
+    const c = try cfg_mod.releaseStqForTest();
+    const ctx: u64 = 1 << 20;
+    try testing.expectEqual(c.forwardCap(2048, ctx), prefillNeed(&c, 2048, ctx));
+    // A last chunk that absorbed its tail is priced at its own rows.
+    try testing.expect(prefillNeed(&c, 2048 + 511, ctx) > prefillNeed(&c, 2048, ctx));
+    try testing.expect(c.forwardCap(verify_rows, ctx) * 3 < prefillNeed(&c, 2048, ctx));
+}
+
+test "dsv41 borrow: the load-time estimate is the decoder layers' even share of the cache, STQ packs only" {
+    const c = try cfg_mod.parseText(cfg_mod.release_config);
+    try testing.expectEqual(@as(u64, 20 * 2_000_000_000), plannedBytes(&c, true, 80_000_000_000));
+    try testing.expectEqual(@as(u64, 0), plannedBytes(&c, false, 80_000_000_000));
+}
+
+test "dsv41 borrow: at the budget-115 and 117 geometries no chunk releases a pool, and under a 2048-row chunk's cap one goes" {
+    var c = try cfg_mod.releaseStqForTest();
+    // Both expand arms: the fused one serves on a matrix-unit GPU, the chain elsewhere.
+    for ([_]bool{ true, false }) |fused_expand| {
+        c.wide_arms = .of(true, fused_expand);
+        errdefer std.debug.print("dsv41 borrow: fused expand {any}: a 2048-row chunk needs {d}\n", .{ fused_expand, prefillNeed(&c, 2048, 2048) });
+        // Live at `--ssd-budget-gb 115` (280 slots a layer): the decoder pools a prefill may release, and the headroom there.
+        const pools = [_]u64{ 2_700_000_000, 2_700_000_000, 2_760_000_000 };
+        const headroom: u64 = 8_950_000_000;
+        try testing.expectEqual(@as(?usize, 0), releaseCount(&pools, prefillNeed(&c, 31, 14766), headroom));
+        try testing.expectEqual(@as(?usize, 0), releaseCount(&pools, prefillNeed(&c, 2048, 2048), headroom));
+        try testing.expectEqual(@as(?usize, 0), releaseCount(&pools, prefillNeed(&c, 2048 + 511, 1 << 20), headroom));
+        // At 117 the headroom is ~4.6 GB, over what a 2048-row chunk holds on the engine; under it, one pool goes.
+        try testing.expectEqual(@as(?usize, 0), releaseCount(&pools, prefillNeed(&c, 2048, 2048), 4_600_000_000));
+        try testing.expectEqual(@as(?usize, 1), releaseCount(&pools, prefillNeed(&c, 2048, 2048), 2_000_000_000));
+    }
+}
+
+const PoolProbe = struct {
+    var own: u64 = 0;
+    var own_sets: usize = 0;
+    fn reset() void {
+        own = 0;
+        own_sets = 0;
+    }
+    fn capOwn(bytes: u64) void {
+        own = bytes;
+        own_sets += 1;
+    }
+    const ops: PoolOps = .{ .set_own = &capOwn };
+};
+
+fn withPoolState(ram_cap: u64, body: *const fn () anyerror!void) !void {
+    const saved = pool_ram_cap;
+    defer pool_ram_cap = saved;
+    pool_ram_cap = ram_cap;
+    PoolProbe.reset();
+    try body();
+}
+
+fn dsv41Config() !ModelConfig {
+    var config = ModelConfig{ .model_type = "deepseek_v41" };
+    config.setOwnConfig(try cfg_mod.parseText(cfg_mod.release_config));
+    return config;
+}
+
+test "dsv41 borrow: a wide chunk on the engine gives the engine's pool the whole cap it bills, the state's growth included" {
+    const Body = struct {
+        fn run() anyerror!void {
+            var config = try dsv41Config();
+            const c = cfg_mod.ofMut(&config).?;
+            for ([_][2]u64{ .{ 2048, 2048 }, .{ 1100, 1 << 20 }, .{ 31, 4096 } }) |chunk| {
+                enterForward(chunk[0], chunk[1], &config, c, PoolProbe.ops);
+                try testing.expectEqual(c.forwardCap(chunk[0], chunk[1]), PoolProbe.own);
+            }
+        }
+    };
+    try withPoolState(8 << 30, &Body.run);
+}
+
+test "dsv41 borrow: a joined decode forward of one request installs that request's decode cap, of more each one's with the slack once" {
+    const Body = struct {
+        fn run() anyerror!void {
+            var config = try dsv41Config();
+            const c = cfg_mod.ofMut(&config).?;
+            PoolProbe.reset();
+            enterForward(1, 4097, &config, c, PoolProbe.ops);
+            const solo = PoolProbe.own;
+            PoolProbe.reset();
+            enterRows(&.{4097}, &config, c, PoolProbe.ops);
+            try testing.expectEqual(solo, PoolProbe.own);
+            PoolProbe.reset();
+            enterRows(&.{ 4097, 70_000 }, &config, c, PoolProbe.ops);
+            const two = c.forwardCap(1, 4097) + c.forwardCap(1, 70_000) - cfg_mod.cap_fixed_bytes;
+            try testing.expectEqual(two, PoolProbe.own);
+        }
+    };
+    try withPoolState(8 << 30, &Body.run);
+}
+
+test "dsv41 borrow: a forward on the engine runs under its own cap whether or not serve installed pool_ram_cap, never under the rest a request's end left" {
+    const Body = struct {
+        fn run() anyerror!void {
+            var config = try dsv41Config();
+            const c = cfg_mod.ofMut(&config).?;
+            PoolProbe.own = @import("../arch/handle.zig").restCap(&config);
+            enterForward(4097, 4097, &config, c, PoolProbe.ops);
+            try testing.expectEqual(c.forwardCap(4097, 4097), PoolProbe.own);
+            enterForward(1, 4098, &config, c, PoolProbe.ops);
+            try testing.expectEqual(c.forwardCap(verify_rows, 4098), PoolProbe.own);
+            enterRows(&.{ 4099, 9_000 }, &config, c, PoolProbe.ops);
+            try testing.expectEqual(c.joinedCap(&.{ 4099, 9_000 }), PoolProbe.own);
+        }
+    };
+    try withPoolState(0, &Body.run);
+}
+
+test "dsv41 borrow: the load's warm gives each engine forward, of any width, the budget serve gives it, and nothing else" {
+    const Body = struct {
+        fn run() anyerror!void {
+            var config = try dsv41Config();
+            const c = cfg_mod.ofMut(&config).?;
+            defer {
+                warm_budget = false;
+                warm_budget_set = false;
+            }
+            enterWarmWith(1, 4096, c, PoolProbe.ops);
+            try testing.expectEqual(@as(u64, 0), PoolProbe.own);
+            warm_budget = true;
+            // A wide chunk takes the one cap whole; a decode-width forward, whatever its rows, the decode cap at its position.
+            enterForward(2048, 2048, &config, c, PoolProbe.ops);
+            try testing.expectEqual(c.forwardCap(2048, 2048), PoolProbe.own);
+            for ([_]u64{ 1, 3, verify_rows }) |rows| {
+                enterWarmWith(rows, 4096 + rows, c, PoolProbe.ops);
+                try testing.expectEqual(ownCap(c, 4096 + rows), PoolProbe.own);
+            }
+            const grp_rows: [32]u64 = @splat(6);
+            const grp_seqs: [32]u64 = @splat(8);
+            enterWarmGroupRowsWith(&grp_rows, &grp_seqs, c, PoolProbe.ops);
+            try testing.expectEqual(c.joinedGroupsCap(&grp_rows, &grp_seqs), PoolProbe.own);
+            // The fixed decode reserve can cover all 192 rows. Force the wide scratch to dominate too.
+            c.top_k = 32;
+            enterWarmGroupRowsWith(&grp_rows, &grp_seqs, c, PoolProbe.ops);
+            try testing.expectEqual(c.forwardCap(192, 8), PoolProbe.own);
+            try testing.expect(PoolProbe.own > c.joinedCap(&grp_seqs));
+            // The warm's end lifts what it set, once, and leaves another load's cap alone.
+            endWarmWith(PoolProbe.ops);
+            try testing.expect(!warm_budget);
+            try testing.expectEqual(@as(u64, std.math.maxInt(u64)), PoolProbe.own);
+            PoolProbe.reset();
+            endWarmWith(PoolProbe.ops);
+            try testing.expectEqual(@as(u64, 0), PoolProbe.own);
+            // Another architecture's forward is never capped.
+            warm_budget = true;
+            const qwen = ModelConfig{ .model_type = "qwen4_exp" };
+            enterForward(2048, 2048, &qwen, c, PoolProbe.ops);
+            try testing.expectEqual(@as(u64, 0), PoolProbe.own);
+        }
+    };
+    try withPoolState(0, &Body.run);
+}
+
+test "dsv41 borrow: an image encode installs its bill on the engine and leaves other architectures alone" {
+    const Body = struct {
+        fn run() anyerror!void {
+            var config = try dsv41Config();
+            const sets0 = PoolProbe.own_sets;
+            enterVisionWith(0, &config, PoolProbe.ops);
+            try testing.expectEqual(sets0, PoolProbe.own_sets);
+            enterVisionWith(1_100_000_000, &config, PoolProbe.ops);
+            try testing.expectEqual(@as(u64, 1_100_000_000), PoolProbe.own);
+            try testing.expect(visionBilled());
+            leaveVision(&config);
+            try testing.expect(!visionBilled());
+            const qwen = ModelConfig{ .model_type = "qwen4_exp" };
+            const sets1 = PoolProbe.own_sets;
+            enterVisionWith(1 << 30, &qwen, PoolProbe.ops);
+            try testing.expectEqual(sets1, PoolProbe.own_sets);
+        }
+    };
+    try withPoolState(8 << 30, &Body.run);
+}
+
+test "dsv41 borrow: every forward installs its cap on the engine, request end leaves it to the shared seam, and unload trims and lifts it" {
+    const Body = struct {
+        fn run() anyerror!void {
+            var config = try dsv41Config();
+            const c = cfg_mod.ofMut(&config).?;
+            enterForward(1, 9_000, &config, c, PoolProbe.ops);
+            try testing.expectEqual(c.forwardCap(verify_rows, 9_000), PoolProbe.own);
+            enterForward(2048, 225_000, &config, c, PoolProbe.ops);
+            try testing.expectEqual(c.forwardCap(2048, 225_000), PoolProbe.own);
+            const want_rest: u64 = if (@import("../billing/ledger_plan.zig").ledgerArch(&config)) 0 else c.forwardCap(verify_rows, 1);
+            try testing.expectEqual(want_rest, @import("../arch/handle.zig").restCap(&config));
+            // The unload trims the engine's pool and leaves it without a cap for the next load.
+            unloadModelWith(&config, PoolProbe.ops);
+            try testing.expectEqual(@as(u64, std.math.maxInt(u64)), PoolProbe.own);
+        }
+    };
+    PoolProbe.reset();
+    try withPoolState(8 << 30, &Body.run);
+}
+
+test "dsv41 borrow: decode runs on the engine for every pack, the release's own as an STQ one" {
+    const cooler_side = @import("../cooler_side.zig");
+    var config = try dsv41Config();
+    // A config with no trellis decode is the release's own layout.
+    try testing.expect(cfg_mod.ofPtr(&config).?.expert_dec == null and cfg_mod.ofPtr(&config).?.trunk_dec == null);
+    try testing.expect(cooler_side.formatGap(&config) == null);
+}
+
+test "dsv41 borrow: the ledger bills a Cooler load's engine buffers under its idle cap" {
+    var config = try dsv41Config();
+    const c = cfg_mod.ofPtr(&config).?;
+    try testing.expectEqual(c.forwardCap(verify_rows, 1), config.expertPoolBytes());
+    try testing.expect(config.expertPoolBytes() < cfg_mod.dsv41_pool_bytes);
+    // What a request's end leaves the engine is what the ledger billed (0 when on the static ledger).
+    const want_rest: u64 = if (@import("../billing/ledger_plan.zig").ledgerArch(&config)) 0 else config.expertPoolBytes();
+    try testing.expectEqual(want_rest, @import("../arch/handle.zig").restCap(&config));
+}
+
+test "dsv41 borrow: a DeepSeek load runs on Sushi Cooler in tests" {
+    const cooler_side = @import("../cooler_side.zig");
+    const dir = std.mem.span(std.c.getenv("DSV41_TINY") orelse return error.SkipZigTest);
+    const a = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const model_load_settings = @import("../model_load/settings.zig");
+    const model_parse = @import("../model_parse.zig");
+    var cfg = try model_parse.parseConfig(io, a, dir);
+    defer cfg.deinit(a);
+    model_load_settings.applyModelSettings(&cfg, .{});
+    try testing.expect(cooler_side.formatGap(&cfg) == null);
+}
+
+test "dsv41 borrow: a forward refused mid-prefill names its chunk, the shortfall and the narrower chunk that fits, never the admission refusal" {
+    const c = try cfg_mod.parseText(cfg_mod.release_config);
+    const gib: u64 = 1 << 30;
+    const rows: u64 = 2048;
+    const seq: u64 = 6144;
+    const need = prefillNeed(&c, rows, seq);
+    // What is free holds a 1024-row forward at the prompt's end.
+    const have = prefillNeed(&c, 1024 + 511, seq) + (1 << 20);
+    try testing.expect(have < need);
+    try testing.expectEqual(@as(u64, 1024), chunkThatFits(&c, rows, seq, 0, have));
+    // The refused forward is the prompt's last: at 1024 its 2048 rows run as two whole chunks, no tail to merge.
+    try testing.expectEqual(@as(u64, 512), chunkThatFits(&c, rows, seq, 0, prefillNeed(&c, 1024, seq) - 1));
+    try testing.expectEqual(@as(u64, 0), chunkThatFits(&c, rows, seq, 0, 0));
+    var buf: [1024]u8 = undefined;
+    const text = refusalText(&buf, rows, seq, 5 * gib, 4 * gib + gib / 2, 1024);
+    for ([_][]const u8{
+        "This prompt ran out of GPU memory partway through its prefill.\n",
+        "Its 2048-token chunk, tokens 4096 to 6144, needs 5.0 GB",
+        "holds 4.5 GB: 0.5 GB short. The chunks before it ran.\n",
+        "To serve it:\n- Restart sushi with --prefill-chunk-max 1024, or lower the model's prefill chunk max in Settings",
+        "- Quit other apps or unload another model on the Models page, then retry",
+        "- Shorten the prompt to 4096 tokens or fewer",
+    }) |part| {
+        errdefer std.debug.print("missing \"{s}\" in:\n{s}\n", .{ part, text });
+        try testing.expect(std.mem.indexOf(u8, text, part) != null);
+    }
+    try testing.expect(std.mem.indexOf(u8, refusalText(&buf, rows, seq, 5 * gib, 0, 0), "--prefill-chunk-max") == null);
+}
+
+test "dsv41 borrow: a mid-prefill refusal a byte short shows its need above what the borrow holds, in one unit" {
+    var buf: [1024]u8 = undefined;
+    const need: u64 = 290_000_000;
+    const text = refusalText(&buf, 569, 569, need, need - 1, 0);
+    errdefer std.debug.print("{s}\n", .{text});
+    try testing.expect(std.mem.indexOf(u8, text, "needs 277 MB, and ") != null);
+    try testing.expect(std.mem.indexOf(u8, text, " holds 276 MB: 1 MB short.") != null);
+}
+
+test "dsv41 borrow: a first chunk refused mid-request says it ran out at its first chunk, with no chunk before it run and no shorter prompt (it would be 0 tokens)" {
+    const gib: u64 = 1 << 30;
+    var buf: [1024]u8 = undefined;
+    const text = refusalText(&buf, 2048, 2048, 5 * gib, 4 * gib, 1024);
+    errdefer std.debug.print("{s}\n", .{text});
+    try testing.expect(std.mem.startsWith(u8, text, "This prompt ran out of GPU memory at the first chunk of its prefill.\n"));
+    try testing.expect(std.mem.indexOf(u8, text, "tokens 0 to 2048, needs 5.0 GB") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "partway") == null);
+    try testing.expect(std.mem.indexOf(u8, text, "The chunks before it ran.") == null);
+    try testing.expect(std.mem.indexOf(u8, text, "Shorten the prompt") == null);
+    try testing.expect(std.mem.endsWith(u8, text, "the memory they hold comes back."));
+}
+
+test "dsv41 borrow: the --prefill-chunk-max a mid-prefill refusal names fits the prompt's later chunks, not only the one it refused" {
+    const c = try cfg_mod.parseText(cfg_mod.release_config);
+    const tail: u64 = @import("../prefill_plan.zig").TAIL_MERGE_MAX - 1;
+    const MiB: u64 = 1 << 20;
+    // A 32k-token prompt refused at its 2048-row chunk ending at 8192; what is free then holds a 1024 chunk there.
+    const rows: u64 = 2048;
+    const seq: u64 = 8192;
+    const prompt: u64 = 32768;
+    const have = prefillNeed(&c, 1024 + tail, seq) + MiB;
+    const w = chunkThatFits(&c, rows, seq, prompt - seq, have);
+    try testing.expect(w > 0);
+    // At a w-row chunk the same request's last forward ends at the prompt's end; the state between grows too.
+    const growth = (prompt - seq) * c.stateBytesPerToken();
+    // Its last forward: the prompt's chunks at `w`, the tail merged as the loop merges it.
+    var pos: usize = 0;
+    var last: u64 = 0;
+    while (pos < prompt) {
+        const end = @import("../prefill_plan.zig").nextChunkEnd(pos, prompt, @intCast(w), false, 0, 0, false);
+        last = end - pos;
+        pos = end;
+    }
+    errdefer std.debug.print("named --prefill-chunk-max {d}: its last forward of {d} rows at {d} needs {d} MB beside {d} MB of state growth, {d} MB free\n", .{ w, last, prompt, prefillNeed(&c, last, prompt) / MiB, growth / MiB, have / MiB });
+    try testing.expect(prefillNeed(&c, last, prompt) + growth <= have);
+}
+
+test "dsv41 borrow: a short prompt refused mid-prefill is offered the narrower --prefill-chunk-max its own remaining rows fit" {
+    const c = try cfg_mod.parseText(cfg_mod.release_config);
+    // An 1,100-token prompt's whole forward refused; at a 512-row chunk its prefill runs 512 rows, then the 588
+    // left as one forward (its 76-row tail merged): never the 1,023 a full tail past 512 would make.
+    const rows: u64 = 1100;
+    const seq: u64 = 1100;
+    const have = prefillNeed(&c, 588, seq);
+    try testing.expect(have < prefillNeed(&c, rows, seq));
+    try testing.expectEqual(@as(u64, 512), chunkThatFits(&c, rows, seq, 0, have));
+}

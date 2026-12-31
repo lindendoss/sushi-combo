@@ -1,0 +1,769 @@
+//! Request admission, memory precheck (`checkAttentionMemory`), speculation /
+//! MTP eligibility, batching verdicts, and per-request identity/timeout helpers
+//! extracted from `server.zig` and `generation_stream.zig`.
+const std = @import("std");
+const arch_handle = @import("arch/handle.zig");
+const bills = @import("billing/root.zig");
+const bills_policy = @import("billing/policy.zig");
+const bills_refusal = @import("billing/refusal.zig");
+const decode_constraints = @import("text_chat.zig").decode_constraints;
+const generate_mod = @import("generate.zig");
+const http = @import("http.zig");
+const http_conn = @import("http_conn.zig");
+const log = @import("log.zig");
+const model_mod = @import("model.zig");
+const model_weights = @import("model_weights.zig");
+const model_registry_mod = @import("model_registry.zig");
+const mtp_mod = @import("mtp.zig");
+const mtp_plan = @import("mtp_plan.zig");
+const sampler = @import("sampler.zig");
+const sched_policy = @import("sched_policy.zig");
+const scheduler_mod = @import("scheduler/state.zig");
+const server_state = @import("server_state.zig");
+const runtime_state = @import("runtime_state.zig");
+const slot_admission = @import("slot_admission.zig");
+const static_bill = @import("billing/static_bill.zig");
+const trunk = @import("trunk.zig");
+const vision_queue = @import("media_types.zig");
+
+const LoadedModel = model_registry_mod.LoadedModel;
+
+pub const StreamMode = enum { regular, drafter, mtp };
+
+pub const RequestSpec = struct { use_mtp: bool, use_drafter: bool };
+
+/// The ONE request-level spec dispatch, shared by every surface x stream /
+/// non-stream. A grammar constraint disables MTP; a repeat or presence penalty
+/// keeps MTP on, since MTP shifts its verify rows for it.
+pub fn requestSpecModes(
+    enable_mtp: bool,
+    mtp_loaded: bool,
+    sampling: sampler.SamplingParams,
+) RequestSpec {
+    const spec_ok = !mtp_plan.mtpUnsupported(sampling);
+    const use_mtp = spec_ok and enable_mtp and mtp_loaded;
+    return .{
+        .use_mtp = use_mtp,
+        .use_drafter = false,
+    };
+}
+
+/// A request that asked for MTP and runs without it says why; the boot line says MTP is on.
+pub fn noteMtpRefused(enable_mtp: bool, mtp_loaded: bool, sampling: sampler.SamplingParams) void {
+    if (!enable_mtp or !mtp_loaded) return;
+    if (mtp_plan.mtpRefusal(sampling)) |why| log.info("  mtp=disabled ({s})\n", .{why});
+}
+
+pub fn pickStreamMode(
+    enable_mtp: bool,
+    mtp_loaded: bool,
+    sampling: sampler.SamplingParams,
+) StreamMode {
+    const r = requestSpecModes(enable_mtp, mtp_loaded, sampling);
+    if (r.use_mtp) return .mtp;
+    return .regular;
+}
+
+/// Will this request build the MTP head's cache? The admission bill prices the head's KV, state and QSA ring
+/// only when MTP is active for the request.
+pub fn requestBillsMtpHead(
+    enable_mtp: bool,
+    mtp_loaded: bool,
+    sampling: sampler.SamplingParams,
+) bool {
+    return requestSpecModes(enable_mtp, mtp_loaded, sampling).use_mtp;
+}
+
+/// The per-request `enable_mtp` default, for a request that omitted the field.
+/// `served`: `model.served_model_types` default ON with a head loaded; the
+/// expert-streaming path keeps the `force` rule.
+pub fn defaultEnableMtp(mtp_loaded: bool, is_moe: bool, force: bool, native_measured: bool, served: bool) bool {
+    if (!mtp_loaded) return false;
+    return !is_moe or force or native_measured or served;
+}
+
+pub fn defaultEnableMtpForStreaming(mtp_loaded: bool, is_moe: bool, force: bool, native_measured: bool, served: bool, expert_streaming: bool) bool {
+    if (expert_streaming) return mtp_loaded and force;
+    return defaultEnableMtp(mtp_loaded, is_moe, force, native_measured, served);
+}
+
+/// Does this model's MTP head carry the measured native-MoE exemption?
+pub fn nativeMeasuredMoeHead(lm: *LoadedModel) bool {
+    const x = arch_handle.trunk(lm.handle orelse return false);
+    return x.nativeMoeMtpHeadMeasured();
+}
+
+/// Can this model run an MTP-flagged request speculatively?
+pub fn mtpCapable(lm: *LoadedModel) bool {
+    return lm.mtp != null;
+}
+
+/// The id of the request a handler has just read, which its log lines carry from the `POST` line on.
+pub fn takeRequestId() u64 {
+    const sch = server_state.shared().global_scheduler orelse return 0;
+    return sch.takeRequestId();
+}
+
+/// What drafts for a request that speculates through this model's head: `mtp`, or the arch's own drafter.
+pub fn headDrafterName(lm: *const LoadedModel) []const u8 {
+    return if (lm.mtp) |head| @tagName(head.kind()) else "mtp";
+}
+
+/// A block drafter (e.g. DSpark) verifies each row under that row's grammar mask.
+pub fn rowMaskedDrafter(lm: *LoadedModel) bool {
+    return if (lm.mtp) |head| head.usesDrafterRounds() else false;
+}
+
+/// `--max-mtp-ctx` admission: MTP is refused past the operator's context ceiling.
+pub fn admitMtpForCtx(enable_mtp: bool, prompt_tokens: usize) bool {
+    if (!enable_mtp) return false;
+    const max = generate_mod.shared().max_mtp_ctx;
+    if (mtp_mod.mtpCtxWithinLimit(max, prompt_tokens)) return true;
+    log.info("  mtp=off (ctx {d} > --max-mtp-ctx {d})\n", .{ prompt_tokens, max });
+    return false;
+}
+
+pub fn getTimeoutNs() u64 {
+    if (runtime_state.shared().server_config.request_timeout_sec == 0) return 0;
+    return @as(u64, runtime_state.shared().server_config.request_timeout_sec) * std.time.ns_per_s;
+}
+
+/// The model-level half of `Scheduler.batchVerdict`: does this loaded model
+/// batch decode at all? Per-slot arms (spec, grammar) come later.
+pub fn batchVerdictFor(entry: *const LoadedModel) sched_policy.BatchVerdict {
+    const exclusive = if (entry.handle) |h| arch_handle.ownsModuleDecodeState(h) else false;
+    return batchVerdictOf(entry.config, exclusive);
+}
+
+pub fn batchVerdictOf(cfg: ?*const model_mod.ModelConfig, exclusive: bool) sched_policy.BatchVerdict {
+    if (exclusive) return .exclusive;
+    const c = cfg orelse return .arch;
+    return if (slot_admission.configBatchesDecode(c)) .ok else .arch;
+}
+
+/// The boot line's account of concurrent requests, from the verdict `/props` reports.
+pub fn concurrencyClause(verdict: sched_policy.BatchVerdict) []const u8 {
+    return switch (verdict) {
+        .ok => "batched decode on",
+        .exclusive => "batched decode off; concurrent requests queue, one at a time",
+        else => "batched decode off; concurrent requests interleave serially",
+    };
+}
+
+/// `fitAfterUnloadingIdle`'s context for one request: each unload re-bills the same prompt.
+const IdleUnloadFit = struct {
+    sch: *scheduler_mod.Scheduler,
+    model: ?*LoadedModel,
+    bill: *bills.AdmissionBill,
+    config: *const model_mod.ModelConfig,
+    prompt_ids: []const u32,
+    max_tokens: u32,
+    kv_override: ?trunk.KVQuantConfig,
+    unchunked_prefill: bool,
+    enable_mtp: bool,
+    ablated: bool,
+
+    fn unloadOne(self: *IdleUnloadFit) bool {
+        const gone = self.sch.unloadLruIdleModel(if (self.model) |m| m.id else "") orelse return false;
+        log.info("  prompt {d} tokens does not fit: unloaded idle model {s} ({d} MB)\n", .{ self.prompt_ids.len, gone.id, gone.bytes / (1024 * 1024) });
+        self.bill.* = bills.prefillAdmissionBill(self.config, self.model, self.prompt_ids.len, self.max_tokens, self.kv_override, self.unchunked_prefill, self.prompt_ids, .{ .ablated = self.ablated, .mtp_on = self.enable_mtp });
+        return true;
+    }
+};
+
+/// `model` is the requested model (null in a test with none), whose hot cache alone is credited and which stays loaded.
+/// `media` is the request's deferred images, which a load on the ledger bills with the request.
+/// Refusal for a request's explicit `kv_quant` override, or null when the request inherits the load's own admitted mode.
+pub fn kvOverrideRefusal(buf: []u8, config: *const model_mod.ModelConfig, kv_override: ?trunk.KVQuantConfig) !?[]const u8 {
+    const kv = kv_override orelse return null;
+    return static_bill.kvRefusal(buf, config, kv);
+}
+
+pub fn checkAttentionMemory(
+    allocator: std.mem.Allocator,
+    stream: *http_conn.Conn,
+    prompt_ids: []const u32,
+    max_tokens: u32,
+    config: *const model_mod.ModelConfig,
+    model: ?*LoadedModel,
+    is_anthropic: bool,
+    kv_override: ?trunk.KVQuantConfig,
+    unchunked_prefill: bool,
+    enable_mtp: bool,
+    media: ?*const vision_queue.DeferredMedia,
+) !bool {
+    const ablated = stream.ablation != null;
+    const kv = kv_override orelse bills_policy.configuredKvQuantFor(config);
+    var kv_buf: [384]u8 = undefined;
+    if (try kvOverrideRefusal(&kv_buf, config, kv_override)) |msg| {
+        if (is_anthropic) {
+            try http_conn.sendAnthropicError(allocator, stream, "invalid_request_error", msg, 400);
+        } else {
+            try http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", msg, null);
+        }
+        return false;
+    }
+    const prompt_len: usize = prompt_ids.len;
+    // Refused before any byte, so a stream and a non-stream request answer the same; the scheduler refuses the same rule.
+    if (config.max_kv_tokens > 0) {
+        const reservation = @as(u64, prompt_len) + max_tokens;
+        if (reservation > config.max_kv_tokens) {
+            var buf: [512]u8 = undefined;
+            const msg = slot_admission.maxKvTokensRefusal(&buf, config.max_kv_tokens, reservation, prompt_len, max_tokens);
+            http.countRejected();
+            if (is_anthropic) {
+                try http_conn.sendAnthropicError(allocator, stream, "invalid_request_error", msg, 400);
+            } else {
+                try http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", msg, 400);
+            }
+            return false;
+        }
+    }
+    if (config.static_ledger != null) switch (static_bill.checkWithAblation(config, prompt_len, max_tokens, media, ablated)) {
+        .proceed => return true,
+        .refused => |r| {
+            const msg = try bills.memoryContextRefusalMessage(allocator, r);
+            defer allocator.free(msg);
+            http.countRejected();
+            if (is_anthropic) {
+                try http_conn.sendAnthropicError(allocator, stream, "invalid_request_error", msg, 400);
+            } else {
+                try http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", msg, 400);
+            }
+            return false;
+        },
+    };
+    // Off-ledger multimodal requests must prove their vision encode fits before HTTP 200 OK streaming begins,
+    // matching `vision_queue.EncodeRun.step` so oversized images/videos return HTTP 400 rather than failing mid-stream.
+    if (media) |d| {
+        var media_fault = static_bill.offLedgerMediaFault(config, d);
+        if (media_fault != null) if (server_state.shared().global_scheduler) |sch| {
+            while (media_fault != null) {
+                const gone = sch.unloadLruIdleModel(if (model) |m| m.id else "") orelse break;
+                log.info("  media encode does not fit: unloaded idle model {s} ({d} MB)\n", .{ gone.id, gone.bytes / (1024 * 1024) });
+                media_fault = static_bill.offLedgerMediaFault(config, d);
+            }
+        };
+        if (media_fault) |fault| {
+            log.warn("  media encode refused at ingress ({s})\n", .{fault.text()});
+            http.countRejected();
+            if (is_anthropic) {
+                try http_conn.sendAnthropicError(allocator, stream, "invalid_request_error", fault.text(), 400);
+            } else {
+                try http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", fault.text(), 400);
+            }
+            return false;
+        }
+    }
+    if (config.num_attention_heads == 0) return true; // unknown architecture, skip check
+    // The connection thread has no slot and no cache: it bills cold and defers a warm prompt.
+    var bill = bills.prefillAdmissionBill(config, model, prompt_len, max_tokens, kv_override, unchunked_prefill, prompt_ids, .{ .ablated = ablated, .mtp_on = enable_mtp });
+    bills.logAdmissionDecision(bill);
+    const needed = bill.needed;
+    const available = bill.available;
+    if (needed > available and bill.fitsAfterEviction()) {
+        const u = bills_refusal.Mem.unitOf(needed, available +| bill.evictable);
+        log.info("  prompt {d} tokens needs {f}, {f} available + {f} reclaimable hot cache (of {f} resident) — admitting, the prefill will evict\n", .{
+            prompt_len, bills_refusal.Mem.need(needed, u), bills_refusal.Mem.have(available, u), bills_refusal.Mem.have(bill.evictionCredit(), u), bills_refusal.Mem.have(bill.evictable, u),
+        });
+        return true;
+    }
+    if (needed > available and bills.pinnedResidentBytes(bill) > 0) {
+        const u = bills_refusal.Mem.unitOf(needed, available +| bills.pinnedResidentBytes(bill));
+        log.info("  prompt {d} tokens needs {f} cold, {f} available, and {f} of hot cache is a prefix this prompt would SHARE — deferring to the prefill, which bills the warm request\n", .{
+            prompt_len, bills_refusal.Mem.need(needed, u), bills_refusal.Mem.have(available, u), bills_refusal.Mem.have(bills.pinnedResidentBytes(bill), u),
+        });
+        return true;
+    }
+    if (needed > available) if (server_state.shared().global_scheduler) |sch| {
+        var unloading = IdleUnloadFit{ .sch = sch, .model = model, .bill = &bill, .config = config, .prompt_ids = prompt_ids, .max_tokens = max_tokens, .kv_override = kv_override, .unchunked_prefill = unchunked_prefill, .enable_mtp = enable_mtp, .ablated = ablated };
+        if (bills.fitAfterUnloadingIdle(&bill, &unloading, IdleUnloadFit.unloadOne)) return true;
+    };
+    if (bill.needed > bill.available) if (server_state.shared().global_scheduler) |sch| {
+        const live = slot_admission.liveHold(sch);
+        if (live.requests > 0 and bill.fitsOnceAlone(live.bytes)) {
+            const u = bills_refusal.Mem.unitOf(bill.needed, bill.available +| bill.evictionCredit() +| live.bytes);
+            log.info("[admission] prompt {d} tokens needs {f}, {f} available + {f} reclaimable hot cache + {f} the running requests hold — deferring until {d} running requests finish\n", .{
+                prompt_len, bills_refusal.Mem.need(bill.needed, u), bills_refusal.Mem.have(bill.available, u), bills_refusal.Mem.have(bill.evictionCredit(), u), bills_refusal.Mem.have(live.bytes, u), live.requests,
+            });
+            return true;
+        }
+    };
+    if (bill.needed > bill.available) {
+        const u = bills_refusal.Mem.unitOf(bill.needed, bill.available +| bill.evictable);
+        log.warn("  prompt {d} tokens needs {f} (KV+working+margin) at prefill chunk {d}, {f} available + {f} reclaimable of {f} resident hot cache — rejecting\n", .{
+            prompt_len, bills_refusal.Mem.need(bill.needed, u), bill.chunk, bills_refusal.Mem.have(bill.available, u), bills_refusal.Mem.have(bill.evictionCredit(), u), bills_refusal.Mem.have(bill.evictable, u),
+        });
+        const refusal = bills.requestContextRefusal(config, prompt_len, max_tokens, kv, bill, .{ .ablated = ablated, .mtp_on = enable_mtp });
+        const msg = if (refusal) |r|
+            try bills.memoryContextRefusalMessage(allocator, r)
+        else
+            try bills.memoryRefusalMessage(allocator, prompt_len, max_tokens, fitting: {
+                const carries = config.admissionEvictsHotCache();
+                const Need = struct {
+                    config: *const model_mod.ModelConfig,
+                    model: ?*LoadedModel,
+                    prompt_ids: []const u32,
+                    kv_override: ?trunk.KVQuantConfig,
+                    unchunked_prefill: bool,
+                    enable_mtp: bool,
+                    ablated: bool,
+                    pub fn at(n: @This(), m: u32) u64 {
+                        return bills.prefillAdmissionBill(n.config, n.model, n.prompt_ids.len, m, n.kv_override, n.unchunked_prefill, n.prompt_ids, .{ .ablated = n.ablated, .mtp_on = n.enable_mtp }).needed;
+                    }
+                };
+                const need: Need = .{ .config = config, .model = model, .prompt_ids = prompt_ids, .kv_override = kv_override, .unchunked_prefill = unchunked_prefill, .enable_mtp = enable_mtp, .ablated = ablated };
+                break :fitting bills.fittingMaxTokensBy(max_tokens, if (carries) bill.available +| bill.evictionCredit() else bill.available, need);
+            }, bill, config.admissionEvictsHotCache());
+        defer allocator.free(msg);
+        http.countRejected();
+        if (is_anthropic) {
+            try http_conn.sendAnthropicError(allocator, stream, "invalid_request_error", msg, 400);
+        } else {
+            try http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", msg, 400);
+        }
+        return false;
+    }
+    return true;
+}
+
+// ── Tests ──
+
+const test_note = @import("test_note.zig");
+const fixtures = @import("billing/fixtures_test.zig");
+const ModelRegistry = model_registry_mod.ModelRegistry;
+
+test "requestSpecModes: MTP active when requested and loaded, disabled by constraint" {
+    const plain = sampler.SamplingParams{};
+    var r = requestSpecModes(true, true, plain);
+    try std.testing.expect(r.use_mtp and !r.use_drafter);
+    try std.testing.expectEqual(StreamMode.mtp, pickStreamMode(true, true, plain));
+    var dummy: decode_constraints.Constraint = .{ .grammar = undefined, .token_bytes = undefined, .mask_buf = &.{} };
+    r = requestSpecModes(true, true, .{ .constraint = &dummy });
+    try std.testing.expect(!r.use_mtp and !r.use_drafter);
+    r = requestSpecModes(true, false, plain);
+    try std.testing.expect(!r.use_mtp and !r.use_drafter);
+    try std.testing.expectEqual(StreamMode.regular, pickStreamMode(true, false, plain));
+}
+
+test "requestSpecModes: a repeat, presence or frequency penalty keeps MTP on" {
+    const presence = sampler.SamplingParams{ .presence_penalty = 1.5 };
+    const repeat = sampler.SamplingParams{ .repeat_penalty = 1.1 };
+    const frequency = sampler.SamplingParams{ .frequency_penalty = 0.5 };
+    for ([_]sampler.SamplingParams{ presence, repeat, frequency }) |sampling| {
+        var r = requestSpecModes(true, true, sampling);
+        try std.testing.expect(r.use_mtp and !r.use_drafter);
+        try std.testing.expectEqual(StreamMode.mtp, pickStreamMode(true, true, sampling));
+        r = requestSpecModes(false, false, sampling);
+        try std.testing.expect(!r.use_mtp and !r.use_drafter);
+    }
+}
+
+test "the bill prices the MTP head only for a request that runs it" {
+    try test_note.needArchs(&.{"qwen4"});
+    const t = std.testing;
+    const saved_force = runtime_state.shared().server_config.default_force_mtp;
+    defer runtime_state.shared().server_config.default_force_mtp = saved_force;
+    runtime_state.shared().server_config.default_force_mtp = false;
+    const plain = sampler.SamplingParams{};
+    try t.expect(requestBillsMtpHead(true, true, plain));
+    try t.expect(requestBillsMtpHead(true, true, .{ .presence_penalty = 1.5 }));
+    try t.expect(!requestBillsMtpHead(false, true, plain));
+    try t.expect(!requestBillsMtpHead(true, false, plain));
+    var cfg = fixtures.qwen4ExpOomConfig();
+    cfg.overrides.mtp = null;
+    const seq: u64 = 100_000;
+    const plain_bill = bills.prefillRequestTerms(&cfg, seq, 4096, 8, 4096, .{ .mtp_on = false });
+    const head = bills.prefillRequestTerms(&cfg, seq, 4096, 8, 4096, .{ .mtp_on = requestBillsMtpHead(true, true, plain) });
+    try t.expectEqual(@as(u64, 0), plain_bill.mtp_head_kv_bytes);
+    try t.expect(head.mtp_head_kv_bytes > 0);
+    try t.expect(head.state_bytes > plain_bill.state_bytes);
+    try t.expect(head.qsa_ring_bytes > plain_bill.qsa_ring_bytes);
+}
+
+test "getTimeoutNs computes correctly" {
+    const saved = runtime_state.shared().server_config.request_timeout_sec;
+    defer runtime_state.shared().server_config.request_timeout_sec = saved;
+
+    runtime_state.shared().server_config.request_timeout_sec = 0;
+    try std.testing.expectEqual(@as(u64, 0), getTimeoutNs());
+
+    runtime_state.shared().server_config.request_timeout_sec = 300;
+    try std.testing.expectEqual(@as(u64, 300) * std.time.ns_per_s, getTimeoutNs());
+}
+
+test "defaultEnableMtp: --mtp forces the native head on for MoE targets" {
+    const t = std.testing;
+    try t.expect(!defaultEnableMtp(false, false, false, false, false));
+    try t.expect(!defaultEnableMtp(false, true, true, false, false));
+    try t.expect(defaultEnableMtp(true, false, false, false, false));
+    try t.expect(defaultEnableMtp(true, false, true, false, false));
+    try t.expect(!defaultEnableMtp(true, true, false, false, false));
+    try t.expect(defaultEnableMtp(true, true, true, false, false));
+    try t.expect(defaultEnableMtp(true, true, false, true, false));
+    try t.expect(!defaultEnableMtp(false, true, false, true, false));
+    try t.expect(!defaultEnableMtpForStreaming(true, false, false, true, false, true));
+    try t.expect(defaultEnableMtpForStreaming(true, true, true, false, false, true));
+}
+
+test "defaultEnableMtp: a served MoE pack with its head loaded defaults ON; streaming keeps --mtp" {
+    const t = std.testing;
+    try t.expect(defaultEnableMtp(true, true, false, false, true));
+    try t.expect(!defaultEnableMtp(false, true, false, false, true));
+    try t.expect(!defaultEnableMtp(true, true, false, false, false));
+    try t.expect(!defaultEnableMtpForStreaming(true, true, false, false, true, true));
+    try t.expect(defaultEnableMtpForStreaming(true, true, true, false, true, true));
+    try t.expect(defaultEnableMtpForStreaming(true, true, false, false, true, false));
+    try t.expect(model_mod.isServedArch("qwen4_exp") and model_mod.isServedArch("deepseek_v41"));
+}
+
+test "admitMtpForCtx: the --max-mtp-ctx ceiling outranks the request's own flag" {
+    const saved = generate_mod.shared().max_mtp_ctx;
+    defer generate_mod.shared().max_mtp_ctx = saved;
+
+    generate_mod.shared().max_mtp_ctx = 0;
+    try std.testing.expect(admitMtpForCtx(true, 1_000_000));
+    try std.testing.expect(!admitMtpForCtx(false, 1));
+
+    generate_mod.shared().max_mtp_ctx = 4096;
+    try std.testing.expect(admitMtpForCtx(true, 4096));
+    try std.testing.expect(!admitMtpForCtx(true, 4097));
+
+    try std.testing.expect(!admitMtpForCtx(false, 1));
+}
+
+test "the concurrency verdict: a resident qwen4 batches, an exclusive model queues, another MoE interleaves" {
+    try test_note.needArchs(&.{"qwen4"});
+    const qwen4 = model_mod.ModelConfig{ .model_type = "qwen4_exp", .full_attention_interval = 4, .num_experts = 8, .num_experts_per_tok = 2 };
+    const moe = model_mod.ModelConfig{ .model_type = "qwen3_moe", .num_experts = 8, .num_experts_per_tok = 2 };
+    try std.testing.expectEqual(sched_policy.BatchVerdict.arch, batchVerdictOf(&moe, false));
+    try std.testing.expectEqual(sched_policy.BatchVerdict.exclusive, batchVerdictOf(&qwen4, true));
+    try std.testing.expectEqual(sched_policy.BatchVerdict.ok, batchVerdictOf(&qwen4, false));
+    try std.testing.expectEqual(sched_policy.BatchVerdict.arch, batchVerdictOf(null, false));
+    try std.testing.expectEqualStrings("batched decode off; concurrent requests interleave serially", concurrencyClause(.arch));
+    try std.testing.expectEqualStrings("batched decode off; concurrent requests queue, one at a time", concurrencyClause(.exclusive));
+    try std.testing.expectEqualStrings("batched decode on", concurrencyClause(.ok));
+}
+
+test "a request a non-Sushi bill refuses for its max_tokens names the max_tokens that fits, and that one is admitted" {
+    try test_note.needArchs(&.{"qwen4"});
+    const t = std.testing;
+    const a = t.allocator;
+    const saved_ctx = runtime_state.shared().server_config.max_context_size;
+    defer runtime_state.shared().server_config.max_context_size = saved_ctx;
+    const saved_mtp = runtime_state.shared().configured_mtp;
+    defer runtime_state.shared().configured_mtp = saved_mtp;
+    runtime_state.shared().server_config.max_context_size = 1_048_576;
+    runtime_state.shared().configured_mtp = null;
+    var cfg = fixtures.qwen4RequestTestConfig();
+    cfg.num_key_value_heads = 256;
+    try t.expect(!model_weights.usesSushiQuantMemoryBill(&cfg));
+    var prompt: [64]u32 = undefined;
+    for (&prompt, 0..) |*p, i| p.* = @intCast(i + 10);
+    var sv: [2]std.posix.fd_t = undefined;
+    try t.expect(std.c.socketpair(1, 1, 0, &sv) == 0);
+    defer _ = std.c.close(sv[1]);
+    var conn: http_conn.Conn = undefined;
+    http_conn.Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, t.io);
+    const admitted = try checkAttentionMemory(a, &conn, &prompt, 1_000_000, &cfg, null, false, null, false, false, null);
+    _ = std.c.close(sv[0]);
+    var buf: [8192]u8 = undefined;
+    const raw = http_conn.readAllFromPair(sv[1], &buf);
+    const body = raw[(std.mem.indexOf(u8, raw, "\r\n\r\n") orelse 0)..];
+    errdefer std.debug.print("the refusal (admitted {}): {s}\n", .{ admitted, body });
+    try t.expect(!admitted);
+    const key = "max_tokens ";
+    const at = std.mem.indexOf(u8, body, " fits: lower max_tokens to ") orelse return error.TestUnexpectedResult;
+    const start = std.mem.lastIndexOf(u8, body[0..at], key).? + key.len;
+    const fits = try std.fmt.parseInt(u32, body[start..at], 10);
+    try t.expect(fits > 0);
+    const bill = bills.prefillAdmissionBill(&cfg, null, prompt.len, fits, null, false, &prompt, .{});
+    try t.expect(bill.needed <= bill.available);
+}
+
+test "a request whose max_tokens alone does not fit is refused on the connection thread in the inference thread's words, with the max_tokens that fits" {
+    try test_note.needArchs(&.{"qwen4"});
+    const t = std.testing;
+    const a = t.allocator;
+    const saved_ctx = runtime_state.shared().server_config.max_context_size;
+    defer runtime_state.shared().server_config.max_context_size = saved_ctx;
+    const saved_mtp = runtime_state.shared().configured_mtp;
+    defer runtime_state.shared().configured_mtp = saved_mtp;
+    runtime_state.shared().server_config.max_context_size = 1_048_576;
+    runtime_state.shared().configured_mtp = null;
+    var cfg = fixtures.qwen4RequestTestConfig();
+    cfg.expert_layout = .trellis_k4;
+    cfg.num_key_value_heads = 256;
+    var prompt: [64]u32 = undefined;
+    for (&prompt, 0..) |*p, i| p.* = @intCast(i + 10);
+    const asked: u32 = 1_000_000;
+    var sv: [2]std.posix.fd_t = undefined;
+    try t.expect(std.c.socketpair(1, 1, 0, &sv) == 0);
+    defer _ = std.c.close(sv[1]);
+    var conn: http_conn.Conn = undefined;
+    http_conn.Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, t.io);
+    const admitted = try checkAttentionMemory(a, &conn, &prompt, asked, &cfg, null, false, null, false, false, null);
+    _ = std.c.close(sv[0]);
+    var buf: [8192]u8 = undefined;
+    const raw = http_conn.readAllFromPair(sv[1], &buf);
+    const body = raw[(std.mem.indexOf(u8, raw, "\r\n\r\n") orelse 0)..];
+    errdefer std.debug.print("the connection thread's refusal (admitted {}): {s}\n", .{ admitted, body });
+    try t.expect(!admitted);
+    try t.expect(std.mem.indexOf(u8, body, " does not fit in GPU memory: the request needs ") != null);
+    try t.expect(std.mem.indexOf(u8, body, " fits (asked 1000000); maximum context: ") != null);
+}
+
+test "admission: a prompt that fits once the running requests finish waits in the queue, and one that would not fit even then is refused in today's words" {
+    try test_note.needArchs(&.{"qwen4"});
+    const t = std.testing;
+    const a = t.allocator;
+    const saved_ctx = runtime_state.shared().server_config.max_context_size;
+    defer runtime_state.shared().server_config.max_context_size = saved_ctx;
+    runtime_state.shared().server_config.max_context_size = 1_048_576;
+    var cfg = fixtures.qwen4RequestTestConfig();
+    cfg.expert_layout = .trellis_k4;
+    cfg.num_key_value_heads = 256;
+    var prompt: [64]u32 = undefined;
+    for (&prompt, 0..) |*p, i| p.* = @intCast(i + 10);
+
+    const reg = try ModelRegistry.init(a, t.io, null, 1, 0, null);
+    defer reg.deinit();
+    var sch = scheduler_mod.submitTestScheduler(a, 8);
+    sch.registry = reg;
+    sch.mtp = null;
+    sch.digest_mu = .init;
+    const prev_sch = server_state.shared().global_scheduler;
+    defer server_state.shared().global_scheduler = prev_sch;
+    server_state.shared().global_scheduler = &sch;
+
+    const gib: u64 = 1 << 30;
+    const Need = struct {
+        cfg: *const model_mod.ModelConfig,
+        prompt: []const u32,
+        pub fn at(n: @This(), m: u32) u64 {
+            return bills.prefillAdmissionBill(n.cfg, null, n.prompt.len, m, null, false, n.prompt, .{}).needed;
+        }
+    };
+    const free = bills.prefillAdmissionBill(&cfg, null, prompt.len, 0, null, false, &prompt, .{}).available;
+    const asked = bills.fittingMaxTokensBy(1_000_000, free + 8 * gib, Need{ .cfg = &cfg, .prompt = &prompt }) + 1;
+    const bill = bills.prefillAdmissionBill(&cfg, null, prompt.len, asked, null, false, &prompt, .{});
+    if (bill.needed < bill.available + 6 * gib) return error.ReplyNotPastFreeMemory;
+    const gap = bill.needed - bill.available;
+    const Case = struct { held: u64, admitted: bool };
+    for ([_]Case{ .{ .held = gap + 4 * gib, .admitted = true }, .{ .held = gap - 4 * gib, .admitted = false } }) |c| {
+        sch.live_hold = .{ .requests = 1, .bytes = c.held };
+        var sv: [2]std.posix.fd_t = undefined;
+        try t.expect(std.c.socketpair(1, 1, 0, &sv) == 0);
+        defer _ = std.c.close(sv[1]);
+        var conn: http_conn.Conn = undefined;
+        http_conn.Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, t.io);
+        const admitted = try checkAttentionMemory(a, &conn, &prompt, asked, &cfg, null, false, null, false, false, null);
+        _ = std.c.close(sv[0]);
+        var buf: [8192]u8 = undefined;
+        const raw = http_conn.readAllFromPair(sv[1], &buf);
+        errdefer std.debug.print("held {d} MB past a {d} MB gap: admitted {}, answered {s}\n", .{ c.held >> 20, gap >> 20, admitted, raw });
+        try t.expectEqual(c.admitted, admitted);
+        if (c.admitted) {
+            try t.expectEqual(@as(usize, 0), raw.len);
+        } else {
+            try t.expect(std.mem.indexOf(u8, raw, " does not fit in GPU memory: the request needs ") != null);
+        }
+    }
+}
+
+test "a request naming another kv_quant than a load on the ledger serves is refused in one text that names the width the load serves" {
+    try test_note.needArchs(&.{"qwen4"});
+    const t = std.testing;
+    const Case = struct { own: trunk.KVQuantConfig, asked: trunk.KVQuantConfig, serves: []const u8 };
+    const cases = [_]Case{
+        .{ .own = trunk.KVQuantConfig.affine(8), .asked = trunk.KVQuantConfig.dense, .serves = "serves only kv_quant affine8" },
+        .{ .own = trunk.KVQuantConfig.affine(8), .asked = trunk.KVQuantConfig.affine(4), .serves = "serves only kv_quant affine8" },
+        .{ .own = trunk.KVQuantConfig.dense, .asked = trunk.KVQuantConfig.affine(8), .serves = "serves only kv_quant off" },
+    };
+    for (cases) |c| {
+        var l: @import("billing/ledger.zig").Ledger = .{};
+        var cfg = model_mod.ModelConfig{ .model_type = "qwen4_exp", .overrides = .{ .kv_quant = c.own } };
+        cfg.static_ledger = &l;
+        var sv: [2]std.posix.fd_t = undefined;
+        try t.expect(std.c.socketpair(1, 1, 0, &sv) == 0);
+        defer _ = std.c.close(sv[1]);
+        var conn: http_conn.Conn = undefined;
+        http_conn.Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, t.io);
+        const admitted = try checkAttentionMemory(t.allocator, &conn, &.{ 1, 2, 3 }, 8, &cfg, null, false, c.asked, false, false, null);
+        _ = std.c.close(sv[0]);
+        var buf: [4096]u8 = undefined;
+        const raw = http_conn.readAllFromPair(sv[1], &buf);
+        errdefer std.debug.print("own {s} asked {s} (admitted {}): {s}\n", .{ c.own.wireName(), c.asked.wireName(), admitted, raw });
+        try t.expect(!admitted);
+        try t.expect(std.mem.startsWith(u8, raw, "HTTP/1.1 400"));
+        try t.expect(std.mem.indexOf(u8, raw, c.serves) != null);
+    }
+}
+
+test "a kv_quant the arch refuses ends a Responses WebSocket turn in its error frame" {
+    if (!fixtures.archBuilt("mistral5")) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const Frames = struct {
+        out: std.ArrayList(u8) = .empty,
+        fn record(impl: *anyopaque, data: []const u8) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(impl));
+            try self.out.appendSlice(std.testing.allocator, data);
+        }
+    };
+    var frames = Frames{};
+    defer frames.out.deinit(a);
+    var bridge: http_conn.WsBridge = .{ .impl = &frames, .sendTextFn = &Frames.record };
+    var conn: http_conn.Conn = undefined;
+    conn.wire_mode = .{ .ws = &bridge };
+    const cfg: model_mod.ModelConfig = .{ .model_type = "mistral5" };
+    try std.testing.expect(!try checkAttentionMemory(a, &conn, &.{ 1, 2, 3 }, 8, &cfg, null, false, .{ .scheme = .affine, .bits = 2, .group_size = 64 }, false, false, null));
+    try std.testing.expect(std.mem.startsWith(u8, frames.out.items, "{\"type\":\"error\",\"status\":400,"));
+}
+
+test "off-ledger checkAttentionMemory refuses oversized deferred_media with HTTP 400 before streaming begins" {
+    const t = std.testing;
+    const a = t.allocator;
+    const GiB: u64 = 1 << 30;
+    const gpu_mem = @import("gpu_mem.zig");
+    const bills_machine = @import("billing/machine.zig");
+    const status = @import("status.zig");
+    const chat_mod = @import("text_chat.zig").chat;
+
+    const saved_active = gpu_mem.shared().active_bytes_override;
+    const saved_cache = gpu_mem.shared().cache_bytes_override;
+    const saved_ceil = bills_machine.staticCeilingOverride().*;
+    const saved_wired = bills_machine.wiredLimitMbOverride().*;
+    const saved_avail = status.shared().available_mem_override;
+    defer {
+        gpu_mem.shared().active_bytes_override = saved_active;
+        gpu_mem.shared().cache_bytes_override = saved_cache;
+        bills_machine.staticCeilingOverride().* = saved_ceil;
+        bills_machine.wiredLimitMbOverride().* = saved_wired;
+        status.shared().available_mem_override = saved_avail;
+    }
+
+    var cfg = model_mod.ModelConfig{
+        .model_type = "qwen4_exp",
+        .num_hidden_layers = 4,
+        .hidden_size = 2048,
+        .intermediate_size = 4096,
+        .intermediate_size_declared = true,
+        .num_attention_heads = 16,
+        .num_key_value_heads = 4,
+        .head_dim = 128,
+        .max_position_embeddings = 32768,
+        .has_vision = true,
+        .qwen_vision = true,
+        .qv_heads = 16,
+        .qv_head_dim = 72,
+        .qv_hidden = 1152,
+        .qv_intermediate = 4304,
+        .qv_out_hidden = 2048,
+        .qv_patch = 16,
+        .qv_temporal_patch = 2,
+        .qv_merge = 2,
+    };
+    try t.expect(cfg.static_ledger == null);
+
+    const MiB: u64 = 1 << 20;
+    gpu_mem.shared().active_bytes_override = 10 * GiB;
+    gpu_mem.shared().cache_bytes_override = 0;
+    bills_machine.staticCeilingOverride().* = 10 * GiB + 32 * MiB;
+    bills_machine.wiredLimitMbOverride().* = 0;
+    status.shared().available_mem_override = 32 * MiB;
+
+    const img = [_]chat_mod.ImageData{.{ .pixels = &.{}, .width = 1536, .height = 1536, .grid_h = 96, .grid_w = 96, .undecoded = true }};
+    const blocks = [_]vision_queue.MediaBlock{.{ .kind = .image, .rows = 2304 }};
+    const deferred = vision_queue.DeferredMedia{
+        .allocator = a,
+        .images = &img,
+        .videos = &.{},
+        .blocks = &blocks,
+    };
+
+    var prompt: [256]u32 = @splat(1);
+    for ([_]bool{ false, true }) |is_anthropic| {
+        var wire: http_conn.TestWire = undefined;
+        try wire.init();
+        defer wire.deinit();
+        const admitted = try checkAttentionMemory(a, &wire.conn, &prompt, 64, &cfg, null, is_anthropic, null, false, false, &deferred);
+        try t.expect(!admitted);
+        var buf: [4096]u8 = undefined;
+        const raw = wire.read(&buf);
+        try t.expect(std.mem.startsWith(u8, raw, "HTTP/1.1 400 "));
+        try t.expect(std.mem.indexOf(u8, raw, "GPU memory to encode") != null);
+    }
+
+    // Raising headroom past visionEncodeBill lets the request admit cleanly.
+    bills_machine.staticCeilingOverride().* = 32 * GiB;
+    status.shared().available_mem_override = 22 * GiB;
+    var wire_ok: http_conn.TestWire = undefined;
+    try wire_ok.init();
+    defer wire_ok.deinit();
+    try t.expect(try checkAttentionMemory(a, &wire_ok.conn, &prompt, 64, &cfg, null, false, null, false, false, &deferred));
+}
+
+test "currentGpuMemoryCeiling and off-ledger checkAttentionMemory treat unread available_mem == 0 as unknown working_set" {
+    const t = std.testing;
+    const a = t.allocator;
+    const GiB: u64 = 1 << 30;
+    const gpu_mem = @import("gpu_mem.zig");
+    const bills_machine = @import("billing/machine.zig");
+    const status = @import("status.zig");
+
+    const saved_active = gpu_mem.shared().active_bytes_override;
+    const saved_cache = gpu_mem.shared().cache_bytes_override;
+    const saved_ceil = bills_machine.staticCeilingOverride().*;
+    const saved_wired = bills_machine.wiredLimitMbOverride().*;
+    const saved_avail = status.shared().available_mem_override;
+    defer {
+        gpu_mem.shared().active_bytes_override = saved_active;
+        gpu_mem.shared().cache_bytes_override = saved_cache;
+        bills_machine.staticCeilingOverride().* = saved_ceil;
+        bills_machine.wiredLimitMbOverride().* = saved_wired;
+        status.shared().available_mem_override = saved_avail;
+    }
+
+    var cfg = model_mod.ModelConfig{
+        .model_type = "not_a_served_arch",
+        .num_hidden_layers = 4,
+        .hidden_size = 2048,
+        .intermediate_size = 4096,
+        .intermediate_size_declared = true,
+        .num_attention_heads = 16,
+        .num_key_value_heads = 4,
+        .head_dim = 128,
+        .max_position_embeddings = 32768,
+    };
+
+    gpu_mem.shared().active_bytes_override = 16 * GiB;
+    gpu_mem.shared().cache_bytes_override = 0;
+    bills_machine.staticCeilingOverride().* = 96 * GiB;
+    bills_machine.wiredLimitMbOverride().* = 0;
+    status.shared().available_mem_override = 0;
+
+    try t.expectEqual(@as(u64, 96 * GiB), bills_machine.currentGpuMemoryCeiling(16 * GiB));
+    var wire: http_conn.TestWire = undefined;
+    try wire.init();
+    defer wire.deinit();
+    const prompt = [_]u32{ 1, 2, 3, 4 };
+    try t.expect(try checkAttentionMemory(a, &wire.conn, &prompt, 16, &cfg, null, false, null, false, false, null));
+}
+
+test "request admission: kvOverrideRefusal accepts null override and checks explicit overrides against ledger" {
+    const t = std.testing;
+    const ledger = @import("billing/ledger.zig");
+    const launch_state = @import("runtime_state.zig");
+    const saved_kv = launch_state.shared().configured_kv_quant;
+    defer launch_state.shared().configured_kv_quant = saved_kv;
+    launch_state.shared().configured_kv_quant = null;
+
+    var l: ledger.Ledger = .{};
+    var cfg = model_mod.ModelConfig{ .model_type = "not_a_served_arch", .static_ledger = &l };
+    var buf: [384]u8 = undefined;
+
+    try t.expect(try kvOverrideRefusal(&buf, &cfg, null) == null);
+    try t.expect(try kvOverrideRefusal(&buf, &cfg, bills_policy.configuredKvQuantFor(&cfg)) == null);
+    try t.expect(try kvOverrideRefusal(&buf, &cfg, .dense) != null);
+    try t.expect(try kvOverrideRefusal(&buf, &cfg, trunk.KVQuantConfig.affine(4)) != null);
+}

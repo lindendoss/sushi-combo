@@ -1,0 +1,925 @@
+//! The process globals of the server: what `main.zig` and the settings API set at launch and the handlers, bills and the
+//! scheduler read. Written before `serve` accepts a connection unless a field says otherwise.
+const std = @import("std");
+const io_util = @import("io_util.zig");
+const shared_cell = @import("shared_cell.zig");
+const runtime_state = @import("runtime_state.zig");
+const model_settings = @import("model_settings.zig");
+const scheduler_mod = @import("scheduler/state.zig");
+const model_registry_mod = @import("model_registry.zig");
+const vision_queue = @import("media_state.zig");
+const model_mod = @import("model.zig");
+const expectError = @import("test_expect.zig").expectError;
+
+const ModelRegistry = model_registry_mod.ModelRegistry;
+
+// Re-export pure types/constants/functions from `runtime_state.zig` for host callers;
+// mutable `pub var`s live exclusively in `runtime_state.zig`.
+pub const default_host = runtime_state.default_host;
+pub const ServerConfig = runtime_state.ServerConfig;
+pub const ensureShutdownWake = runtime_state.ensureShutdownWake;
+pub const shutdownWakeReadFd = runtime_state.shutdownWakeReadFd;
+pub const wakeShutdown = runtime_state.wakeShutdown;
+pub const requestShutdown = runtime_state.requestShutdown;
+pub const drainShutdownWakeIfNotRequested = runtime_state.drainShutdownWakeIfNotRequested;
+pub const PREFIX_CACHE_MEM_DEFAULT = runtime_state.PREFIX_CACHE_MEM_DEFAULT;
+pub const setServerDiskCacheGb = runtime_state.setServerDiskCacheGb;
+pub const serverDiskCacheGb = runtime_state.serverDiskCacheGb;
+pub const setServerRamCacheTenths = runtime_state.setServerRamCacheTenths;
+pub const serverRamCacheTenths = runtime_state.serverRamCacheTenths;
+pub const SSM_CHECKPOINT_STRIDE_DEFAULT = runtime_state.SSM_CHECKPOINT_STRIDE_DEFAULT;
+pub const setMaxConcurrentFile = runtime_state.setMaxConcurrentFile;
+pub const maxConcurrentFile = runtime_state.maxConcurrentFile;
+pub const setBanScriptFile = runtime_state.setBanScriptFile;
+pub const banScriptFile = runtime_state.banScriptFile;
+pub const activeBanScript = runtime_state.activeBanScript;
+pub const setKvOffloadFile = runtime_state.setKvOffloadFile;
+pub const kvOffloadFile = runtime_state.kvOffloadFile;
+pub const setKvOffloadDirFile = runtime_state.setKvOffloadDirFile;
+pub const kvOffloadDirFile = runtime_state.kvOffloadDirFile;
+pub const activeKvOffloadMode = runtime_state.activeKvOffloadMode;
+pub const kvOffloadRamOverrideBytes = runtime_state.kvOffloadRamOverrideBytes;
+pub const activeKvOffloadRamTenths = runtime_state.activeKvOffloadRamTenths;
+pub const activeKvOffloadDir = runtime_state.activeKvOffloadDir;
+pub const activeKvOffloadConfig = runtime_state.activeKvOffloadConfig;
+pub const WIRED_LIMIT_MARGIN_BYTES = runtime_state.WIRED_LIMIT_MARGIN_BYTES;
+pub const STATIC_WIRED_LIMIT_MARGIN_BYTES = runtime_state.STATIC_WIRED_LIMIT_MARGIN_BYTES;
+pub const setWiredMarginFile = runtime_state.setWiredMarginFile;
+pub const wiredMarginBytes = runtime_state.wiredMarginBytes;
+pub const staticWiredMarginBytes = runtime_state.staticWiredMarginBytes;
+
+pub fn liveSchedulerLaunch(out: *runtime_state.LiveSchedulerLaunch) callconv(.c) bool {
+    const sch = shared().global_scheduler orelse return false;
+    out.* = .{ .mtp = sch.mtp, .kv_quant = sch.kv_quant, .io = sch.io };
+    return true;
+}
+
+pub fn otherReadyArenaHoldsShared(cfg_ptr: *const anyopaque) callconv(.c) bool {
+    const config: *const model_mod.ModelConfig = @ptrCast(@alignCast(cfg_ptr));
+    if (shared().global_registry) |reg| {
+        if (reg.mutex.tryLock()) {
+            defer reg.mutex.unlock(reg.io);
+            var it = reg.entries.valueIterator();
+            while (it.next()) |ep| {
+                const e = ep.*;
+                if (e.state != .ready) continue;
+                const ec = e.config orelse continue;
+                if (ec == config) continue;
+                if (config.static_ledger != null and ec.static_ledger == config.static_ledger) continue;
+                return true;
+            }
+        } else {
+            return true;
+        }
+    }
+    return false;
+}
+
+pub fn offLedgerResidentBytes() callconv(.c) u64 {
+    const reg = shared().global_registry orelse return 0;
+    return reg.off_ledger_resident_bytes.load(.acquire);
+}
+
+const board_unset_u8: u8 = std.math.maxInt(u8);
+const board_unset_u16: u16 = std.math.maxInt(u16);
+
+/// Process-wide server state shared across `host_http.o`, `host_cli_ops.o`, `mcp.o`, and `server_api.o` via `shared_cell.Shared`.
+pub const SharedState = struct {
+    /// Contended cross-connection completion ID counter isolated from read-mostly server globals.
+    completion_id_counter: std.atomic.Value(i64) align(std.atomic.cache_line) = .init(0),
+    /// The cap in bytes on an HTTP request and a WebSocket message. The settings API changes it while serving; each reads it once.
+    max_request_bytes: std.atomic.Value(usize) align(std.atomic.cache_line) = .init(@as(usize, model_settings.default_max_request_mb) << 20),
+    /// `server.continue_after_thought`: a reply whose turn ends inside its thought is continued once after its closed think
+    /// block. The settings API changes it while serving; each request reads it once, at its turn's end.
+    continue_after_thought: std.atomic.Value(bool) = .init(true),
+    /// Continuous-batching scheduler (always non-null in serve mode).
+    global_scheduler: ?*scheduler_mod.Scheduler = null,
+    /// Model registry (always non-null in serve mode).
+    global_registry: ?*ModelRegistry = null,
+    /// Type-erased `*mcp_http_server.HttpMcpServer` published by `cli_serve.prepareServeEnv` when `--mcp-port` is active.
+    global_mcp_server_ptr: std.atomic.Value(?*anyopaque) = .init(null),
+    /// Effective active workspace root of the running MCP listener (read-only after startup).
+    mcp_root: ?[]const u8 = null,
+    /// True when `--mcp-root` was explicitly passed on the CLI, locking `server.board.workspace_root`.
+    mcp_root_locked: bool = false,
+    /// Optional `--fast-model <id>` launch flag; outranks `server.board.fast_model` when set.
+    fast_model_flag: ?[]const u8 = null,
+    board_enabled_file: std.atomic.Value(u8) = .init(board_unset_u8),
+    board_compact_pct_file: std.atomic.Value(u8) = .init(board_unset_u8),
+    board_max_turns_file: std.atomic.Value(u16) = .init(board_unset_u16),
+    board_access_file: std.atomic.Value(u8) = .init(board_unset_u8),
+    board_fast_model_mu: std.Io.Mutex = .init,
+    board_fast_model_buf: [@import("flag_value.zig").MAX_FAST_MODEL_BYTES]u8 = undefined,
+    board_fast_model_len: usize = 0,
+    http_awaiting_readers: std.atomic.Value(u32) = .init(0),
+    /// Optional global API key (`--api-key`). Loopback is exempt unless `g_api_key_strict`.
+    g_api_key: ?[]const u8 = null,
+    /// `--api-key-strict`: drop the loopback exemption for `--api-key` (`--admin-key` always enforces on loopback).
+    g_api_key_strict: bool = false,
+    /// Optional admin-only key (`--admin-key` / `--admin-key-env`).
+    g_admin_key: ?[]const u8 = null,
+    /// The bind `serve` listens on; `/v1/update` and `/v1/tools` check the page's Origin against it.
+    listen_host: []const u8 = default_host,
+    listen_port: u16 = default_port,
+    own_local_host_state: std.atomic.Value(u8) = .init(0),
+    own_local_host_buf: [128]u8 = undefined,
+    own_local_host_len: usize = 0,
+    /// Explicit `--mcp-root <dir>` CLI flag value (null when not passed on the command line).
+    mcp_root_flag: ?[]const u8 = null,
+    /// `--edit on|off`: whether a new chat on the page starts with its write tools on.
+    g_web_edit: bool = false,
+    /// Process-wide gauge sampler gate: started by `server.zig`, poked by `scheduler.zig` on work wake.
+    gauge_sampler: GaugeSampler = .{},
+};
+
+pub const state_cell = shared_cell.SharedOwned(.host, SharedState, "server_state", .{});
+pub inline fn shared() *SharedState {
+    return state_cell.get();
+}
+
+pub fn globalMcpServer(comptime T: type) ?*T {
+    const p = shared().global_mcp_server_ptr.load(.acquire) orelse return null;
+    return @ptrCast(@alignCast(p));
+}
+
+pub fn setGlobalMcpServer(ptr: ?*anyopaque) void {
+    shared().global_mcp_server_ptr.store(ptr, .release);
+}
+
+pub fn boardActive() bool {
+    return shared().global_mcp_server_ptr.load(.acquire) != null;
+}
+
+pub fn setMaxRequestMb(value: ?u32) void {
+    shared().max_request_bytes.store(@as(usize, value orelse model_settings.default_max_request_mb) << 20, .monotonic);
+}
+
+pub fn setContinueAfterThought(on: bool) void {
+    shared().continue_after_thought.store(on, .monotonic);
+}
+
+pub fn continueAfterThought() bool {
+    return shared().continue_after_thought.load(.monotonic);
+}
+
+pub const default_port: u16 = @import("default_port.zig").port;
+
+/// Normalizes a raw host name (from `gethostname`) into this machine's lowercase
+/// mDNS `.local` name (e.g. `"MSMAX"` or `"msmax.local"` or `"msmax.lan"` ->
+/// `"msmax.local"`). Returns null for empty, invalid, numeric-only, or `localhost`
+/// names so wildcard cross-origin checks never match bogus hostnames.
+pub fn normalizeOwnLocalHost(raw: []const u8, buf: []u8) ?[]const u8 {
+    var s = std.mem.trim(u8, raw, " \t\r\n");
+    if (s.len > 0 and s[s.len - 1] == '.') s = s[0 .. s.len - 1];
+    if (s.len == 0) return null;
+    const base = if (std.ascii.endsWithIgnoreCase(s, ".local"))
+        s[0 .. s.len - ".local".len]
+    else if (std.mem.indexOfScalar(u8, s, '.')) |dot|
+        s[0..dot]
+    else
+        s;
+    if (base.len == 0 or base.len > 63) return null;
+    if (!std.ascii.isAlphanumeric(base[0]) or !std.ascii.isAlphanumeric(base[base.len - 1])) return null;
+    var all_digits = true;
+    for (base) |c| {
+        if (!std.ascii.isAlphanumeric(c) and c != '-') return null;
+        if (!std.ascii.isDigit(c)) all_digits = false;
+    }
+    if (all_digits) return null;
+    if (std.ascii.eqlIgnoreCase(base, "localhost")) return null;
+    const suffix = ".local";
+    if (buf.len < base.len + suffix.len) return null;
+    for (base, 0..) |c, i| buf[i] = std.ascii.toLower(c);
+    @memcpy(buf[base.len .. base.len + suffix.len], suffix);
+    return buf[0 .. base.len + suffix.len];
+}
+
+/// This Mac's own mDNS `.local` hostname (e.g. `"msmax.local"`), resolved once via
+/// `posix.gethostname` without blocking or shelling out. Null if unavailable.
+pub fn ownLocalHost() ?[]const u8 {
+    const st = shared();
+    while (true) {
+        switch (st.own_local_host_state.load(.acquire)) {
+            2 => return if (st.own_local_host_len > 0) st.own_local_host_buf[0..st.own_local_host_len] else null,
+            1 => std.atomic.spinLoopHint(),
+            else => {
+                if (st.own_local_host_state.cmpxchgStrong(0, 1, .acq_rel, .acquire) != null) continue;
+                var raw_buf: [std.posix.HOST_NAME_MAX]u8 = @splat(0);
+                if (std.posix.gethostname(&raw_buf)) |raw| {
+                    if (normalizeOwnLocalHost(raw, &st.own_local_host_buf)) |norm| {
+                        st.own_local_host_len = norm.len;
+                    } else {
+                        st.own_local_host_len = 0;
+                    }
+                } else |_| {
+                    st.own_local_host_len = 0;
+                }
+                st.own_local_host_state.store(2, .release);
+                return if (st.own_local_host_len > 0) st.own_local_host_buf[0..st.own_local_host_len] else null;
+            },
+        }
+    }
+}
+
+pub fn setBoardEnabled(on: ?bool) void {
+    shared().board_enabled_file.store(if (on) |v| @intFromBool(v) else board_unset_u8, .monotonic);
+}
+
+/// True when the MCP Board listener is running in this process (`boardActive()`),
+/// or when no listener is bound yet, reflects persisted `server.board.enabled`.
+pub fn boardEnabled() bool {
+    if (boardActive()) return true;
+    const v = shared().board_enabled_file.load(.monotonic);
+    return if (v == board_unset_u8) model_settings.default_board_enabled else v != 0;
+}
+
+pub fn setBoardDefaultCompactPct(pct: ?u8) void {
+    shared().board_compact_pct_file.store(pct orelse board_unset_u8, .monotonic);
+}
+
+pub fn boardDefaultCompactPct() u8 {
+    const v = shared().board_compact_pct_file.load(.monotonic);
+    return if (v == board_unset_u8) model_settings.default_board_compact_pct else v;
+}
+
+pub fn setBoardDefaultMaxTurns(turns: ?u16) void {
+    shared().board_max_turns_file.store(turns orelse board_unset_u16, .monotonic);
+}
+
+pub fn boardDefaultMaxTurns() u16 {
+    const v = shared().board_max_turns_file.load(.monotonic);
+    return if (v == board_unset_u16) model_settings.default_board_max_turns else v;
+}
+
+pub const default_thinking_watchdog_chars = @import("mcp_types.zig").default_thinking_watchdog_chars;
+
+pub fn setBoardThinkingWatchdogChars(chars: ?usize) void {
+    const val = chars orelse default_thinking_watchdog_chars;
+    @import("mcp_types.zig").thinking_watchdog_cell.get().store(val, .monotonic);
+    runtime_state.shared().thinking_watchdog_chars.store(val, .monotonic);
+}
+
+pub fn boardThinkingWatchdogChars() usize {
+    return @import("mcp_types.zig").thinking_watchdog_cell.get().load(.monotonic);
+}
+
+pub fn setBoardDefaultAccess(access: ?model_settings.BoardAccess) void {
+    shared().board_access_file.store(if (access) |a| @backingInt(a) else board_unset_u8, .monotonic);
+}
+
+pub fn boardDefaultAccess() model_settings.BoardAccess {
+    const v = shared().board_access_file.load(.monotonic);
+    return if (v == @backingInt(model_settings.BoardAccess.full_access)) .full_access else .read_only;
+}
+
+pub fn setBoardFastModelFile(io: std.Io, id: ?[]const u8) void {
+    const st = shared();
+    st.board_fast_model_mu.lockUncancelable(io);
+    defer st.board_fast_model_mu.unlock(io);
+    if (id) |s| {
+        const n = @min(s.len, st.board_fast_model_buf.len);
+        @memcpy(st.board_fast_model_buf[0..n], s[0..n]);
+        st.board_fast_model_len = n;
+    } else {
+        st.board_fast_model_len = 0;
+    }
+}
+
+pub fn boardFastModelFile(io: std.Io, out_buf: *[@import("flag_value.zig").MAX_FAST_MODEL_BYTES]u8) ?[]const u8 {
+    const st = shared();
+    st.board_fast_model_mu.lockUncancelable(io);
+    defer st.board_fast_model_mu.unlock(io);
+    if (st.board_fast_model_len == 0) return null;
+    @memcpy(out_buf[0..st.board_fast_model_len], st.board_fast_model_buf[0..st.board_fast_model_len]);
+    return out_buf[0..st.board_fast_model_len];
+}
+
+/// Effective configured fast model ID (`--fast-model` launch flag > `server.board.fast_model`), or null if unset.
+pub fn configuredFastModel(io: std.Io, out_buf: *[@import("flag_value.zig").MAX_FAST_MODEL_BYTES]u8) ?[]const u8 {
+    if (shared().fast_model_flag) |f| if (f.len > 0) return f;
+    return boardFastModelFile(io, out_buf);
+}
+
+pub fn applyBoardSettings(io: std.Io, board: model_settings.Board) void {
+    setBoardEnabled(board.enabled);
+    setBoardFastModelFile(io, board.fast_model);
+    setBoardDefaultCompactPct(board.default_compact_pct);
+    setBoardDefaultMaxTurns(board.default_max_turns);
+    setBoardThinkingWatchdogChars(board.thinking_watchdog_chars);
+    setBoardDefaultAccess(board.default_access);
+}
+
+/// Numeric slot diagnostics cross to error mapping only on this connection's thread.
+pub const SlotRefusals = struct {
+    memory_context: ?model_registry_mod.MemoryContextRefusal = null,
+    media: ?vision_queue.MediaRefusal = null,
+    forward: ?@import("forward_refusal.zig").Text = null,
+};
+pub const refusal_tls = shared_cell.SharedThreadLocalOwned(.host, SlotRefusals, "server_state_refusal", .{});
+pub inline fn slotRefusals() *SlotRefusals {
+    return refusal_tls.get();
+}
+
+/// Pure cadence policy for the background gauge sampler: 2 s ticks while work or scrapes are active,
+/// parking at 0 wakeups/s once idle and unscraped.
+pub const GaugeSamplerPolicy = struct {
+    pub const interval_ms: i64 = 2_000;
+    pub const work_cooldown_ms: i64 = 10_000;
+    pub const scrape_window_ms: i64 = 15_000;
+    pub const clock_reset_gap_ms: i64 = 10_000;
+
+    /// Next sleep duration in ms, or null to park indefinitely until work, scrape, or stop wakes the thread.
+    pub fn nextWaitMs(work_active: bool, now_ms: i64, last_work_ms: ?i64, last_scrape_ms: ?i64) ?i64 {
+        if (work_active) return interval_ms;
+        if (last_work_ms) |t| if (now_ms - t < work_cooldown_ms) return interval_ms;
+        if (last_scrape_ms) |t| if (now_ms - t < scrape_window_ms) return interval_ms;
+        return null;
+    }
+
+    /// True when the gap since the previous sample is wide enough that an IOReport delta would average
+    /// stale GPU residency across an idle park.
+    pub fn shouldResetClockBaseline(now_ms: i64, last_sample_ms: ?i64) bool {
+        const prev = last_sample_ms orelse return false;
+        return now_ms - prev > clock_reset_gap_ms;
+    }
+};
+
+/// Lifecycle gate and wake channel for the background gauge sampler thread: starts at most once per `serve()` run
+/// (`--metrics` at boot or `POST /metrics/enable`), parks on a condition variable when idle, refreshes synchronously
+/// on a stale scrape, joins and closes on `stop()`, and re-arms on `reset()` for a subsequent `serve()`.
+pub const GaugeSampler = struct {
+    pub const idle: u8 = 0;
+    pub const spawning: u8 = 1;
+    pub const running: u8 = 2;
+    pub const stopping: u8 = 3;
+    pub const closed: u8 = 4;
+
+    const never_ms: i64 = std.math.minInt(i64);
+
+    state: std.atomic.Value(u8) = .init(idle),
+    thread: std.Thread = undefined,
+    stop_flag: std.atomic.Value(bool) = .init(false),
+    mu: std.Io.Mutex = .init,
+    cond: std.Io.Condition = .init,
+    done_cond: std.Io.Condition = .init,
+    io: ?std.Io = null,
+    parked: std.atomic.Value(bool) = .init(false),
+    activity_seq: std.atomic.Value(u64) = .init(0),
+    scrape_seq: std.atomic.Value(u64) = .init(0),
+    wake_seq: u64 = 0,
+    sample_seq: u64 = 0,
+    last_scrape_ms: std.atomic.Value(i64) = .init(never_ms),
+    last_sample_ms: std.atomic.Value(i64) = .init(never_ms),
+
+    /// Re-arms the gate for a fresh `serve()` run once any prior run has finished `stop()`.
+    pub fn reset(self: *GaugeSampler) void {
+        const cur = self.state.load(.acquire);
+        std.debug.assert(cur == idle or cur == closed);
+        self.stop_flag.store(false, .monotonic);
+        self.parked.store(false, .monotonic);
+        self.activity_seq.store(0, .monotonic);
+        self.scrape_seq.store(0, .monotonic);
+        self.wake_seq = 0;
+        self.sample_seq = 0;
+        self.last_scrape_ms.store(never_ms, .monotonic);
+        self.last_sample_ms.store(never_ms, .monotonic);
+        self.io = null;
+        self.state.store(idle, .release);
+    }
+
+    /// Spawns `comptime run(ctx, self)` once while in `idle`. A no-op once already
+    /// spawning, running, stopping, or closed.
+    pub fn start(self: *GaugeSampler, io: std.Io, comptime run: anytype, ctx: anytype) !void {
+        if (self.state.cmpxchgStrong(idle, spawning, .acq_rel, .monotonic) != null) return;
+        if (self.stop_flag.load(.acquire)) {
+            self.state.store(closed, .release);
+            return;
+        }
+        self.io = io;
+        self.thread = std.Thread.spawn(.{}, run, .{ ctx, self }) catch |err| {
+            self.io = null;
+            self.state.store(if (self.stop_flag.load(.acquire)) closed else idle, .release);
+            return err;
+        };
+        self.state.store(running, .release);
+    }
+
+    /// Signals any running thread to exit, wakes it immediately, joins it once, and closes the gate so
+    /// late `POST /metrics/enable` calls during shutdown cannot spawn a thread against a freed scheduler.
+    pub fn stop(self: *GaugeSampler) void {
+        self.stop_flag.store(true, .release);
+        while (true) switch (self.state.load(.acquire)) {
+            idle => if (self.state.cmpxchgStrong(idle, closed, .acq_rel, .monotonic) == null) return,
+            spawning, stopping => std.atomic.spinLoopHint(),
+            running => if (self.state.cmpxchgStrong(running, stopping, .acq_rel, .monotonic) == null) {
+                if (self.io) |io| {
+                    self.mu.lockUncancelable(io);
+                    self.cond.broadcast(io);
+                    self.done_cond.broadcast(io);
+                    self.mu.unlock(io);
+                }
+                self.thread.join();
+                self.state.store(closed, .release);
+                return;
+            },
+            else => return,
+        };
+    }
+
+    pub fn activitySeq(self: *const GaugeSampler) u64 {
+        return self.activity_seq.load(.seq_cst);
+    }
+
+    pub fn scrapeSeq(self: *const GaugeSampler) u64 {
+        return self.scrape_seq.load(.seq_cst);
+    }
+
+    /// Inference-thread wake edge: lock-free when the sampler is already awake or metrics are off.
+    pub fn noteActivity(self: *GaugeSampler) void {
+        _ = self.activity_seq.fetchAdd(1, .seq_cst);
+        if (self.parked.load(.seq_cst)) self.signalWake();
+    }
+
+    fn signalWake(self: *GaugeSampler) void {
+        if (self.state.load(.acquire) != running) return;
+        const io = self.io orelse return;
+        self.mu.lockUncancelable(io);
+        self.wake_seq +%= 1;
+        self.cond.signal(io);
+        self.mu.unlock(io);
+    }
+
+    pub fn noteScrape(self: *GaugeSampler, io: std.Io) void {
+        self.last_scrape_ms.store(io_util.nowMsMonotonic(io), .seq_cst);
+        _ = self.scrape_seq.fetchAdd(1, .seq_cst);
+        if (self.parked.load(.seq_cst)) self.signalWake();
+    }
+
+    pub fn lastScrapeMs(self: *const GaugeSampler) ?i64 {
+        const t = self.last_scrape_ms.load(.acquire);
+        return if (t == never_ms) null else t;
+    }
+
+    /// Records a `/metrics*` scrape and, when the sampler is parked or its latest sample is stale,
+    /// wakes it and waits briefly for one fresh sample so the caller never observes stale idle gauges.
+    pub fn noteScrapeAndRefresh(self: *GaugeSampler, io: std.Io, stale_ms: i64) void {
+        const now_ms = io_util.nowMsMonotonic(io);
+        self.last_scrape_ms.store(now_ms, .seq_cst);
+        _ = self.scrape_seq.fetchAdd(1, .seq_cst);
+        if (self.state.load(.acquire) != running) return;
+        const last = self.last_sample_ms.load(.acquire);
+        if (!self.parked.load(.seq_cst) and last != never_ms and now_ms - last < stale_ms) return;
+        const sampler_io = self.io orelse return;
+        self.mu.lockUncancelable(sampler_io);
+        defer self.mu.unlock(sampler_io);
+        if (self.stop_flag.load(.acquire)) return;
+        const before = self.sample_seq;
+        self.wake_seq +%= 1;
+        self.cond.signal(sampler_io);
+        const deadline = io_util.nowMsMonotonic(sampler_io) + 100;
+        while (self.sample_seq == before and !self.stop_flag.load(.acquire)) {
+            const left = deadline - io_util.nowMsMonotonic(sampler_io);
+            if (left <= 0) break;
+            self.done_cond.waitTimeout(sampler_io, &self.mu, .{ .duration = .{ .raw = .fromMilliseconds(left), .clock = .awake } }) catch {};
+        }
+    }
+
+    /// Called by the sampler thread right after `sampleGauges` finishes.
+    pub fn noteSampled(self: *GaugeSampler, now_ms: i64) void {
+        self.last_sample_ms.store(now_ms, .release);
+        const io = self.io orelse return;
+        self.mu.lockUncancelable(io);
+        self.sample_seq +%= 1;
+        self.done_cond.broadcast(io);
+        self.mu.unlock(io);
+    }
+
+    /// Waits for `timeout_ms` (or indefinitely when null) until stopped, woken by work/scrape, or elapsed.
+    /// Returns false once stopped.
+    pub fn waitNext(self: *GaugeSampler, timeout_ms: ?i64, seen_activity: *u64, seen_wake: *u64, seen_scrape: *u64) bool {
+        const io = self.io orelse return false;
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        if (self.stop_flag.load(.acquire)) return false;
+        if (self.wake_seq != seen_wake.*) {
+            seen_wake.* = self.wake_seq;
+            seen_activity.* = self.activity_seq.load(.seq_cst);
+            seen_scrape.* = self.scrape_seq.load(.seq_cst);
+            return true;
+        }
+        const act_before = self.activity_seq.load(.seq_cst);
+        if (act_before != seen_activity.*) {
+            seen_activity.* = act_before;
+            seen_scrape.* = self.scrape_seq.load(.seq_cst);
+            return true;
+        }
+        if (timeout_ms) |ms| {
+            if (ms > 0) {
+                self.cond.waitTimeout(io, &self.mu, .{ .duration = .{ .raw = .fromMilliseconds(ms), .clock = .awake } }) catch {};
+            }
+        } else {
+            self.parked.store(true, .seq_cst);
+            if (!self.stop_flag.load(.acquire) and self.wake_seq == seen_wake.* and self.activity_seq.load(.seq_cst) == seen_activity.* and self.scrape_seq.load(.seq_cst) == seen_scrape.*) {
+                self.cond.waitUncancelable(io, &self.mu);
+            }
+            self.parked.store(false, .release);
+        }
+        seen_wake.* = self.wake_seq;
+        seen_activity.* = self.activity_seq.load(.seq_cst);
+        seen_scrape.* = self.scrape_seq.load(.seq_cst);
+        return !self.stop_flag.load(.acquire);
+    }
+};
+
+test "gauge sampler policy: samples at 2 s while active, cooled down, or scraped, and parks once idle" {
+    const t = std.testing;
+    const P = GaugeSamplerPolicy;
+    try t.expectEqual(@as(?i64, P.interval_ms), P.nextWaitMs(true, 100_000, null, null));
+    try t.expectEqual(@as(?i64, P.interval_ms), P.nextWaitMs(false, 100_000, 95_000, null));
+    try t.expectEqual(@as(?i64, null), P.nextWaitMs(false, 100_000, 90_000, null));
+    try t.expectEqual(@as(?i64, P.interval_ms), P.nextWaitMs(false, 100_000, 80_000, 90_000));
+    try t.expectEqual(@as(?i64, null), P.nextWaitMs(false, 100_000, 80_000, 85_000));
+    try t.expectEqual(@as(?i64, null), P.nextWaitMs(false, 100_000, null, null));
+
+    try t.expect(!P.shouldResetClockBaseline(100_000, null));
+    try t.expect(!P.shouldResetClockBaseline(100_000, 90_000));
+    try t.expect(P.shouldResetClockBaseline(100_001, 90_000));
+}
+
+test "gauge sampler: stop closes the gate, reset re-arms, and parked sampler wakes on activity, scrape, and stop" {
+    const t = std.testing;
+    const Probe = struct {
+        starts: std.atomic.Value(u32) = .init(0),
+        samples: std.atomic.Value(u32) = .init(0),
+        stayed_running: std.atomic.Value(u32) = .init(0),
+        exits: std.atomic.Value(u32) = .init(0),
+
+        fn loop(self: *@This(), gate: *GaugeSampler) void {
+            if (!gate.stop_flag.load(.acquire)) _ = self.stayed_running.fetchAdd(1, .acq_rel);
+            _ = self.starts.fetchAdd(1, .acq_rel);
+            var seen_act = gate.activitySeq();
+            var seen_scrape = gate.scrapeSeq();
+            var seen_wake: u64 = 0;
+            _ = self.samples.fetchAdd(1, .acq_rel);
+            gate.noteSampled(io_util.nowMsMonotonic(t.io));
+            while (gate.waitNext(null, &seen_act, &seen_wake, &seen_scrape)) {
+                _ = self.samples.fetchAdd(1, .acq_rel);
+                gate.noteSampled(io_util.nowMsMonotonic(t.io));
+            }
+            _ = self.exits.fetchAdd(1, .acq_rel);
+        }
+    };
+
+    var gate: GaugeSampler = .{};
+    var probe: Probe = .{};
+
+    // Run 1: idle -> stop (e.g. a serve() without --metrics) closes the gate.
+    gate.stop();
+    try t.expectEqual(GaugeSampler.closed, gate.state.load(.acquire));
+    try t.expect(gate.stop_flag.load(.acquire));
+    // Starting while closed is a no-op.
+    try gate.start(t.io, Probe.loop, &probe);
+    try t.expectEqual(@as(u32, 0), probe.starts.load(.acquire));
+
+    // Racing stop_flag before spawn transitions idle -> spawning -> closed without spawning.
+    gate.reset();
+    gate.stop_flag.store(true, .release);
+    try gate.start(t.io, Probe.loop, &probe);
+    try t.expectEqual(GaugeSampler.closed, gate.state.load(.acquire));
+    try t.expectEqual(@as(u32, 0), probe.starts.load(.acquire));
+
+    // Run 2: reset re-arms both state and stop_flag; parked thread wakes on activity, scrape refresh, and stop.
+    gate.reset();
+    try t.expectEqual(GaugeSampler.idle, gate.state.load(.acquire));
+    try t.expect(!gate.stop_flag.load(.acquire));
+    try gate.start(t.io, Probe.loop, &probe);
+    defer gate.stop();
+    try t.expectEqual(GaugeSampler.running, gate.state.load(.acquire));
+    // Second start while running is idempotent.
+    try gate.start(t.io, Probe.loop, &probe);
+    var wait1: @import("test_wait.zig").Bounded = .{ .what = "gauge sampler probe run 2" };
+    while (!gate.parked.load(.acquire)) try wait1.tick();
+    try t.expectEqual(@as(u32, 1), probe.samples.load(.acquire));
+
+    // Activity wakes the parked sampler.
+    gate.noteActivity();
+    var wait_act: @import("test_wait.zig").Bounded = .{ .what = "gauge sampler activity wake" };
+    while (probe.samples.load(.acquire) < 2 or !gate.parked.load(.acquire)) try wait_act.tick();
+
+    // Stale scrape wakes the parked sampler and waits for the fresh sample before returning.
+    gate.noteScrapeAndRefresh(t.io, 0);
+    try t.expectEqual(@as(u32, 3), probe.samples.load(.acquire));
+
+    // noteScrape also wakes a parked sampler.
+    var wait_park: @import("test_wait.zig").Bounded = .{ .what = "gauge sampler re-park" };
+    while (!gate.parked.load(.acquire)) try wait_park.tick();
+    gate.noteScrape(t.io);
+    var wait_scrape: @import("test_wait.zig").Bounded = .{ .what = "gauge sampler noteScrape wake" };
+    while (probe.samples.load(.acquire) < 4 or !gate.parked.load(.acquire)) try wait_scrape.tick();
+
+    // A scrape recorded between `lastScrapeMs` and `waitNext(null)` returns without parking forever.
+    var race_gate: GaugeSampler = .{};
+    race_gate.io = t.io;
+    var r_act = race_gate.activitySeq();
+    var r_wake: u64 = 0;
+    var r_scrape = race_gate.scrapeSeq();
+    race_gate.noteScrape(t.io);
+    try t.expect(race_gate.waitNext(null, &r_act, &r_wake, &r_scrape));
+    try t.expect(!race_gate.parked.load(.acquire));
+
+    gate.stop();
+    try t.expectEqual(GaugeSampler.closed, gate.state.load(.acquire));
+    try t.expectEqual(@as(u32, 1), probe.starts.load(.acquire));
+    try t.expectEqual(@as(u32, 1), probe.stayed_running.load(.acquire));
+    try t.expectEqual(@as(u32, 1), probe.exits.load(.acquire));
+
+    // Run 3: a second running -> concurrent stop -> reset -> start cycle also sees stop_flag == false
+    // and joins the thread exactly once across racing stop() callers.
+    gate.reset();
+    try gate.start(t.io, Probe.loop, &probe);
+    var wait2: @import("test_wait.zig").Bounded = .{ .what = "gauge sampler probe run 3" };
+    while (probe.starts.load(.acquire) < 2) try wait2.tick();
+    const Stopper = struct {
+        fn run(g: *GaugeSampler, go: *const std.atomic.Value(bool)) void {
+            while (!go.load(.acquire)) std.atomic.spinLoopHint();
+            g.stop();
+        }
+    };
+    var go = std.atomic.Value(bool).init(false);
+    const s1 = try std.Thread.spawn(.{}, Stopper.run, .{ &gate, &go });
+    const s2 = try std.Thread.spawn(.{}, Stopper.run, .{ &gate, &go });
+    go.store(true, .release);
+    s1.join();
+    s2.join();
+    try t.expectEqual(GaugeSampler.closed, gate.state.load(.acquire));
+    try t.expectEqual(@as(u32, 2), probe.starts.load(.acquire));
+    try t.expectEqual(@as(u32, 2), probe.stayed_running.load(.acquire));
+    try t.expectEqual(@as(u32, 2), probe.exits.load(.acquire));
+}
+
+test "normalizeOwnLocalHost normalizes mDNS .local hostnames and rejects invalid/numeric/localhost" {
+    const t = std.testing;
+    var buf: [128]u8 = undefined;
+    try t.expectEqualStrings("msmax.local", normalizeOwnLocalHost("msmax", &buf).?);
+    try t.expectEqualStrings("msmax.local", normalizeOwnLocalHost("msmax.local", &buf).?);
+    try t.expectEqualStrings("msmax.local", normalizeOwnLocalHost("MSMAX.LOCAL", &buf).?);
+    try t.expectEqualStrings("msmax.local", normalizeOwnLocalHost("msmax.local.", &buf).?);
+    try t.expectEqualStrings("m5-ultra.local", normalizeOwnLocalHost("M5-Ultra.lan", &buf).?);
+    try t.expectEqualStrings("studio-1.local", normalizeOwnLocalHost("  Studio-1.home.arpa. \n", &buf).?);
+
+    for ([_][]const u8{
+        "",
+        "   ",
+        ".",
+        ".local",
+        "localhost",
+        "LOCALHOST.local",
+        "127.0.0.1",
+        "192.168.1.42",
+        "12345",
+        "-leading",
+        "trailing-",
+        "bad host",
+        "bad_under",
+    }) |bad| {
+        try t.expect(normalizeOwnLocalHost(bad, &buf) == null);
+    }
+
+    var tiny: [8]u8 = undefined;
+    try t.expect(normalizeOwnLocalHost("msmax", &tiny) == null);
+}
+
+test "server_state isolates completion_id_counter from read-mostly server globals" {
+    const t = std.testing;
+    const cl = std.atomic.cache_line;
+
+    const cid_addr = @intFromPtr(&shared().completion_id_counter);
+    const shut_addr = @intFromPtr(&runtime_state.shared().shutdown_requested);
+    const max_req_addr = @intFromPtr(&shared().max_request_bytes);
+
+    try t.expectEqual(@as(usize, 0), cid_addr % cl);
+    try t.expectEqual(@as(usize, 0), shut_addr % cl);
+    try t.expectEqual(@as(usize, 0), max_req_addr % cl);
+    try t.expect(cid_addr / cl != shut_addr / cl);
+    try t.expect(cid_addr / cl != max_req_addr / cl);
+}
+
+test "mcp workspace root: resolution priority, ~/.sushi/workspace auto-create, fallback, and confinement" {
+    const t = std.testing;
+    const io = t.io;
+    const a = t.allocator;
+    const settings_schema = @import("settings_schema.zig");
+
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+
+    try tmp.dir.createDirPath(io, "home");
+    try tmp.dir.createDirPath(io, "home/saved_proj");
+    try tmp.dir.createDirPath(io, "cli_dir");
+    try tmp.dir.writeFile(io, .{ .sub_path = "not_a_dir.txt", .data = "hi" });
+
+    var home_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const home = try std.fmt.bufPrint(&home_buf, "{s}/home", .{base});
+    var saved_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const saved_dir = try std.fmt.bufPrint(&saved_buf, "{s}/home/saved_proj", .{base});
+    var cli_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const cli_dir = try std.fmt.bufPrint(&cli_buf, "{s}/cli_dir", .{base});
+    var file_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const regular_file = try std.fmt.bufPrint(&file_buf, "{s}/not_a_dir.txt", .{base});
+    var expected_default_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const expected_default = try std.fmt.bufPrint(&expected_default_buf, "{s}/.sushi/workspace", .{home});
+
+    // 1. Default auto-creates <home>/.sushi/workspace when neither CLI nor file sets one.
+    {
+        const res = try model_settings.resolveMcpWorkspaceRoot(a, io, null, null, home);
+        defer if (res.path) |p| a.free(p);
+        try t.expectEqual(model_settings.McpWorkspaceSource.default, res.source);
+        try t.expectEqualStrings(expected_default, res.path.?);
+        var created = try std.Io.Dir.openDirAbsolute(io, expected_default, .{});
+        created.close(io);
+    }
+
+    // 2. Saved server.board.workspace_root (absolute or ~/...) overrides auto-default.
+    {
+        const res = try model_settings.resolveMcpWorkspaceRoot(a, io, null, "~/saved_proj", home);
+        defer if (res.path) |p| a.free(p);
+        try t.expectEqual(model_settings.McpWorkspaceSource.file, res.source);
+        try t.expectEqualStrings(saved_dir, res.path.?);
+    }
+
+    // 3. Explicit CLI --mcp-root overrides both saved setting and auto-default.
+    {
+        const res = try model_settings.resolveMcpWorkspaceRoot(a, io, cli_dir, saved_dir, home);
+        defer if (res.path) |p| a.free(p);
+        try t.expectEqual(model_settings.McpWorkspaceSource.flag, res.source);
+        try t.expectEqualStrings(cli_dir, res.path.?);
+    }
+
+    // 4. Missing or non-directory saved path falls back cleanly to default ~/.sushi/workspace.
+    {
+        var missing_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const missing = try std.fmt.bufPrint(&missing_buf, "{s}/does_not_exist", .{base});
+        const res = try model_settings.resolveMcpWorkspaceRoot(a, io, null, missing, home);
+        defer if (res.path) |p| a.free(p);
+        try t.expectEqual(model_settings.McpWorkspaceSource.default, res.source);
+        try t.expectEqualStrings(expected_default, res.path.?);
+    }
+    {
+        const res = try model_settings.resolveMcpWorkspaceRoot(a, io, null, regular_file, home);
+        defer if (res.path) |p| a.free(p);
+        try t.expectEqual(model_settings.McpWorkspaceSource.default, res.source);
+        try t.expectEqualStrings(expected_default, res.path.?);
+    }
+
+    // 5. Explicit CLI --mcp-root that is empty, missing, or a regular file errors instead of silently falling back.
+    try expectError(error.Empty, model_settings.resolveMcpWorkspaceRoot(a, io, "", saved_dir, home));
+    try expectError(error.NotDir, model_settings.resolveMcpWorkspaceRoot(a, io, regular_file, null, home));
+
+    // 6. Security invariant: unset HOME never exposes `/` or `$HOME`, and symlinked workspace -> `.`, `..`, or `../..`
+    //    is refused (blocks `~/.sushi`, `$HOME`, and ancestors), while an external symlink target is allowed.
+    {
+        const res = try model_settings.resolveMcpWorkspaceRoot(a, io, null, null, null);
+        defer if (res.path) |p| a.free(p);
+        try t.expectEqual(model_settings.McpWorkspaceSource.none, res.source);
+        try t.expect(res.path == null);
+    }
+    for ([_][2][]const u8{
+        .{ "evil_dot_home", "." },
+        .{ "evil_home", ".." },
+        .{ "evil_parent_home", "../.." },
+    }) |case| {
+        var sub_buf: [128]u8 = undefined;
+        try tmp.dir.createDirPath(io, try std.fmt.bufPrint(&sub_buf, "nest/{s}/.sushi", .{case[0]}));
+        var link_buf: [128]u8 = undefined;
+        try tmp.dir.symLink(io, case[1], try std.fmt.bufPrint(&link_buf, "nest/{s}/.sushi/workspace", .{case[0]}), .{ .is_directory = true });
+        var evil_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const evil_home = try std.fmt.bufPrint(&evil_buf, "{s}/nest/{s}", .{ base, case[0] });
+        const res = try model_settings.resolveMcpWorkspaceRoot(a, io, null, null, evil_home);
+        defer if (res.path) |p| a.free(p);
+        try t.expectEqual(model_settings.McpWorkspaceSource.none, res.source);
+        try t.expect(res.path == null);
+    }
+    {
+        try tmp.dir.createDirPath(io, "ext_vol/my_ws");
+        try tmp.dir.createDirPath(io, "ext_home/.sushi");
+        var ext_target_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const ext_target = try std.fmt.bufPrint(&ext_target_buf, "{s}/ext_vol/my_ws", .{base});
+        try tmp.dir.symLink(io, ext_target, "ext_home/.sushi/workspace", .{ .is_directory = true });
+        var ext_home_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const ext_home = try std.fmt.bufPrint(&ext_home_buf, "{s}/ext_home", .{base});
+        const res = try model_settings.resolveMcpWorkspaceRoot(a, io, null, null, ext_home);
+        defer if (res.path) |p| a.free(p);
+        try t.expectEqual(model_settings.McpWorkspaceSource.default, res.source);
+        try t.expectEqualStrings(ext_target, res.path.?);
+    }
+
+    // 7. Syntax, UTF-8, & ~/ expansion rules.
+    var exp_buf: [std.fs.max_path_bytes]u8 = undefined;
+    try t.expectEqualStrings("/Users/u/proj", try settings_schema.expandWorkspaceRoot(&exp_buf, "~/proj/", "/Users/u"));
+    try t.expectEqualStrings("/Users/u", try settings_schema.expandWorkspaceRoot(&exp_buf, "~", "/Users/u/"));
+    try t.expectEqualStrings("/var/work/a..b", try settings_schema.expandWorkspaceRoot(&exp_buf, "/var/work/a..b/", "/Users/u"));
+    try expectError(error.Empty, settings_schema.expandWorkspaceRoot(&exp_buf, "", "/Users/u"));
+    try expectError(error.NotAbsolute, settings_schema.expandWorkspaceRoot(&exp_buf, "relative/dir", "/Users/u"));
+    try expectError(error.NotAbsolute, settings_schema.expandWorkspaceRoot(&exp_buf, "~other/dir", "/Users/u"));
+    try expectError(error.PathTraversal, settings_schema.expandWorkspaceRoot(&exp_buf, "/Users/u/../etc", "/Users/u"));
+    try expectError(error.PathTraversal, settings_schema.expandWorkspaceRoot(&exp_buf, "~/../etc", "/Users/u"));
+    try expectError(error.InvalidCharacters, settings_schema.expandWorkspaceRoot(&exp_buf, "/tmp/bad\x00dir", "/Users/u"));
+    try expectError(error.InvalidCharacters, settings_schema.expandWorkspaceRoot(&exp_buf, "/tmp/bad\ndir", "/Users/u"));
+    try expectError(error.InvalidCharacters, settings_schema.expandWorkspaceRoot(&exp_buf, "/tmp/bad\xffdir", "/Users/u"));
+    try expectError(error.InvalidCharacters, settings_schema.expandWorkspaceRoot(&exp_buf, "~/\xc0\xaf", "/Users/u"));
+    try expectError(error.InvalidCharacters, settings_schema.expandWorkspaceRoot(&exp_buf, "~/proj", "/Users/\xff"));
+    try t.expectEqualStrings("", settings_schema.defaultWorkspaceRootForHome(&exp_buf, "/Users/\xff"));
+    try expectError(error.HomeNotSet, settings_schema.expandWorkspaceRoot(&exp_buf, "~/proj", null));
+}
+
+test "board settings: validate and apply the live thinking watchdog" {
+    const t = std.testing;
+    const watchdog = model_settings.findKey(&model_settings.board_keys, "thinking_watchdog_chars") orelse return error.MissingWatchdog;
+    for ([_]i64{ 0, 64_000, 131072, 524288 }) |v| try model_settings.validate(watchdog, .{ .integer = v });
+    for ([_]i64{ -1, 524289 }) |v| try expectError(error.InvalidSetting, model_settings.validate(watchdog, .{ .integer = v }));
+
+    defer applyBoardSettings(t.io, .{});
+    var settings = try model_settings.parse(t.allocator,
+        \\{"server":{"board":{"thinking_watchdog_chars":131072}}}
+    );
+    defer settings.deinit();
+    applyBoardSettings(t.io, model_settings.server(&settings).board);
+    try t.expectEqual(@as(usize, 131072), boardThinkingWatchdogChars());
+    applyBoardSettings(t.io, .{ .thinking_watchdog_chars = 0 });
+    try t.expectEqual(@as(usize, 0), boardThinkingWatchdogChars());
+    applyBoardSettings(t.io, .{});
+    try t.expectEqual(@as(usize, 64_000), boardThinkingWatchdogChars());
+}
+
+test "requestShutdown sets shutdown_requested and leaves the wake pipe readable across drain checks" {
+    const t = std.testing;
+    const shut = &runtime_state.shared().shutdown_requested;
+    const prev = shut.swap(false, .acq_rel);
+    defer {
+        shut.store(prev, .release);
+        drainShutdownWakeIfNotRequested();
+    }
+
+    const rfd = ensureShutdownWake();
+    try t.expect(rfd >= 0);
+    drainShutdownWakeIfNotRequested();
+
+    // wakeShutdown() alone is drained when shutdown_requested is false (the bug that kept TP followers alive).
+    wakeShutdown();
+    drainShutdownWakeIfNotRequested();
+    var pfd = [_]std.posix.pollfd{.{ .fd = rfd, .events = std.posix.POLL.IN, .revents = 0 }};
+    try t.expectEqual(@as(usize, 0), try std.posix.poll(&pfd, 0));
+    try t.expect(!shut.load(.acquire));
+
+    // requestShutdown() sets shutdown_requested = true AND wakes the pipe so drainShutdownWakeIfNotRequested preserves it.
+    requestShutdown();
+    try t.expect(shut.load(.acquire));
+    drainShutdownWakeIfNotRequested();
+    pfd[0].revents = 0;
+    try t.expectEqual(@as(usize, 1), try std.posix.poll(&pfd, 0));
+    try t.expect((pfd[0].revents & std.posix.POLL.IN) != 0);
+}
+
+test "globalMcpServer publication and teardown are atomic across threads" {
+    const t = std.testing;
+    const prev = shared().global_mcp_server_ptr.load(.acquire);
+    defer setGlobalMcpServer(prev);
+    setGlobalMcpServer(null);
+    try t.expect(!boardActive());
+
+    const Dummy = struct { magic: u64 = 0x5053_4849_4d43_5001 };
+    var dummy: Dummy = .{};
+    var stop: std.atomic.Value(bool) = .init(false);
+
+    const Reader = struct {
+        stop: *std.atomic.Value(bool),
+        saw_non_null: std.atomic.Value(usize) = .init(0),
+        bad_magic: std.atomic.Value(usize) = .init(0),
+        fn run(self: *@This()) void {
+            while (!self.stop.load(.acquire)) {
+                if (globalMcpServer(Dummy)) |p| {
+                    _ = self.saw_non_null.fetchAdd(1, .monotonic);
+                    if (p.magic != 0x5053_4849_4d43_5001) {
+                        _ = self.bad_magic.fetchAdd(1, .monotonic);
+                    }
+                }
+                _ = boardActive();
+            }
+        }
+    };
+
+    var reader = Reader{ .stop = &stop };
+    const th = try std.Thread.spawn(.{}, Reader.run, .{&reader});
+    defer th.join();
+
+    for (0..2000) |_| {
+        setGlobalMcpServer(&dummy);
+        try t.expect(boardActive());
+        try t.expectEqual(&dummy, globalMcpServer(Dummy).?);
+        setGlobalMcpServer(null);
+    }
+    stop.store(true, .release);
+    try t.expectEqual(@as(usize, 0), reader.bad_magic.load(.acquire));
+}

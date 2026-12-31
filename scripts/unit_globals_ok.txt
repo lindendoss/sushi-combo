@@ -1,0 +1,71 @@
+# Mutable globals / BSS / threadlocal symbols safe to exist per-unit under `-Dunits`.
+# Parsed by `scripts/unit_globals.py`. Lines starting with `~` are Python regular expressions;
+# all other non-comment lines are exact symbol matches.
+#
+# Never allowlist process-wide mutable state read or written across units: wrap it in
+# `Shared(T)` or `SharedThreadLocal(T)` from `src/shared_cell.zig` instead.
+
+# Zig standard library, compiler, runtime, and Mach-O linker temporaries
+~^(std|debug|heap|Progress|Io|c|start|Thread|posix|fmt|os|process|crypto|hash|unicode|math|sort|mem|time|json|array_list|builtin|testing|meta|compiler_rt|Target|zig|objc)\.
+~^(ltmp\d+|jmptab_\d+|start|objc_[a-zA-Z0-9_]+)$
+~^mh_[a-z0-9_]+$
+
+# Anonymous compiler/linker constants and string tables
+~^(__anon|__unnamed|\.str|l_(__unnamed|__anon|switch|\.str)|OBJC_|_OBJC_)
+
+# `Shared(T)` cached pointer slot in consumer units (backing `.storage` lives only in the owner unit)
+~(^|\.)shared_cell\.Shared(Impl)?\(.*\)\.cached$
+# `device.state_cell` inline consumer cache (same pattern as `Shared(T).cached` in standalone `sushi_device` module)
+~^device\.state_cell\.cached$
+
+# Pure deterministic mathematical memoization tables for `expert_trellis.maxAbsWeight(dec, rate)`
+~^expert_trellis\.max_abs_(scalar|pair1|tabled)_cache$
+
+# Read-once environment caches (every unit reads the same immutable process environment)
+~(_env$|_env_cached$|\.env_cache$|\.Env\.on$)
+policy.smat_min_rows_cached
+policy.shared_smat_min_rows_cached
+qwen4.qwen4_common.standin_cached
+
+# Read-once immutable OS/hardware probe caches (identical value in every unit)
+status.cached_total_mem
+status.cached_page_size
+
+# Lazy immutable Cooler Metal kernel handles & config LRU caches (backed by cooler.o's single PSO/metallib cache)
+~(_def$|_kernel$|_cfgs$)
+sampler_draw.kernel
+sampler_draw.reject_kernel
+sampler_draw.sd1_kernels
+sampler_draw.rej_par_kernels
+sampler_draw.configs
+sampler_draw.reject_configs
+sampler_draw.rej_par_cfgs
+fp8_block.kernels
+fp8_block.cfg_keys
+fp8_block.cfg_vals
+fp8_block.cfg_next
+mtp_dense_rows.kernels
+mtp_dense_rows.cfg_cache
+mtp_dense_rows.cfg_count
+mtp_qmv.kernel
+mtp_qmv.warmed_tile_keys
+mtp_qmv.warmed_tile_count
+mtp_qmv.f32_gemv_keys
+mtp_qmv.f32_gemv_next
+verify_qmm.vqmm_kernels
+verify_qmm.vqmm_msg_kernels
+dsv41.dsv41_qat.hc_split_eps
+
+# One-time log / warning latches and per-unit diagnostic counters
+~(_logged$|\.logged_|\.logged$|_warned$|\.warned$|_once$|\.once_|\.Once$)
+gpu_mem.wired_floor_logged_storage
+billing.root.admission_logged_generation
+mtp_qmv.engaged
+mtp_qmv.f32_gemv_engaged
+verify_qmm.vqmm_nax_engaged
+verify_qmm.vqmm_mixed_plain_engaged
+verify_qmm.mtp_coarse_nax_engaged
+
+# Monotonic PID-scoped temp-filename counters (unique per PID + atomic sequence; never compared across units)
+expert_bias.bias_auto.tmp_seq
+core.shard.atomic_tmp_seq

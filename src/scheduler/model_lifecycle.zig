@@ -1,0 +1,626 @@
+//! Acyclic leaf owning on-demand cold model loading, eviction planning, unload/idle-evict,
+//! disk re-arm signaling, and prefix-cache admin RPCs for `Scheduler`.
+//!
+//! Kept strictly acyclic under `src/scheduler/`: never imports `../scheduler.zig`,
+//! `../server.zig`, `../model_load.zig`, `../model_load/*`, `../static_bill.zig`, or
+//! architecture modules. Concrete `Scheduler`, `LoadRequest`, and model-load/arch hooks
+//! are supplied by `src/scheduler.zig` via `Deps`.
+const load_settings = @import("../model_load/settings.zig");
+const load_streaming = @import("../model_load/streaming.zig");
+const model_load = @import("../model_load.zig");
+const arch_media = @import("../arch/media.zig");
+const sched = @import("../arch/sched.zig");
+const static_bill = @import("../billing/static_bill.zig");
+const build_options = @import("build_options");
+const bills_policy = @import("../billing/policy.zig");
+const bills_refusal = @import("../billing/refusal.zig");
+const control_plane = @import("control_plane.zig");
+const err_name = @import("../err_name.zig");
+const io_util = @import("../io_util.zig");
+const log = @import("../log.zig");
+const model_registry_mod = @import("../model_registry.zig");
+const model_settings = @import("../model_settings.zig");
+const model_weights = @import("../model_weights.zig");
+const prefix_cache_admin = @import("../prefix_cache_ops_types.zig");
+const streaming_budget = @import("../billing/budget.zig");
+const trunk = @import("../trunk.zig");
+
+const LoadedModel = model_registry_mod.LoadedModel;
+const ModelRegistry = model_registry_mod.ModelRegistry;
+const LoadReport = control_plane.LoadReport;
+const UnloadRequest = control_plane.UnloadRequest;
+const coldLoadDisk = control_plane.coldLoadDisk;
+
+const state_mod = @import("state.zig");
+pub const UNLOAD_DRAIN_MS = state_mod.UNLOAD_DRAIN_MS;
+pub const UnloadedIdle = state_mod.UnloadedIdle;
+pub const ModelRuntime = state_mod.ModelRuntime;
+
+const Scheduler = state_mod.Scheduler;
+const LoadRequest = state_mod.LoadRequest;
+
+/// Plan 05 Phase D: resolve `id_or_empty` ("" / "sushi" → default)
+/// to a refcounted, ready `*LoadedModel`. Cold-loads on demand: if the
+/// entry is `.unloaded`, parses CPU state, picks an LRU victim if
+/// over caps, and posts a `LoadRequest` to the inference thread,
+/// blocking until the load completes.
+///
+/// Caller MUST call `release(lm)` once done.
+pub fn ensureLoaded(self: *Scheduler, id_or_empty: []const u8, report: ?*LoadReport) !*LoadedModel {
+    if (shutdownAsked(self)) return error.Shutdown;
+    return refuseAfterShutdown(self, try ensureLoadedWith(self, id_or_empty, false, report));
+}
+
+/// `ensureLoaded` for an explicit load request: a model whose last load failed is tried again with the
+/// current settings and memory instead of answering from the stored failure.
+pub fn ensureLoadedFresh(self: *Scheduler, id_or_empty: []const u8, report: ?*LoadReport) !*LoadedModel {
+    if (shutdownAsked(self)) return error.Shutdown;
+    return refuseAfterShutdown(self, try ensureLoadedWith(self, id_or_empty, true, report));
+}
+
+/// Every route asked after a shutdown answers it, whatever the model's state: checked at the entry of every model
+/// call, and again on a model held or loaded as the shutdown came.
+pub fn shutdownAsked(self: *const Scheduler) bool {
+    return self.registry.shutting_down.load(.acquire) or self.services.shutdownRequested();
+}
+
+pub fn refuseAfterShutdown(self: *Scheduler, lm: *LoadedModel) error{Shutdown}!*LoadedModel {
+    if (!shutdownAsked(self)) return lm;
+    self.registry.releaseStatus(lm);
+    return error.Shutdown;
+}
+
+pub fn ensureLoadedWith(self: *Scheduler, id_or_empty: []const u8, retry_failed: bool, report: ?*LoadReport) !*LoadedModel {
+    // A rescan can retire the entry this load resolved before it claims it: resolve again, and find the entry the
+    // registry lists under that id now (a folder moved back) or none.
+    var tries: u8 = 0;
+    while (true) : (tries += 1) {
+        return ensureLoadedOnce(self, id_or_empty, retry_failed, report) catch |err| switch (err) {
+            error.EntryRetired => if (tries < 3) continue else error.UnknownModelId,
+            else => err,
+        };
+    }
+}
+
+pub fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8, retry_failed: bool, report: ?*LoadReport) !*LoadedModel {
+    var unread: LoadReport = .{};
+    const rep = report orelse &unread;
+    rep.* = .{};
+    // Fast path: ready entries. registry.ensureLoaded handles waiting
+    // out .loading / .evicting transitions by other callers.
+    const fast_result = self.registry.ensureLoadedNaming(id_or_empty, retry_failed, &rep.stored);
+    if (fast_result) |lm| return lm else |err| switch (err) {
+        error.NotLoaded => {}, // fall through to slow path
+        else => return err,
+    }
+
+    // Slow path: cold load. Resolve the entry. Re-acquire mutex and
+    // re-check state — between the fast-path call and now another
+    // caller could have completed the load.
+    const entry = try self.registry.resolveEntry(id_or_empty);
+    var gate_buf: [512]u8 = undefined;
+    if (self.registry.loadBlocked(&gate_buf, entry) != null) return error.PackDownloading;
+
+    // CPU-only pre-load: parse config / load tokenizer / load chat
+    // config. Cheap (~tens of ms); kept outside the mutex so other
+    // requests on other models stay unblocked. On failure, the attempt
+    // stores it so /v1/models surfaces the failure (and future
+    // ensureLoaded calls fail fast instead of re-tripping the same parse
+    // error). FileNotFound / parse errors land here.
+    var attempt = self.registry.beginAttempt(entry);
+    defer attempt.end();
+    const settings = model_settings.overrideFor(self.allocator, self.localIo(), entry.path);
+    // Parse config.json synchronously (~0.1 ms) and overlap tokenizer + chat-config loading (~90-500 ms)
+    // on a background thread with catalog header parsing, streaming planning, eviction, and `loadTrunk`.
+    const cpu_preload = model_load.AsyncCpuPreload.start(self.allocator, self.localIo(), entry.path) catch |err| {
+        const ename = err_name.format(err);
+        attempt.recordFailed(err, ename);
+        rep.setFailedName(ename);
+        return ModelRegistry.loadErrorFromName(ename);
+    };
+    defer cpu_preload.deinit();
+    const owned_cfg = cpu_preload.config;
+    load_settings.applyModelSettings(owned_cfg, settings);
+    load_settings.stampLoopAvailability(self.localIo(), owned_cfg, entry.path);
+    load_settings.stampLoraAvailability(self.localIo(), owned_cfg, entry.path);
+    var launch_buf: [384]u8 = undefined;
+    if (load_settings.launchRefusal(&launch_buf, owned_cfg, self.kv_quant, self.ctx_size_flag, trunk.Trunk.mtpHeadKvQuantFlag().*)) |r| {
+        log.err("{s}\n", .{r.line});
+        rep.record(r.line);
+        return r.err;
+    }
+
+    // Victims selected by the eviction planner (multi-victim: one load may
+    // need to free several models to fit). Lives on this stack frame; the
+    // slice handed to the LoadRequest stays valid while we block on `done`.
+    var victims_buf: [16]*LoadedModel = undefined;
+    var n_victims: usize = 0;
+
+    var budget_refusal_buf: [640]u8 = undefined;
+    var budget_refusal_len: usize = 0;
+    const checked_budget = streaming_budget.resolveBudgetCheckedDual(
+        owned_cfg,
+        self.memory_budget_tenths,
+        self.weight_budget_tenths,
+        self.ssd_budget_bytes,
+        &budget_refusal_buf,
+        &budget_refusal_len,
+    ) catch |err| {
+        if (budget_refusal_len > 0) rep.record(budget_refusal_buf[0..budget_refusal_len]);
+        return err;
+    };
+    // Single-pass CheckpointCatalog opened ONCE across both the cold-load gate and the
+    // inference-thread load (`req.catalog` borrows `&gate_catalog` until `req.done`).
+    var gate_catalog = load_settings.openLoadCatalog(self.localIo(), self.allocator, entry.path, owned_cfg);
+    defer if (gate_catalog) |*c| c.deinit();
+
+    const settings_choice = checked_budget.budget;
+    const settings_budget = settings_choice.bytes;
+    const is_streamed_gate = checked_budget.streamed;
+    // Preserve pre-gate KV-offload plan so transient pre-eviction RAM pressure during the gate estimate
+    // never permanently collapses `owned_cfg.kv_offload_slab_bytes` passed to the inference thread after Stage-1 eviction.
+    const pre_gate_kv_active = owned_cfg.kv_offload_active;
+    const pre_gate_kv_slab = owned_cfg.kv_offload_slab_bytes;
+    const pre_gate_kv_pinned = owned_cfg.kv_offload_slab_pinned;
+    if (owned_cfg.kv_offload_active and !is_streamed_gate) {
+        var pf_reader = load_streaming.PreflightReader{ .io = self.localIo(), .config = owned_cfg, .cedable_bytes = self.registry.cedableLedgerBytes(entry.id) };
+        _ = pf_reader.read();
+        const gate_ceiling: ?u64 = if (pf_reader.readings.ceiling.planning() > 0) pf_reader.readings.ceiling.planning() else null;
+        const w_est = if (gate_catalog) |*c| load_settings.modelDiskBytesFromCatalog(c) else load_streaming.modelDiskBytes(self.localIo(), entry.path);
+        load_settings.replanKvOffloadForHeadroom(owned_cfg, w_est, gate_ceiling);
+    }
+    const streaming_gate_bytes: ?u64 = blk_gate: {
+        const gate_scope = if (gate_catalog) |*c| c.enter() else null;
+        defer if (gate_scope) |s| s.end();
+        break :blk_gate if (is_streamed_gate) blk: {
+            if (settings_budget == 0 and streaming_budget.ramDefaultTierFor(owned_cfg) == null) return error.ExpertStreamingRequired;
+            const mtp = load_settings.mtpChoiceFor(self.mtp, owned_cfg);
+            const head_supported = if (gate_catalog) |*c|
+                load_streaming.streamedHeadSupportedFromCatalog(self.localIo(), self.allocator, c, owned_cfg)
+            else
+                load_streaming.streamedHeadSupportedAt(self.localIo(), self.allocator, owned_cfg, entry.path);
+            const verdict = load_settings.mtpStreamingVerdict(mtp, head_supported);
+            switch (verdict) {
+                .keep => owned_cfg.stream_mtp_head = true,
+                .refuse => return error.ExpertStreamingMtpUnsupported,
+                .drop_settings => owned_cfg.overrides.mtp = false,
+                .drop_default, .off => {},
+            }
+            if (owned_cfg.kv_offload_active) {
+                var pf_reader = load_streaming.PreflightReader{ .io = self.localIo(), .config = owned_cfg, .cedable_bytes = self.registry.cedableLedgerBytes(entry.id) };
+                _ = pf_reader.read();
+                const gate_ceiling: ?u64 = if (pf_reader.readings.ceiling.planning() > 0) pf_reader.readings.ceiling.planning() else null;
+                load_settings.replanKvOffloadForStreamedBudget(owned_cfg, settings_budget, gate_ceiling);
+            }
+            const assistant_bytes: u64 = 0;
+            const geom = if (gate_catalog) |*c|
+                try load_streaming.computeStreamingGeometry(self.localIo(), self.allocator, c, owned_cfg)
+            else
+                try load_streaming.computeStreamingGeometryForDir(self.localIo(), self.allocator, entry.path, owned_cfg);
+            const vision_mode = load_settings.visionModeFor(owned_cfg, true);
+            const load_vision = owned_cfg.has_vision and vision_mode.on();
+            // Stamp `--memory-budget-gb` / `--weight-budget-gb` and dynamic vision onto a planning copy BEFORE
+            // `packFromGeometry` so `admission.residentExtra` and `visionTransientFloorBytes` price what runtime uses.
+            var plan_cfg = owned_cfg.*;
+            if (load_vision and vision_mode.isDynamic() and arch_media.supportsDynamicVision(owned_cfg)) {
+                plan_cfg.vision_dynamic = true;
+                plan_cfg.vision_attach_bytes = if (gate_catalog) |*c|
+                    arch_media.visionAttachBytes(c, owned_cfg, @import("../vision_common_types.zig").shared().vision_bf16) orelse geom.raw_split.vision
+                else
+                    geom.raw_split.vision;
+            }
+            if (settings_choice.mode == .total_memory) plan_cfg.expert_memory_budget_tenths = settings_choice.tenths;
+            plan_cfg.expert_weight_budget_tenths = settings_choice.weight_cap_tenths;
+            const gate_ram_def = if (settings_choice.mode == .total_memory or settings_budget > 0)
+                null
+            else
+                load_streaming.ramDefaultFromGeometry(self.localIo(), &plan_cfg, &geom, streaming_budget.ramDefaultTierFor(&plan_cfg).?, load_vision, assistant_bytes, null);
+            if (gate_ram_def) |d| if (d.kv_offload_slab_bytes) |shrunk| if (plan_cfg.kv_offload_active) {
+                plan_cfg.kv_offload_slab_bytes = shrunk;
+            };
+            const pack = streaming_budget.packFromGeometry(&geom, &plan_cfg, assistant_bytes);
+            const gate_budget: streaming_budget.SsdBudgetChoice = if (gate_ram_def) |d|
+                .{ .bytes = d.bytes, .origin = .ram_default, .setting_ignored = false }
+            else
+                settings_choice;
+            const gate_machine_room: ?u64 = blk_room: {
+                var pf_reader = load_streaming.PreflightReader{ .io = self.localIo(), .config = owned_cfg, .cedable_bytes = self.registry.cedableLedgerBytes(entry.id) };
+                _ = pf_reader.read();
+                const p = pf_reader.readings.ceiling.planning();
+                break :blk_room if (p > 0) p else null;
+            };
+            const gate_solved = streaming_budget.resolveStreamedColdLoadGateWith(&pack, gate_budget, load_vision, mtp.on, true, gate_machine_room) catch |e| {
+                if (e == error.SsdBudgetBelowResident) {
+                    var text_buf: [512]u8 = undefined;
+                    const text = load_streaming.ssdBudgetBelowRefusalFromGeometry(&text_buf, &plan_cfg, &geom, entry.path, gate_budget, load_vision, assistant_bytes);
+                    log.err("{s}\n", .{text});
+                    rep.record(text);
+                }
+                return e;
+            };
+            switch (gate_solved) {
+                .too_small => |ts| {
+                    var text_buf: [640]u8 = undefined;
+                    if (ts.below_weight_budget) {
+                        const w_src: bills_refusal.BudgetSource = if (settings_choice.weight_origin == .flag) .flag else .setting;
+                        const text = bills_refusal.weightBudgetBelowText(&text_buf, settings_choice.weight_cap_tenths, ts.min_weight_tenths, w_src);
+                        log.err("{s}\n", .{text});
+                        rep.record(text);
+                        return if (ts.below_vision) error.SsdBudgetBelowVision else error.SsdBudgetBelowResident;
+                    }
+                    const src: bills_refusal.BudgetSource = if (settings_choice.origin == .flag) .flag else .setting;
+                    if (ts.below_vision) {
+                        const text = streaming_budget.memoryBudgetVisionRefusal(&text_buf, settings_choice.tenths, pack.split.vision, ts.min_tenths, src);
+                        log.err("{s}\n", .{text});
+                        rep.record(text);
+                        return error.SsdBudgetBelowVision;
+                    }
+                    const text = bills_refusal.memoryBudgetBelowText(&text_buf, settings_choice.tenths, .{
+                        .min_tenths = ts.min_tenths,
+                        .total_need_bytes = ts.floor.total_need_bytes,
+                        .weights_and_scratch_bytes = ts.floor.weights_budget_bytes -| ts.floor.cache_bytes,
+                        .cache_floor_bytes = ts.floor.cache_bytes,
+                        .serving_bytes = ts.floor.serving_bytes,
+                    }, src, false);
+                    log.err("{s}\n", .{text});
+                    rep.record(text);
+                    return error.SsdBudgetBelowResident;
+                },
+                .gate_bytes => |bytes| break :blk bytes,
+            }
+        } else if (try sched.coldLoadBill(.{
+            .io = self.localIo(),
+            .allocator = self.allocator,
+            .config = owned_cfg,
+            .path = entry.path,
+            .load_vision = load_settings.coldLoadResidentVision(owned_cfg, false),
+            .mtp_on = load_settings.mtpChoiceFor(self.mtp, owned_cfg).on,
+            .load_serving_bill = self.services.storage.load_serving_bill,
+        })) |bill|
+            bill
+        else if (model_weights.usesSushiQuantMemoryBill(owned_cfg))
+            try load_streaming.residentColdLoadBillBytes(
+                self.localIo(),
+                self.allocator,
+                owned_cfg,
+                entry.path,
+                load_settings.coldLoadResidentVision(owned_cfg, false),
+                load_settings.mtpChoiceFor(self.mtp, owned_cfg).on,
+                self.services.storage.load_serving_bill,
+            )
+        else
+            null;
+    };
+    owned_cfg.kv_offload_active = pre_gate_kv_active;
+    owned_cfg.kv_offload_slab_bytes = pre_gate_kv_slab;
+    owned_cfg.kv_offload_slab_pinned = pre_gate_kv_pinned;
+
+    // Fail fast before claiming `.loading` or evicting victims if the background tokenizer load already failed.
+    if (cpu_preload.pollEarlyError()) |err| {
+        const ename = cpu_preload.earlyErrorName() orelse err_name.format(err);
+        attempt.recordFailed(err, ename);
+        rep.setFailedName(ename);
+        return ModelRegistry.loadErrorFromName(ename);
+    }
+
+    // ── Stage 1 (registry mutex): claim .loading, plan eviction.
+    {
+        self.registry.mutex.lockUncancelable(self.localIo());
+        errdefer self.registry.mutex.unlock(self.localIo()); // the one unlock of every error return
+
+        // Wait out any concurrent .loading / .evicting state.
+        wait_loop: while (true) {
+            if (!self.registry.listsLocked(entry)) return error.EntryRetired;
+            if (entry.deleting) {
+                try self.registry.waitStateChangeLocked();
+                continue :wait_loop;
+            }
+            switch (entry.state) {
+                .ready => {
+                    _ = entry.refcount.fetchAdd(1, .acq_rel);
+                    self.registry.mutex.unlock(self.localIo());
+                    return entry;
+                },
+                .loading, .evicting => {
+                    try self.registry.waitStateChangeLocked();
+                    continue :wait_loop;
+                },
+                .unloaded, .error_state => {
+                    if (entry.state == .error_state and !retry_failed) {
+                        rep.stored.set(entry.error_name);
+                        return ModelRegistry.loadErrorFromName(entry.error_name);
+                    }
+                    // Another model's load turns resident when it ends: plan after it, so a model switch queues
+                    // behind it instead of loading past the count cap. A stored failure stays until the claim.
+                    if (self.registry.otherLoadInFlightLocked(entry)) {
+                        try self.registry.waitStateChangeLocked();
+                        continue :wait_loop;
+                    }
+                    break :wait_loop;
+                },
+            }
+        }
+        // Checked again under the mutex a download start holds while it enqueues, so the two never overlap.
+        if (self.registry.loadBlocked(&gate_buf, entry) != null) return error.PackDownloading;
+
+        try attempt.claimLocked();
+
+        // Estimate post-load bytes (`gateEstimateBytes`).
+        const estimated: u64 = streaming_gate_bytes orelse bills_policy.gateEstimateBytes(entry.bytes_on_disk, owned_cfg.num_hidden_layers, owned_cfg.hidden_size);
+
+        // Reserve this load's estimate BEFORE planning eviction, so a
+        // concurrent loader sees the pending allocation in its own gate.
+        // Without this, two loads can both read a stale resident total
+        // (one's bytes not yet committed at markReady), both skip eviction,
+        // and oversubscribe GPU memory → Metal OOM → process crash.
+        self.registry.reserveLoadWithLedgerLocked(entry, estimated, static_bill.onLedger(owned_cfg, true));
+
+        // Evict LRU victims until both caps hold for this reservation
+        // (multi-victim). On failure — every other resident model is pinned
+        // by an in-flight request — roll back and surface a 503 instead of
+        // loading anyway and crashing.
+        switch (self.registry.planEvictionsDetailedLocked(entry.id, &victims_buf)) {
+            .admit => |ad| {
+                n_victims = ad.victims_len;
+            },
+            .refuse => |r| {
+                // Name the numbers. A refusal that logs NOTHING sends the user
+                // hunting for a concurrent request that does not exist: on an
+                // idle server the cause is always the static cap (#126), and
+                // the flag that moves it is not otherwise discoverable.
+                if (r.reason == .count_cap) {
+                    log.err("Refusing to load {s}: --max-resident-models is {d} and {d} model(s) are resident, none evictable (each is serving a request). Retry when one ends, or raise the cap.\n", .{
+                        entry.id, self.registry.max_resident_models, self.registry.countLoadedLocked(),
+                    });
+                    return error.ResidentModelsCapReached;
+                }
+                var text_buf: [768]u8 = undefined;
+                const text = bills_refusal.residentBudgetRefusalText(&text_buf, estimated, r.bounds.cap, r.bounds.held, self.registry.countLoadedLocked());
+                log.err("Refusing to load {s}: {s}\n", .{ entry.id, text });
+                rep.record(text);
+                return error.NotEnoughMemory;
+            },
+        }
+        attempt.victims = victims_buf[0..n_victims];
+        // Drain readers on each victim before the inference thread frees it.
+        for (victims_buf[0..n_victims]) |v| try self.registry.waitForRefcountZeroLocked(v);
+        self.registry.mutex.unlock(self.localIo());
+    }
+
+    // ── Stage 2: build + post LoadRequest, wait for completion.
+    const cold_disk = coldLoadDisk(self.services.storage, owned_cfg, self.ssm_checkpoint_stride);
+    if (comptime build_options.test_seams) owned_cfg.test_skip_warm = self.test_skip_warm;
+    try model_load.attachAsyncCpuPreload(entry, cpu_preload);
+    defer model_load.detachAsyncCpuPreload(entry);
+    var req = LoadRequest{
+        .entry = entry,
+        .config = owned_cfg,
+        .tok = cpu_preload.tok,
+        .chat_config = cpu_preload.chat_config,
+        .model_dir = entry.path,
+        .catalog = if (gate_catalog) |*c| c else null,
+        // Every retained launch setting is re-applied from self.
+        .load_vision = load_settings.coldLoadVision(owned_cfg, false),
+        .warmup_eager = true,
+        .kv_quant = self.kv_quant,
+        .prefix_cache_mem_resolver = self.prefix_cache_mem_resolver,
+        .prefix_cache_disk_resolver = self.prefix_cache_disk_resolver,
+        .memory_budget_tenths = self.memory_budget_tenths,
+        .weight_budget_tenths = self.weight_budget_tenths,
+        .ssd_budget_bytes = self.ssd_budget_bytes,
+        .expert_cache_fit_resolver = self.expert_cache_fit_resolver,
+        .ssm_checkpoint_stride = cold_disk.stride,
+        .ssm_checkpoint_max = self.ssm_checkpoint_max,
+        // Cold loads honor the launch-flag MTP settings too (same reason
+        // as prefix-cache above) — pre-plumbing these were LoadRequest
+        // defaults, so --no-mtp / --mtp-max-depth were silently dropped on
+        // every on-demand load and model switch.
+        .mtp = self.mtp,
+        .mtp_head_kv_quant = self.mtp_head_kv_quant,
+        .mtp_depth = self.mtp_depth,
+        .evict_entries = victims_buf[0..n_victims],
+    };
+
+    try self.postAdmin(.{ .load_model = &req });
+    attempt.posted();
+
+    // Block until the inference thread signals done.
+    req.done_mu.lockUncancelable(self.localIo());
+    while (!req.done) req.done_cond.waitUncancelable(self.localIo(), &req.done_mu);
+    req.done_mu.unlock(self.localIo());
+
+    // On success the inference thread took ownership of cpu_state; otherwise `cpu_preload.deinit` frees it.
+    switch (req.outcome) {
+        .pending => unreachable, // `done` comes with an outcome
+        .ok => {
+            attempt.outcome = .ok;
+        },
+        .shutdown => {
+            attempt.outcome = .shutdown;
+            return error.Shutdown;
+        },
+        .failed => |err| {
+            const ename = req.outcomeErrorName().?;
+            attempt.recordFailed(err, ename);
+            rep.setFailedName(ename);
+            rep.context = req.memory_context_refusal;
+            if (req.refusal_text_len > 0) rep.record(req.refusal_text[0..req.refusal_text_len]);
+            // Mapped to a typed error so a memory-preflight refusal surfaces as a
+            // named 503, not the generic "Model load failed" 500 (#144).
+            return ModelRegistry.loadErrorFromName(ename);
+        },
+    }
+
+    // Success — inference thread installed cpu_state onto the entry.
+    cpu_preload.markCommitted();
+    load_settings.logConcurrency(owned_cfg);
+
+    // Already referenced since the claim, so no other load evicted it; only an explicit
+    // unload can have claimed it since `markReady`, and that is a 503, not a failed load.
+    self.registry.mutex.lockUncancelable(self.localIo());
+    const ready = entry.state == .ready;
+    self.registry.mutex.unlock(self.localIo());
+    if (!ready) return error.NotLoaded;
+    attempt.kept = true;
+    return entry;
+}
+
+/// Release a borrowed pointer obtained from `ensureLoaded`. Forwards
+/// to the registry so the refcount decrement + LRU clock bump happen
+/// under registry.mutex.
+pub fn release(self: *Scheduler, lm: *LoadedModel) void {
+    self.registry.release(lm);
+}
+
+/// `release` for a status read — same refcount protocol, no recency
+/// stamp. See `ModelRegistry.releaseStatus`.
+pub fn releaseStatus(self: *Scheduler, lm: *LoadedModel) void {
+    self.registry.releaseStatus(lm);
+}
+
+pub fn unloadModel(self: *Scheduler, id_or_empty: []const u8) !void {
+    return unloadModelIfIdle(self, id_or_empty, null);
+}
+
+/// `unloadModel` with an optional idle precondition, re-checked under the
+/// registry mutex at the moment we commit.
+pub fn unloadModelIfIdle(self: *Scheduler, id_or_empty: []const u8, idle_window_ms: ?i64) !void {
+    if (shutdownAsked(self)) return error.Shutdown;
+    const entry = try self.registry.resolveEntry(id_or_empty);
+    {
+        self.registry.mutex.lockUncancelable(self.localIo());
+        wait: while (true) {
+            switch (entry.state) {
+                // Already free (or failed-load stub) → nothing to do.
+                .unloaded, .error_state => {
+                    self.registry.mutex.unlock(self.localIo());
+                    return;
+                },
+                // Another caller is mid load/evict — wait it out, then
+                // re-check (it may end up resident or unloaded).
+                .loading, .evicting => {
+                    self.registry.waitStateChangeLocked() catch |err| {
+                        self.registry.mutex.unlock(self.localIo());
+                        return err;
+                    };
+                    continue :wait;
+                },
+                .ready => break :wait,
+            }
+        }
+        if (idle_window_ms) |window_ms| {
+            const now_ms = io_util.nowMsMonotonic(self.localIo());
+            if (!model_registry_mod.ModelRegistry.idleEvictable(entry, now_ms, window_ms)) {
+                self.registry.mutex.unlock(self.localIo());
+                return;
+            }
+        }
+        self.registry.markEvictingLocked(entry);
+        const drained = self.registry.waitForRefcountZeroWithinLocked(entry, Scheduler.unloadDrainMs()) catch |err| {
+            self.registry.unmarkEvictingLocked(entry);
+            self.registry.mutex.unlock(self.localIo());
+            return err;
+        };
+        if (!drained) {
+            const held = entry.refcount.load(.acquire);
+            self.registry.unmarkEvictingLocked(entry);
+            self.registry.mutex.unlock(self.localIo());
+            // Never nest `queue_mu` inside `registry.mutex`: count the slots that name this model after unlocking,
+            // so a leaked refcount is told apart from live work.
+            var pending: u32 = 0;
+            var prefilling: u32 = 0;
+            var decoding: u32 = 0;
+            var ids: [4]u64 = @splat(0);
+            var ids_n: usize = 0;
+            {
+                self.queue_mu.lockUncancelable(self.localIo());
+                defer self.queue_mu.unlock(self.localIo());
+                for (self.pending.items) |slot| {
+                    if (slot.model != entry) continue;
+                    pending += 1;
+                    if (ids_n < ids.len) {
+                        ids[ids_n] = slot.request_id;
+                        ids_n += 1;
+                    }
+                }
+                for (self.prefilling.items) |slot| {
+                    if (slot.model != entry) continue;
+                    prefilling += 1;
+                    if (ids_n < ids.len) {
+                        ids[ids_n] = slot.request_id;
+                        ids_n += 1;
+                    }
+                }
+                for (self.decoding.items) |slot| {
+                    if (slot.model != entry) continue;
+                    decoding += 1;
+                    if (ids_n < ids.len) {
+                        ids[ids_n] = slot.request_id;
+                        ids_n += 1;
+                    }
+                }
+            }
+            log.warn("[registry] unload of {s} refused: {d} request(s) still hold it after {d} ms (pending={d}, prefilling={d}, decoding={d}, reqs={any})\n", .{ entry.id, held, Scheduler.unloadDrainMs(), pending, prefilling, decoding, ids[0..ids_n] });
+            return error.ModelBusy;
+        }
+        self.registry.mutex.unlock(self.localIo());
+    }
+
+    var req = UnloadRequest{ .entry = entry };
+    self.postAdmin(.{ .unload_model = &req }) catch |err| {
+        // Refused at the queue: the model serves on, so a request waiting on it does not wait on a job that never runs.
+        self.registry.mutex.lockUncancelable(self.localIo());
+        defer self.registry.mutex.unlock(self.localIo());
+        if (entry.state == .evicting) self.registry.unmarkEvictingLocked(entry);
+        return err;
+    };
+    req.done_mu.lockUncancelable(self.localIo());
+    while (!req.done) req.done_cond.waitUncancelable(self.localIo(), &req.done_mu);
+    const shut = req.shutdown;
+    req.done_mu.unlock(self.localIo());
+    if (shut) {
+        self.registry.mutex.lockUncancelable(self.localIo());
+        defer self.registry.mutex.unlock(self.localIo());
+        if (entry.state == .evicting) self.registry.unmarkEvictingLocked(entry);
+        return error.Shutdown;
+    }
+}
+
+/// A saved SSD-cache setting: the loop tries the declined tiers again at its next turn.
+pub fn requestDiskRearm(self: *Scheduler) void {
+    self.rearm.forced.store(true, .release);
+    self.queue_mu.lockUncancelable(self.localIo());
+    defer self.queue_mu.unlock(self.localIo());
+    self.queue_cond.broadcast(self.localIo());
+}
+
+/// Runs an SSD prefix-tier job (a clear, or a new byte ceiling) on the inference thread and waits for the answer.
+pub fn prefixAdmin(self: *Scheduler, req_in: prefix_cache_admin.ClearRequest) !prefix_cache_admin.ClearRequest {
+    var req = req_in;
+    try self.postAdmin(.{ .prefix_admin = &req });
+    req.done_mu.lockUncancelable(self.localIo());
+    while (!req.done) req.done_cond.waitUncancelable(self.localIo(), &req.done_mu);
+    const shut = req.shutdown;
+    req.done_mu.unlock(self.localIo());
+    if (shut) return error.Shutdown;
+    return req;
+}
+
+/// Unloads the least recently used resident model nobody holds, other than `keep`, on the
+/// inference thread. Null when none was idle or a request took it before the commit.
+pub fn unloadLruIdleModel(self: *Scheduler, keep: []const u8) ?UnloadedIdle {
+    self.registry.mutex.lockUncancelable(self.localIo());
+    const entry = self.registry.pickLruEvictable(keep) orelse {
+        self.registry.mutex.unlock(self.localIo());
+        return null;
+    };
+    const bytes = entry.bytes_resident;
+    self.registry.mutex.unlock(self.localIo());
+
+    unloadModelIfIdle(self, entry.id, 0) catch return null;
+
+    self.registry.mutex.lockUncancelable(self.localIo());
+    defer self.registry.mutex.unlock(self.localIo());
+    if (entry.state == .ready) return null;
+    return .{ .id = entry.id, .bytes = bytes };
+}
